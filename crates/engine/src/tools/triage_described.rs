@@ -150,6 +150,12 @@ fn firmware_image(t: &Target) -> Option<Described> {
     })
 }
 
+/// "a Deno compiled program", "an Apple disk image": a title with its article.
+pub(crate) fn with_article(title: &str) -> String {
+    let vowel = title.chars().next().is_some_and(|c| "AEIOUaeiou".contains(c));
+    format!("{} {title}", if vowel { "an" } else { "a" })
+}
+
 fn one(plain: String, toolsets: Vec<&'static str>, tool: &str, path: &str, why: &str, facts: Value) -> Described {
     Described { plain, toolsets, steps: vec![json!({"tool": tool, "args": {"path": path}, "why": why})], facts }
 }
@@ -248,7 +254,7 @@ fn by_content(t: &Target) -> Option<Described> {
     }
     if let Some(reader) = packed::detect(b) {
         return Some(one(
-            format!("{n} is a {} with files packed inside.", reader.title().to_lowercase()),
+            format!("{n} is {} with files packed inside.", with_article(reader.title())),
             vec!["core", "formats"],
             "core_packed_files_list",
             &path,

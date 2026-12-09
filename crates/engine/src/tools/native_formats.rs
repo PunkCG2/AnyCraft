@@ -658,7 +658,8 @@ fn core_target_triage(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             // A program that carries an app's files (a Deno or Node.js single executable, a .NET
             // single-file bundle, a PyInstaller-style payload) says so, with the tool that lists them.
             if let Some(reader) = craft_anything_formats::packed::detect(&t.bytes) {
-                let note = format!(" It is a {} with files packed inside; core_packed_files_list lists them.", reader.title().to_lowercase());
+                let note =
+                    format!(" It is {} with files packed inside; core_packed_files_list lists them.", super::triage_described::with_article(reader.title()));
                 r.summary.push_str(&note);
                 r.result["plain_english"] = json!(r.summary.clone());
                 r.result["packed_files"] = json!({"format": reader.id(), "title": reader.title()});

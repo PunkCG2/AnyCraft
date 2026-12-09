@@ -83,13 +83,33 @@ pub fn parse_capture(bytes: &[u8], format: &str, max_entries: usize) -> Result<C
     match format {
         "har" => {
             let har = craft_anything_formats::har::parse(bytes, max_entries.max(1)).map_err(|e| e.to_string())?;
-            Ok(Capture { har, format: "har", ..Default::default() })
+            let bodies = har_base64_posts(bytes, &har);
+            Ok(Capture { har, format: "har", bodies, ..Default::default() })
         }
         "mitmproxy" => parse_mitmproxy(bytes, max_entries),
         "saz" => parse_saz(bytes, max_entries),
         "qlog" => parse_qlog(bytes, max_entries),
         other => Err(format!("unknown recording format {other:?}")),
     }
+}
+
+/// Request bodies a HAR marks `"encoding": "base64"`. HAR 1.2 names that field only for response
+/// content, but browsers and gRPC tools write it on binary posts too; the shared HAR record has no
+/// place for it, so those bodies are decoded here, by entry ordinal.
+fn har_base64_posts(bytes: &[u8], har: &Har) -> BTreeMap<(usize, bool), Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let Ok(doc) = serde_json::from_slice::<Value>(text) else { return out };
+    let Some(raw) = doc.pointer("/log/entries").and_then(Value::as_array) else { return out };
+    for e in &har.entries {
+        let post = raw.get(e.ordinal).and_then(|r| r.pointer("/request/postData"));
+        if post.and_then(|p| p.get("encoding")).and_then(Value::as_str) == Some("base64")
+            && let Some(decoded) = post.and_then(|p| p.get("text")).and_then(Value::as_str).and_then(craft_anything_formats::sourcemap::base64_decode)
+        {
+            out.insert((e.ordinal, false), decoded);
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -802,6 +822,16 @@ mod tests {
     #[test]
     fn interval_union_does_not_count_a_retransmit_twice() {
         assert_eq!(union_len(vec![(0, 100), (50, 150), (300, 310)]), 160);
+    }
+
+    #[test]
+    fn a_base64_request_body_in_a_har_is_decoded() {
+        let har = br#"{"log":{"entries":[{"startedDateTime":"2026-01-01T00:00:00Z","time":1,"request":{"method":"POST","url":"https://h.test/s.S/M","headers":[],"postData":{"mimeType":"application/grpc-web+proto","encoding":"base64","text":"AAAAAAYKBHBpbmc="}},"response":{"status":200,"headers":[],"content":{"size":0,"mimeType":"application/grpc-web+proto"}},"timings":{}}]}}"#;
+        let cap = parse_capture(har, "har", 10).unwrap();
+        let e = cap.har.entries.first().unwrap();
+        let body = cap.body(e, false).unwrap();
+        assert_eq!(body.first(), Some(&0u8), "a gRPC frame, not base64 text");
+        assert!(body.ends_with(b"ping"));
     }
 
     #[test]

@@ -671,7 +671,17 @@ fn core_target_triage(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             }
             // A program that carries an app's files (a Deno or Node.js single executable, a .NET
             // single-file bundle, a PyInstaller-style payload) says so, with the tool that lists them.
-            if let Some(reader) = craft_anything_formats::packed::detect(&t.bytes) {
+            let packed = craft_anything_formats::packed::detect(&t.bytes);
+            if packed.is_none()
+                && let Some(version) = bun_runtime_version(&img.bin, &t.bytes)
+            {
+                r.summary.push_str(&format!(
+                    " It is the Bun JavaScript runtime itself ({version}), not a compiled app: its Bun section holds no program. A program built with `bun build --compile` carries its modules there, and core_packed_files_list lists them."
+                ));
+                r.result["plain_english"] = json!(r.summary.clone());
+                r.result["bun_runtime"] = json!(version);
+            }
+            if let Some(reader) = packed {
                 let note =
                     format!(" It is {} with files packed inside; core_packed_files_list lists them.", super::triage_described::with_article(reader.title()));
                 r.summary.push_str(&note);
@@ -1270,4 +1280,16 @@ mod tests {
         let r = call(&e, "native_function_study", json!({"function": "entry"}));
         assert!(r["result"]["pseudocode"].as_str().is_some());
     }
+}
+
+/// The version of a plain Bun runtime: a program with Bun's section (`.bun` or `__bun`) but no
+/// compiled app in it, and Bun's version banner in its text.
+fn bun_runtime_version(bin: &craft_anything_formats::Binary, data: &[u8]) -> Option<String> {
+    if !bin.sections.iter().any(|s| s.name == ".bun" || s.name == "__bun") {
+        return None;
+    }
+    let at = craft_anything_formats::find_bytes(data, b"Bun v", usize::MAX)?;
+    let tail = data.get(at + 5..(at + 25).min(data.len()))?;
+    let n = tail.iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count();
+    (n >= 3).then(|| format!("Bun v{}", String::from_utf8_lossy(&tail[..n]).trim_end_matches('.')))
 }

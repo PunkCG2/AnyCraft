@@ -778,6 +778,7 @@ pub fn il2cpp_metadata(s: &Il2cppSample) -> Vec<u8> {
     let game = name("Game");
     let types_named = [(name("<Module>"), empty), (name("Enemy"), game), (name("Player"), game)];
     let methods_named = [name("Update"), name(".ctor"), name("Update"), name("TakeDamage")];
+    let param_name = name("T");
 
     let put = |rec: &mut [u8], at: usize, v: u32| rec[at..at + 4].copy_from_slice(&v.to_le_bytes());
     let put16 = |rec: &mut [u8], at: usize, v: u16| rec[at..at + 2].copy_from_slice(&v.to_le_bytes());
@@ -829,9 +830,26 @@ pub fn il2cpp_metadata(s: &Il2cppSample) -> Vec<u8> {
         images.extend_from_slice(&rec);
     }
     let assemblies = vec![0u8; 136];
+    // One generic container (owned by type 2, Player, with one parameter) and its parameter "T".
+    let mut containers = Vec::new();
+    for v in [2i32, 1, 0, 0] {
+        containers.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut generic_params = vec![0u8; 16];
+    put(&mut generic_params, 4, param_name);
 
     // The header's sections, in its order; those not read here stay empty.
-    let parts: [(usize, &[u8]); 7] = [(0, &literals), (1, &literal_data), (2, &strings), (5, &methods), (19, &types), (20, &images), (21, &assemblies)];
+    let parts: [(usize, &[u8]); 9] = [
+        (0, &literals),
+        (1, &literal_data),
+        (2, &strings),
+        (5, &methods),
+        (12, &generic_params),
+        (14, &containers),
+        (19, &types),
+        (20, &images),
+        (21, &assemblies),
+    ];
     let mut out = vec![0u8; s.header_size as usize];
     out[0..4].copy_from_slice(&0xFAB1_1BAFu32.to_le_bytes());
     out[4..8].copy_from_slice(&s.version.to_le_bytes());
@@ -950,4 +968,23 @@ fn il2cpp_metadata_39(s: &Il2cppSample) -> Vec<u8> {
 /// (https://rustacean.net, CC0 by Karen Rustad Tölva) on a transparent background.
 pub fn unity_crunched_512(dxt5: bool) -> &'static [u8] {
     if dxt5 { include_bytes!("../fixtures/unity_crunch/dxt5.crn") } else { include_bytes!("../fixtures/unity_crunch/dxt1.crn") }
+}
+
+/// A GameCube/Wii `.dol` of 0x240 bytes: one text section (0x100 bytes at 0x80003100, the entry at its
+/// start) and one data section (0x40 bytes at 0x80100000), plus 0x2000 bytes of bss.
+pub fn dol_image() -> Vec<u8> {
+    let mut v = vec![0u8; 0x100];
+    let mut put = |at: usize, x: u32| v[at..at + 4].copy_from_slice(&x.to_be_bytes());
+    put(0, 0x100);
+    put(7 * 4, 0x200);
+    put(0x48, 0x8000_3100);
+    put(0x48 + 7 * 4, 0x8010_0000);
+    put(0x90, 0x100);
+    put(0x90 + 7 * 4, 0x40);
+    put(0xd8, 0x8010_1000);
+    put(0xdc, 0x2000);
+    put(0xe0, 0x8000_3100);
+    v.extend([0x60u8; 0x100]);
+    v.extend([0x11u8; 0x40]);
+    v
 }

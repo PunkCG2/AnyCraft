@@ -55,8 +55,8 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_dos_image_show",
             "DOS load image",
-            "Check a DOS MZ or .COM program's load image: header, SHA-256 digests (file, header, load module), relocations, entry point and stack, with any inconsistencies.",
-            "Check how a DOS program is loaded into memory.",
+            "Check a program's load image and verify it against the file: DOS MZ (header, relocations, entry, stack), DOS .COM, GameCube/Wii DOL (sections placed in memory, bss, entry, with overlaps and out-of-range placements named) and raw binaries (digests and the declared load address and entry). SHA-256 digests of the file, header and each mapped part. Other formats give only their digest and size and say that the loader's mapping is not verified.",
+            "Check how a DOS, GameCube/Wii or raw program is laid out in memory.",
             Native,
             e,
             Requires::Target,
@@ -432,6 +432,7 @@ fn native_dos_image_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let data = t.target.bytes.clone();
     let is_com = t.target.kind == TargetKind::DosCom;
     let file_sha = t.target.sha256.clone();
+    let mut generic = false;
     let (result, summary, ok) = if is_com {
         let size = data.len();
         let ok = size <= 0xff00;
@@ -469,14 +470,85 @@ fn native_dos_image_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
             ),
             ok,
         )
+    } else if let Some(dol) =
+        craft_anything_formats::dol::parse(&data).ok().filter(|d| d.plausible() || (t.target.name.to_lowercase().ends_with(".dol") && !d.sections.is_empty()))
+    {
+        let mappings: Vec<Value> = dol
+            .sections
+            .iter()
+            .map(|s| {
+                let bytes = data.get(s.file_offset as usize..(s.file_offset as usize).saturating_add(s.size as usize)).unwrap_or(&[]);
+                json!({
+                    "kind": s.kind, "index": s.index, "file_offset": hex(u64::from(s.file_offset)), "address": hex(u64::from(s.address)),
+                    "size": s.size, "sha256": sha256_hex(bytes), "complete_in_file": bytes.len() as u64 == u64::from(s.size),
+                })
+            })
+            .collect();
+        let ok = dol.problems.is_empty();
+        let loaded: u64 = dol.sections.iter().map(|s| u64::from(s.size)).sum();
+        (
+            json!({
+                "format": "gamecube-dol", "file_sha256": file_sha, "header_sha256": sha256_hex(data.get(..craft_anything_formats::dol::HEADER_SIZE).unwrap_or(&[])),
+                "mappings": mappings, "bss": {"address": hex(u64::from(dol.bss_address)), "size": dol.bss_size},
+                "entry": hex(u64::from(dol.entry)), "relocations": [], "problems": dol.problems, "consistent": ok,
+            }),
+            format!(
+                "GameCube/Wii DOL program: {} section(s) totalling {loaded} bytes, {} bytes of bss, entry {:#x}{}.",
+                dol.sections.len(),
+                dol.bss_size,
+                dol.entry,
+                if ok { "" } else { "; the header disagrees with the file" }
+            ),
+            ok,
+        )
+    } else if t.target.kind == TargetKind::RawBinary {
+        // Raw bytes carry no header: the only checks are the ones the declared load address allows.
+        let spec = t.target.raw.clone();
+        (
+            json!({
+                "format": "raw-binary", "file_sha256": file_sha, "load_module_sha256": sha256_hex(&data), "size": data.len(),
+                "architecture": spec.as_ref().map(|r| r.architecture.clone()), "load_address": spec.as_ref().map(|r| hex(r.entry_point)),
+                "entry": spec.as_ref().map(|r| hex(r.entry_point)), "relocations": [], "problems": [], "consistent": true,
+                "verification": "digests only: a raw image has no header to check against, and its load address and entry are as declared when it was opened",
+            }),
+            format!("Raw binary of {} bytes, mapped whole at the declared load address.", data.len()),
+            true,
+        )
+    } else if matches!(
+        t.target.kind,
+        TargetKind::Elf
+            | TargetKind::Pe
+            | TargetKind::MachO
+            | TargetKind::MachOFat
+            | TargetKind::Managed
+            | TargetKind::Wasm
+            | TargetKind::Firmware
+            | TargetKind::Evm
+    ) {
+        // Other program formats: observations only. The loader's own mapping rules for them are not checked here.
+        generic = true;
+        (
+            json!({
+                "format": t.target.kind.plain(), "file_sha256": file_sha, "size": data.len(), "relocations": [], "problems": [], "consistent": true,
+                "verification": "unsupported: this view checks DOS MZ and COM, GameCube DOL and raw binaries; for this format the loader's mapping is not verified",
+            }),
+            format!("{} is not one of the formats whose load image is verified here; only its digest and size are reported.", t.target.name),
+            true,
+        )
     } else {
-        return Err(ToolError::unsupported("This isn't a DOS MZ or .COM program.")
-            .with_remediation("Open a DOS program (for .COM files use core_target_open with format=dos-com)."));
+        return Err(ToolError::unsupported("This isn't a program file, so it has no load image.")
+            .with_remediation("Open a DOS, GameCube/Wii (.dol), ELF, PE or Mach-O program, or a raw binary (core_target_open with an architecture)."));
     };
     let _ = image(ctx);
     let mut b = super::native_common::ev(ctx, "native_dos_image_show", json!({}))?.result(result).summary(summary).coverage(Coverage::complete(1));
     if !ok {
         b = b.limitation(Limitation::new("inconsistent_image", "the header disagrees with the file; see problems"));
+    }
+    if generic {
+        b = b.limitation(Limitation::new(
+            "unsupported_verification",
+            "The loader's mapping for this format is not verified by this tool; only digests and size are reported.",
+        ));
     }
     Ok(ToolOutput::evidence(b.build()?))
 }
@@ -1113,6 +1185,25 @@ mod tests {
         assert_eq!(r["result"]["entry"], "0x100");
         let r = call(&e, "native_function_pseudocode", json!({"function": "0x100"}));
         assert!(r["result"]["pseudo_code"].as_str().is_some());
+        // A GameCube DOL is recognised from its header alone, and a damaged one is reported, not refused.
+        let dol = tk::games::dol_image();
+        let e = engine_with("game.dol", &dol);
+        let r = call(&e, "native_dos_image_show", json!({}));
+        assert_eq!(r["result"]["format"], "gamecube-dol");
+        assert_eq!(r["result"]["consistent"], true);
+        assert_eq!(r["result"]["mappings"].as_array().unwrap().len(), 2);
+        let mut bad = dol.clone();
+        bad.truncate(bad.len() - 0x20);
+        let e = engine_with("cut.dol", &bad);
+        let r = call(&e, "native_dos_image_show", json!({}));
+        assert_eq!(r["result"]["consistent"], false);
+        assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "inconsistent_image"));
+        // A program format with no verifier gives digests and says verification is unsupported.
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let r = call(&e, "native_dos_image_show", json!({}));
+        assert!(r["result"]["verification"].as_str().unwrap().starts_with("unsupported"));
+        assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "unsupported_verification"));
         let e = engine_with("notes.txt", b"plain text");
         let r = call(&e, "core_target_triage", json!({}));
         assert!(r["result"]["plain_english"].as_str().unwrap().contains("is a text file"));

@@ -28,7 +28,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "game_unity_code_names_show",
         "Read a Unity game's IL2CPP metadata",
-        "Read a Unity IL2CPP global-metadata.dat (path: the file, or a game's folder, where it's found under *_Data/il2cpp_data/Metadata or Data/il2cpp_data/Metadata): the metadata version, its assemblies (images) and how many types, methods, fields and string literals it names. view picks a list to page: images, types (namespace, name, assembly, method and field counts), methods (name, declaring type, parameter count) or strings (the string literals, each shown up to 4096 bytes); contains keeps rows holding that text (any case). Versions 24 (its later 264-byte-header form), 27, 29, 31 and 39 are read, each only after the file proves it fits; other versions give their header and say so. A version 39 image has no token shown (null). Many games change or encrypt this file: that's stated plainly and nothing is decrypted or guessed. Only names are here, with no code or addresses.",
+        "Read a Unity IL2CPP global-metadata.dat (path: the file, or a game's folder, where it's found under *_Data/il2cpp_data/Metadata or Data/il2cpp_data/Metadata): the metadata version, its assemblies (images) and how many types, methods, fields and string literals it names. view picks a list to page: images, types (namespace, name, assembly, method and field counts), methods (name, declaring type, parameter count) strings (the string literals, each shown up to 4096 bytes) or generics (each generic type or method with its type parameters, for versions 24 to 31, checked for consistency; the generic instances a game uses are in its native program, not here); contains keeps rows holding that text (any case). Versions 24 (its later 264-byte-header form), 27, 29, 31 and 39 are read, each only after the file proves it fits; other versions give their header and say so. A version 39 image has no token shown (null). Many games change or encrypt this file: that's stated plainly and nothing is decrypted or guessed. Only names are here, with no code or addresses.",
         "See the names of the code inside a Unity game built with IL2CPP, even though the code itself is compiled.",
         Toolset::Formats,
         Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
@@ -48,6 +48,8 @@ pub enum View {
     Types,
     Methods,
     Strings,
+    /// Generic types and methods with their type parameters (not the instances a game uses).
+    Generics,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -55,7 +57,7 @@ pub enum View {
 pub struct MetadataParams {
     /// Absolute path of global-metadata.dat, or of a game's folder to find it in.
     pub path: String,
-    /// What to list: summary (the default), images, types, methods or strings.
+    /// What to list: summary (the default), images, types, methods, strings or generics.
     #[serde(default)]
     pub view: View,
     /// Keep only rows holding this text (any case).
@@ -194,6 +196,25 @@ fn view_rows(ctx: &Ctx<'_>, m: &Metadata<'_>, p: &MetadataParams) -> Result<(Vec
             p,
         ),
         View::Strings => rows(ctx, m.literal_count(), |i| m.literal(i, MAX_LITERAL), |l| l.text.clone(), p),
+        View::Generics => {
+            let containers = m.generic_containers().map_err(|why| {
+                ToolError::unsupported(format!("The generic tables of this file can't be read: {why}."))
+                    .with_remediation("Use view types or methods; generic instances are in the game's native program, not this file.")
+            })?;
+            rows(
+                ctx,
+                containers.len(),
+                |i| containers.get(i).map(|c| json!(c)),
+                |v| {
+                    format!(
+                        "{} {}",
+                        v["owner_name"].as_str().unwrap_or_default(),
+                        v["parameters"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default()
+                    )
+                },
+                p,
+            )
+        }
     }
 }
 
@@ -259,6 +280,7 @@ fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
                 View::Types => "types",
                 View::Methods => "methods",
                 View::Strings => "strings",
+                View::Generics => "generics",
             };
             let mut result = json!({
                 "path": input.path,
@@ -331,6 +353,26 @@ mod tests {
         assert_eq!(r["images"][1]["type_count"], 2);
         assert!(v["summary"].as_str().unwrap().contains("2 assemblies, 3 types, 4 methods"));
         assert_eq!(v["confidence"], "observed");
+    }
+
+    #[test]
+    fn generics_list_containers_with_their_parameters_and_refuse_inconsistent_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "global-metadata.dat", &sample());
+        let e = engine();
+        let v = call(&e, "game_unity_code_names_show", json!({"path": path, "view": "generics"}));
+        let g = &v["result"]["generics"][0];
+        assert_eq!(g["owner_name"], "Game.Player");
+        assert_eq!(g["parameters"][0]["name"], "T");
+        assert_eq!(v["result"]["matching"], 1);
+        // A parameter that names another container breaks the cross-check: refused, not guessed.
+        let mut bytes = sample();
+        let at = 8 + 12 * 8;
+        let params_at = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        bytes[params_at] = 5;
+        let bad = write(dir.path(), "other/global-metadata.dat", &bytes);
+        let err = call_err(&e, "game_unity_code_names_show", json!({"path": bad, "view": "generics"}));
+        assert!(err.message.contains("generic"));
     }
 
     #[test]

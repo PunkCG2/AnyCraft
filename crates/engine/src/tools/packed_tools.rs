@@ -22,7 +22,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "core_packed_files_list",
             "Files packed inside a file",
-            "List the files carried inside one program or game file, recognised from its bytes (the reader used is in the result; `format` picks one when a file could be read several ways). Results give each member's path, size, how it's stored and what the file says it is, plus the facts of that kind of file, paged with offset/limit. `contains` keeps paths holding that text. For ordinary archives and app bundles use core_archive_show. Nothing is executed.",
+            "List the files carried inside one program or game file, recognised from its bytes (the reader used is in the result; `format` picks one when a file could be read several ways). Results give each member's path, size, how it's stored and what the file says it is, plus the facts of that kind of file, paged with offset/limit. `contains` keeps paths holding that text. Readers: Bun, Node SEA, .NET single-file bundles, Godot packs, PyInstaller, Deno compiled programs (regions only, layout inferred), U-Boot legacy images, FIT images (embedded and external data, declared digests checked), NES ROM files (regions) and Apple disk images (partition listing only; their members cannot be unpacked). For ordinary archives and app bundles use core_archive_show. Nothing is executed.",
             "See which files a single-file app or a game's data file carries inside it.",
             Toolset::Formats,
             Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),

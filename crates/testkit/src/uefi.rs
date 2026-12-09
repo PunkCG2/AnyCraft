@@ -35,7 +35,7 @@ fn utf16z(s: &str) -> Vec<u8> {
     s.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect()
 }
 
-fn guid_defined(guid: &str, attrs: u16, payload: &[u8]) -> Vec<u8> {
+pub fn guid_defined(guid: &str, attrs: u16, payload: &[u8]) -> Vec<u8> {
     let mut body = guid_bytes(guid).to_vec();
     body.extend_from_slice(&24u16.to_le_bytes());
     body.extend_from_slice(&attrs.to_le_bytes());

@@ -141,10 +141,43 @@ pub struct BoundModule {
     pub forwarders: Vec<String>,
 }
 
+/// One import or delay-load descriptor as the file records it (fields not meaningful for the kind are `None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImportDescriptor {
+    pub library: String,
+    pub kind: ImportKind,
+    /// RVA of the library name string.
+    pub name_rva: u32,
+    /// RVA of the import lookup table (the names/ordinals the loader reads).
+    pub ilt_rva: u32,
+    /// RVA of the import address table (the slots the loader fills).
+    pub iat_rva: u32,
+    /// Normal imports: the time/date stamp (non-zero means bound). Delay-load: its own stamp field.
+    pub time_date_stamp: u32,
+    /// Normal imports: index of the first forwarder in the chain (`0xffffffff` means none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forwarder_chain: Option<u32>,
+    /// Delay-load: the attributes word (bit 0 set means every address field is an RVA).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<u32>,
+    /// Delay-load: RVA of the module handle slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module_handle_rva: Option<u32>,
+    /// Delay-load: RVA of the bound delay import table (pre-resolved addresses), zero when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bound_table_rva: Option<u32>,
+    /// Delay-load: RVA of the unload table, zero when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unload_table_rva: Option<u32>,
+    /// Functions read from this descriptor.
+    pub functions: usize,
+}
+
 /// Everything the import, delay-load and bound import directories say.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ImportTable {
     pub rows: Vec<ImportRow>,
+    pub descriptors: Vec<ImportDescriptor>,
     pub bound_modules: Vec<BoundModule>,
     /// A cap or incomplete directory stopped the walk: more rows may exist.
     pub truncated: bool,
@@ -226,6 +259,21 @@ fn normal_imports(data: &[u8], h: &PeHeaders, out: &mut ImportTable, budget: &mu
             continue;
         }
         let lookup = if oft != 0 { oft } else { ft };
+        let di = out.descriptors.len();
+        out.descriptors.push(ImportDescriptor {
+            library: library.clone(),
+            kind: ImportKind::Normal,
+            name_rva,
+            ilt_rva: oft,
+            iat_rva: ft,
+            time_date_stamp: stamp,
+            forwarder_chain: directory.u32_le(desc + 8),
+            attributes: None,
+            module_handle_rva: None,
+            bound_table_rva: None,
+            unload_table_rva: None,
+            functions: 0,
+        });
         let Some(first) = h.rva_to_offset(lookup) else { continue };
         for i in 0..MAX_THUNKS {
             if out.rows.len() >= MAX_IMPORT_ROWS {
@@ -243,6 +291,9 @@ fn normal_imports(data: &[u8], h: &PeHeaders, out: &mut ImportTable, budget: &mu
             }
             let slot_va = u64::from(ft).checked_add((i * thunk_size) as u64).and_then(|rva| h.image_va(rva));
             out.rows.push(ImportRow { library: library.clone(), kind: ImportKind::Normal, name, ordinal, hint, slot_va, bound });
+            if let Some(d) = out.descriptors.get_mut(di) {
+                d.functions += 1;
+            }
         }
     }
     out.truncated = true;
@@ -279,11 +330,26 @@ fn delay_imports(data: &[u8], h: &PeHeaders, out: &mut ImportTable, budget: &mut
         let rva_based = attrs & 1 != 0;
         let conv = |f: u32| delay_rva(f, rva_based, h.image_base);
         let library = conv(name_f).and_then(|n| h.rva_to_offset(n)).and_then(|o| r.cstr(o, 256)).unwrap_or_default();
+        let iat = conv(iat_f);
+        let di = out.descriptors.len();
+        out.descriptors.push(ImportDescriptor {
+            library: library.clone(),
+            kind: ImportKind::Delay,
+            name_rva: conv(name_f).unwrap_or(0),
+            ilt_rva: conv(int_f).unwrap_or(0),
+            iat_rva: iat.unwrap_or(0),
+            time_date_stamp: directory.u32_le(desc + 28).unwrap_or(0),
+            forwarder_chain: None,
+            attributes: Some(attrs),
+            module_handle_rva: directory.u32_le(desc + 8).and_then(conv),
+            bound_table_rva: directory.u32_le(desc + 20).filter(|v| *v != 0).and_then(conv),
+            unload_table_rva: directory.u32_le(desc + 24).filter(|v| *v != 0).and_then(conv),
+            functions: 0,
+        });
         let Some(first) = conv(int_f).and_then(|n| h.rva_to_offset(n)) else {
             out.warnings.push(format!("the delay-load name table of {library} is outside the file"));
             continue;
         };
-        let iat = conv(iat_f);
         for i in 0..MAX_THUNKS {
             if out.rows.len() >= MAX_IMPORT_ROWS {
                 out.truncated = true;
@@ -302,6 +368,9 @@ fn delay_imports(data: &[u8], h: &PeHeaders, out: &mut ImportTable, budget: &mut
                 return;
             }
             out.rows.push(ImportRow { library: library.clone(), kind: ImportKind::Delay, name, ordinal, hint, slot_va, bound: false });
+            if let Some(d) = out.descriptors.get_mut(di) {
+                d.functions += 1;
+            }
         }
     }
     out.truncated = true;

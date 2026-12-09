@@ -74,6 +74,11 @@ pub static READERS: &[&dyn PackedFormat] = &[
     &crate::node_sea::NodeSea,
     &crate::dotnet_bundle::DotnetBundle,
     &crate::godot_pck::GodotPck,
+    &crate::packed_carriers::DenoProgram,
+    &crate::packed_carriers::UImage,
+    &crate::packed_carriers::FitImage,
+    &crate::packed_carriers::InesRom,
+    &crate::packed_carriers::DiskImage,
     &crate::pyinstaller::PyInstaller,
     &crate::pyinstaller::PyzArchive,
 ];

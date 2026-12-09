@@ -59,7 +59,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "firmware_uefi_tree_show",
             "UEFI firmware tree",
-            "Map a BIOS/UEFI flash image: firmware volumes (header checksum, file system, name), the firmware files in each (GUID with known names, type, size, attributes, state, header and data checksums), and each file's sections (PE32, TE, dependency expressions, user-interface name, version, free-form, compressed, GUID-defined). LZMA GUID-defined sections are decoded and walked as a nested stream (offsets then relate to that stream); EFI/Tiano compression and x86-filtered LZMA are listed as not decoded. Also lists AMD platform directories, byte ranges outside any volume and integrity observations. Files are paged (offset/limit) and filtered by contains.",
+            "Map a BIOS/UEFI flash image: firmware volumes (header checksum, file system, name), the firmware files in each (GUID with known names, type, size, attributes, state, header and data checksums), and each file's sections (PE32, TE, dependency expressions, user-interface name, version, free-form, compressed, GUID-defined). LZMA GUID-defined sections (including the x86-filtered form) and sections using the standard EFI or Tiano compression (both variants, from the UEFI specification) are decoded and walked as a nested stream (offsets then relate to that stream); one whose stream is damaged is listed with the reason it was not decoded. Also lists AMD platform directories, byte ranges outside any volume and integrity observations. Files are paged (offset/limit) and filtered by contains.",
             "Look inside a BIOS image: its volumes, drivers and what they are called.",
             Toolset::Formats,
             e,
@@ -70,7 +70,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "firmware_uefi_files_extract",
             "Extract UEFI files",
-            "Write the files and section payloads of a UEFI image's firmware volumes into a new folder (output_directory must not exist): one folder per volume and file, leaf sections as .efi/.bin/.txt files, LZMA-decoded sections walked as nested folders. Select one volume (volume_offset) or file (file_guid), which includes its descendants. Sections still compressed are written only with include_undecoded. Each output is listed in manifest.json with SHA-256, source stream and range, and how it was decoded; decoded bytes have no range in the original file. Bounded by max_output_bytes and max_output_files; never overwrites.",
+            "Write the files and section payloads of a UEFI image's firmware volumes into a new folder (output_directory must not exist): one folder per volume and file, leaf sections as .efi/.bin/.txt files, decoded sections (LZMA, x86-filtered LZMA, EFI and Tiano compression) walked as nested folders. Select one volume (volume_offset) or file (file_guid), which includes its descendants. Sections still compressed are written only with include_undecoded. Each output is listed in manifest.json with SHA-256, source stream and range, and how it was decoded; decoded bytes have no range in the original file. Bounded by max_output_bytes and max_output_files; never overwrites.",
             "Pull the drivers and files out of a BIOS image into a folder.",
             Toolset::Formats,
             Effects::MUTATES_SESSION.union(Effects::WRITES_FILESYSTEM),
@@ -898,7 +898,8 @@ impl Walk<'_> {
             if let Some(id) = s.decoded_stream {
                 let decoded = self.bytes(id).to_vec();
                 if self.include_undecoded {
-                    let mut m = json!({"kind": "decoded payload", "file_guid": file_guid, "decoded_by": "LZMA", "source_stream": id, "decoded": true});
+                    let method = self.tree.streams.get(id).and_then(|st| st.label.split(" payload of").next()).unwrap_or("unknown");
+                    let mut m = json!({"kind": "decoded payload", "file_guid": file_guid, "decoded_by": method, "source_stream": id, "decoded": true});
                     if let (Value::Object(m), Value::Object(o)) = (&mut m, self.origin(id, 0, decoded.len() as u64)) {
                         m.extend(o);
                     }

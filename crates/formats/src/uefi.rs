@@ -2,11 +2,12 @@
 //!
 //! Built from the UEFI Platform Initialization specification (volume 3: firmware volumes,
 //! firmware file systems, firmware file sections). Nothing here runs code. Sections wrapped in
-//! LZMA (the custom GUID-defined form) are decoded and walked; the standard EFI/Tiano
-//! compression and the x86-filtered LZMA form are listed as not decoded.
+//! LZMA (the custom GUID-defined form), x86-filtered LZMA and the standard EFI/Tiano
+//! compression are decoded and walked.
 
 use crate::bytes::Reader;
 use crate::decompress;
+use crate::efi_compress::{self, EfiVariant};
 use crate::firmware::{UefiVolume, crc32};
 use crate::lnk::{guid_text, utf16 as utf16z};
 use serde::Serialize;
@@ -529,7 +530,12 @@ fn parse_sections(st: &mut State, data: &[u8], stream: usize, start: usize, end:
                         }
                     }
                     Some(1) => {
-                        sec.not_decoded = Some("standard EFI/Tiano compression is not decoded by this tool (no decoder is built in)".into());
+                        if depth < st.opts.max_depth {
+                            let payload = body.get(5..).unwrap_or(&[]);
+                            efi_decode_section(st, payload, EfiVariant::Efi11, Place { stream, p, size, hl, depth }, body_at + 5, &mut sec, notes);
+                        } else {
+                            sec.not_decoded = Some("nesting depth limit reached".into());
+                        }
                     }
                     Some(n) => sec.not_decoded = Some(format!("compression type {n} is not supported")),
                     None => sec.not_decoded = Some("the compression header is cut off".into()),
@@ -585,34 +591,32 @@ fn guid_defined(st: &mut State, data: &[u8], pl: Place, sec: &mut Section, notes
             }
             let remaining = st.opts.max_decoded_bytes.saturating_sub(st.decoded).min(MAX_DECODED_SECTION);
             match decompress::lzma(payload, remaining) {
-                Ok(bytes) => {
-                    st.decoded += bytes.len() as u64;
-                    let id = st.streams.len();
-                    st.streams.push(Stream {
-                        id,
-                        label: format!("LZMA payload of the section at {p:#x} in stream {stream}"),
-                        length: bytes.len() as u64,
-                        derived_from: Some((stream, payload_start as u64)),
-                        data: Vec::new(),
-                    });
-                    sec.decoded_stream = Some(id);
-                    sec.children = parse_sections(st, &bytes, id, 0, bytes.len(), depth + 1, notes);
-                    // Firmware volumes can also sit directly in the decoded bytes.
-                    if sec.children.is_empty()
-                        && let Some(v) = crate::firmware::uefi_volume_at(&bytes, 0)
-                    {
-                        let vol = parse_volume(st, &bytes, id, 0, usize::try_from(v.length).unwrap_or(0), depth + 1);
-                        sec.volumes.push(vol);
-                    }
-                    if let Some(s) = st.streams.get_mut(id) {
-                        s.data = bytes;
-                    }
+                Ok(bytes) => adopt_decoded(st, bytes, "LZMA", Place { stream, p, size, hl, depth }, payload_start, sec, notes),
+                Err(e) => sec.not_decoded = Some(format!("the LZMA payload could not be decoded: {e}")),
+            }
+        }
+        GUID_LZMA_X86 => {
+            if depth >= st.opts.max_depth {
+                sec.not_decoded = Some("nesting depth limit reached".into());
+                return;
+            }
+            let remaining = st.opts.max_decoded_bytes.saturating_sub(st.decoded).min(MAX_DECODED_SECTION);
+            match decompress::lzma(payload, remaining) {
+                Ok(mut bytes) => {
+                    crate::efi_compress::x86_filter_decode(&mut bytes);
+                    adopt_decoded(st, bytes, "LZMA with x86 filter", Place { stream, p, size, hl, depth }, payload_start, sec, notes);
                 }
                 Err(e) => sec.not_decoded = Some(format!("the LZMA payload could not be decoded: {e}")),
             }
         }
-        GUID_LZMA_X86 => sec.not_decoded = Some("LZMA with the x86 filter is not decoded by this tool".into()),
-        GUID_TIANO => sec.not_decoded = Some("Tiano compression is not decoded by this tool (no decoder is built in)".into()),
+        GUID_TIANO => {
+            if depth >= st.opts.max_depth {
+                sec.not_decoded = Some("nesting depth limit reached".into());
+                return;
+            }
+            // The payload carries the standard 8-byte size header, then the compressed bits.
+            efi_decode_section(st, payload, EfiVariant::Tiano, Place { stream, p, size, hl, depth }, payload_start, sec, notes);
+        }
         GUID_CRC32 => {
             let stored = r.u32_le(at + 20);
             let calc = crc32(payload);
@@ -632,6 +636,46 @@ fn guid_defined(st: &mut State, data: &[u8], pl: Place, sec: &mut Section, notes
                 sec.children = parse_sections(st, data, stream, payload_start, end, depth + 1, notes);
             }
         }
+    }
+}
+
+/// Decode a standard-compressed payload (either variant) and adopt the result as a stream.
+fn efi_decode_section(st: &mut State, payload: &[u8], first: EfiVariant, pl: Place, payload_start: usize, sec: &mut Section, notes: &mut Vec<String>) {
+    let remaining = st.opts.max_decoded_bytes.saturating_sub(st.decoded).min(MAX_DECODED_SECTION);
+    match efi_compress::efi_auto(payload, remaining, first) {
+        Ok((bytes, variant)) => {
+            if let Some(m) = sec.details.as_object_mut() {
+                m.insert("compression_variant".into(), json!(variant.name()));
+            }
+            adopt_decoded(st, bytes, &format!("{} compression", variant.name()), pl, payload_start, sec, notes);
+        }
+        Err(e) => sec.not_decoded = Some(format!("the EFI/Tiano compressed payload could not be decoded: {e}")),
+    }
+}
+
+/// Record decoded bytes as a new stream and walk their sections (or a volume) as children.
+fn adopt_decoded(st: &mut State, bytes: Vec<u8>, what: &str, pl: Place, payload_start: usize, sec: &mut Section, notes: &mut Vec<String>) {
+    let Place { stream, p, depth, .. } = pl;
+    st.decoded += bytes.len() as u64;
+    let id = st.streams.len();
+    st.streams.push(Stream {
+        id,
+        label: format!("{what} payload of the section at {p:#x} in stream {stream}"),
+        length: bytes.len() as u64,
+        derived_from: Some((stream, payload_start as u64)),
+        data: Vec::new(),
+    });
+    sec.decoded_stream = Some(id);
+    sec.children = parse_sections(st, &bytes, id, 0, bytes.len(), depth + 1, notes);
+    // Firmware volumes can also sit directly in the decoded bytes.
+    if sec.children.is_empty()
+        && let Some(v) = crate::firmware::uefi_volume_at(&bytes, 0)
+    {
+        let vol = parse_volume(st, &bytes, id, 0, usize::try_from(v.length).unwrap_or(0), depth + 1);
+        sec.volumes.push(vol);
+    }
+    if let Some(s) = st.streams.get_mut(id) {
+        s.data = bytes;
     }
 }
 
@@ -685,11 +729,89 @@ mod tests {
     }
 
     #[test]
-    fn tiano_sections_are_listed_as_not_decoded() {
+    fn a_tiano_section_that_does_not_decode_is_listed_as_not_decoded() {
         let img = uefi::image();
         let t = tree(&img);
         let f = t.volumes[0].files.iter().find(|f| f.guid == uefi::TIANO_GUID).unwrap();
         assert!(f.sections[0].not_decoded.is_some() && f.sections[0].children.is_empty());
+    }
+
+    /// Inner sections shared by the compression tests: a PE32 image and a user-interface name.
+    fn inner_sections() -> Vec<u8> {
+        let pe = {
+            let img = uefi::image();
+            let t = tree(&img);
+            let driver = t.volumes[0].files.iter().find(|f| f.guid == uefi::DRIVER_GUID).unwrap();
+            let s = driver.sections.iter().find(|s| s.section_type == 0x10).unwrap();
+            img[s.data_offset as usize..(s.data_offset + s.data_length) as usize].to_vec()
+        };
+        uefi::sections(&[uefi::section(0x10, &pe), uefi::section(0x15, &[b'Z', 0, b'Q', 0, 0, 0])])
+    }
+
+    fn image_with(body: Vec<u8>) -> Vec<u8> {
+        let vol = uefi::volume(&[uefi::ffs_file("abababab-0000-0000-0000-000000000001", 0x07, &uefi::sections(&[body]))], 0x4000);
+        let mut img = vec![0xffu8; 0x1000];
+        img.extend_from_slice(&vol);
+        img.resize(0x10000, 0xff);
+        img
+    }
+
+    fn first_section(t: &Tree) -> &Section {
+        &t.volumes[0].files[0].sections[0]
+    }
+
+    #[test]
+    fn tiano_guid_defined_sections_are_decoded_and_walked() {
+        use crate::efi_compress::{EfiVariant, encoder::encode_literals};
+        for variant in [EfiVariant::Tiano, EfiVariant::Efi11] {
+            let packed = encode_literals(&inner_sections(), variant);
+            let t = tree(&image_with(uefi::guid_defined(GUID_TIANO, 1, &packed)));
+            let s = first_section(&t);
+            let id = s.decoded_stream.expect("decoded");
+            assert!(s.not_decoded.is_none());
+            assert!(t.streams[id].derived_from.is_some() && t.streams[id].length > 0);
+            let kinds: Vec<u8> = s.children.iter().map(|c| c.section_type).collect();
+            assert_eq!(kinds, [0x10, 0x15], "{variant:?}");
+            assert_eq!(s.children[1].details["name"], "ZQ");
+            // Children point into the decoded stream, not the input.
+            assert!(s.children.iter().all(|c| c.stream == id));
+            assert_eq!(s.details["compression_variant"], variant.name());
+        }
+    }
+
+    #[test]
+    fn standard_compressed_sections_are_decoded_and_a_damaged_one_is_not() {
+        use crate::efi_compress::{EfiVariant, encoder::encode_literals};
+        let inner = inner_sections();
+        let packed = encode_literals(&inner, EfiVariant::Efi11);
+        let mut body = (inner.len() as u32).to_le_bytes().to_vec();
+        body.push(1);
+        body.extend_from_slice(&packed);
+        let t = tree(&image_with(uefi::section(0x01, &body)));
+        let s = first_section(&t);
+        assert!(s.decoded_stream.is_some());
+        assert_eq!(s.children.len(), 2);
+        // Flip the declared original size so the stream cannot satisfy it.
+        let mut bad = body.clone();
+        bad[5 + 4..5 + 8].copy_from_slice(&0x7fff_0000u32.to_le_bytes());
+        let t = tree(&image_with(uefi::section(0x01, &bad)));
+        let s = first_section(&t);
+        assert!(s.decoded_stream.is_none() && s.children.is_empty() && s.not_decoded.is_some());
+    }
+
+    #[test]
+    fn x86_filtered_lzma_sections_are_decoded_after_undoing_the_filter() {
+        let mut inner = inner_sections();
+        // Code with calls in a section's PE bytes would not survive a filter round trip unless it is undone.
+        let before = inner.clone();
+        crate::efi_compress::x86_filter(&mut inner, true);
+        let mut lz = Vec::new();
+        lzma_rs::lzma_compress(&mut std::io::Cursor::new(&inner), &mut lz).unwrap();
+        let t = tree(&image_with(uefi::guid_defined(GUID_LZMA_X86, 1, &lz)));
+        let s = first_section(&t);
+        let id = s.decoded_stream.expect("decoded");
+        assert_eq!(t.streams[id].data, before);
+        assert_eq!(s.children.len(), 2);
     }
 
     #[test]

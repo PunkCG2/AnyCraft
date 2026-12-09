@@ -91,6 +91,8 @@ const STRINGS: usize = 2;
 const METHODS: usize = 5;
 const TYPES: usize = 19;
 const IMAGES: usize = 20;
+const GENERIC_PARAMETERS: usize = 12;
+const GENERIC_CONTAINERS: usize = 14;
 
 /// How the header lists its sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +297,29 @@ impl Type {
     pub fn full_name(&self) -> String {
         if self.namespace.is_empty() { self.name.clone() } else { format!("{}.{}", self.namespace, self.name) }
     }
+}
+
+/// One type parameter of a generic type or method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GenericParameter {
+    pub index: usize,
+    pub name: String,
+    pub constraints_start: i16,
+    pub constraints_count: i16,
+    /// Its position in the parameter list.
+    pub position: u16,
+    pub flags: u16,
+}
+
+/// The type parameters one generic type or method declares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GenericContainer {
+    pub index: usize,
+    /// A type index, or a method index when `owner_is_method`.
+    pub owner: i32,
+    pub owner_is_method: bool,
+    pub owner_name: Option<String>,
+    pub parameters: Vec<GenericParameter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -596,6 +621,64 @@ impl<'a> Metadata<'a> {
             let start = im.type_start as usize;
             type_index >= start && start.checked_add(im.type_count as usize).is_some_and(|end| type_index < end)
         })
+    }
+
+    /// The generic containers (a type's or a method's list of type parameters) with their
+    /// parameters, for the versions whose header names those sections. The records are checked
+    /// against each other (parameters belong to the container that lists them, owners exist) and a
+    /// mismatch returns why instead of rows. Generic *instances* (which type arguments a game
+    /// uses) are not in this file: they live in the game program's registration tables.
+    pub fn generic_containers(&self) -> Result<Vec<GenericContainer>, String> {
+        if self.layout.header != Header::Pairs {
+            return Err(format!("version {}'s generic sections are not identified in the layout known here", self.layout.version));
+        }
+        let (containers, params) = (self.section(GENERIC_CONTAINERS), self.section(GENERIC_PARAMETERS));
+        if containers.len() % 16 != 0 || params.len() % 16 != 0 {
+            return Err("the generic sections are not made of 16-byte records".into());
+        }
+        let (n_containers, n_params) = (containers.len() / 16, params.len() / 16);
+        let mut out = Vec::new();
+        let mut claimed = vec![false; n_params];
+        for i in 0..n_containers {
+            let r = self.record(GENERIC_CONTAINERS, 16, i).ok_or("a generic container record can't be read")?;
+            let (owner, argc, is_method, start) =
+                (r.u32_le(0).unwrap_or(0) as i32, r.u32_le(4).unwrap_or(0) as i32, r.u32_le(8).unwrap_or(2) as i32, r.u32_le(12).unwrap_or(0) as i32);
+            if !(0..=1).contains(&is_method) || argc < 0 || start < 0 {
+                return Err(format!("generic container {i} has fields that don't fit the layout (method flag {is_method}, {argc} parameters, start {start})"));
+            }
+            let owners = if is_method == 1 { self.method_count() } else { self.type_count() };
+            if usize::try_from(owner).is_ok_and(|o| o >= owners) || owner < 0 {
+                return Err(format!("generic container {i} names owner {owner}, outside the {owners} it could be"));
+            }
+            let (start, argc) = (start as usize, argc as usize);
+            if start.checked_add(argc).is_none_or(|e| e > n_params) {
+                return Err(format!("generic container {i} lists parameters {start}..{} but there are {n_params}", start.saturating_add(argc)));
+            }
+            let mut parameters = Vec::new();
+            for k in start..start + argc {
+                let pr = self.record(GENERIC_PARAMETERS, 16, k).ok_or("a generic parameter record can't be read")?;
+                if pr.u32_le(0).map(|v| v as i32) != Some(i as i32) {
+                    return Err(format!("generic parameter {k} doesn't name container {i} as its owner"));
+                }
+                if let Some(c) = claimed.get_mut(k) {
+                    *c = true;
+                }
+                parameters.push(GenericParameter {
+                    index: k,
+                    name: self.string(pr.u32_le(4).unwrap_or(0)),
+                    constraints_start: pr.u16_le(8).unwrap_or(0) as i16,
+                    constraints_count: pr.u16_le(10).unwrap_or(0) as i16,
+                    position: pr.u16_le(12).unwrap_or(0),
+                    flags: pr.u16_le(14).unwrap_or(0),
+                });
+            }
+            let owner_name = if is_method == 1 { self.method(owner as usize).map(|m| m.name) } else { self.type_def(owner as usize).map(|t| t.full_name()) };
+            out.push(GenericContainer { index: i, owner, owner_is_method: is_method == 1, owner_name, parameters });
+        }
+        if claimed.iter().any(|c| !*c) {
+            return Err("some generic parameters belong to no container".into());
+        }
+        Ok(out)
     }
 
     /// How many fields the types declare.

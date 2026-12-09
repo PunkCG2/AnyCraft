@@ -38,7 +38,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_library_calls_list",
             "What a program imports",
-            "The functions a program takes from other libraries, without analysing it. Windows programs: the import directory, the delay-load directory and bound imports, by name (with hint) or by ordinal, each saying which kind it is, plus the import hash (MD5 of the normal import table's library.function sequence, so it can be compared with hashes made elsewhere; absent, with the reason, when the sequence is incomplete or not comparable). ELF: the dynamic symbols with their needed version and library. Mach-O: bound symbols with how each library is linked. Libraries are summarised first, then rows are paged (offset/limit); contains keeps rows whose name or library holds that text, kind keeps one kind. Uses the active target unless path is given.",
+            "The functions a program takes from other libraries, without analysing it. Windows programs: the import directory, the delay-load directory and bound imports, by name (with hint) or by ordinal, each saying which kind it is, plus the import hash (MD5 of the normal import table's library.function sequence, so it can be compared with hashes made elsewhere; absent, with the reason, when the sequence is incomplete or not comparable), and a descriptors list with each descriptor's name, lookup-table (ILT) and address-table (IAT) RVAs, time stamp, forwarder chain, and for delay-load the attributes, module-handle, bound-table and unload-table RVAs, with the function count read from it. ELF: the dynamic symbols with their needed version and library. Mach-O: bound symbols with how each library is linked. Libraries are summarised first, then rows are paged (offset/limit); contains keeps rows whose name or library holds that text, kind keeps one kind. Uses the active target unless path is given.",
             "See which outside libraries and functions a program uses.",
             Toolset::Formats,
             e,
@@ -286,6 +286,8 @@ struct ImportFacts {
     bound_modules: Value,
     /// PE only: the import hash and why it is absent when it is.
     import_hash: Value,
+    /// PE only: the descriptors as recorded (name, lookup and address table RVAs, stamps, delay-load tables).
+    descriptors: Vec<pe::ImportDescriptor>,
     truncated: bool,
     notes: Vec<String>,
 }
@@ -294,8 +296,14 @@ fn pe_import_facts(data: &[u8]) -> Result<ImportFacts, ToolError> {
     let h = pe::headers(data).map_err(|e| format_err(e, "a Windows program"))?;
     let t = pe::import_table(data, &h);
     let hash = pe_loadcfg::import_hash(&t);
-    let mut f =
-        ImportFacts { truncated: t.truncated, notes: t.warnings, bound_modules: json!(t.bound_modules), import_hash: json!(hash), ..ImportFacts::default() };
+    let mut f = ImportFacts {
+        truncated: t.truncated,
+        notes: t.warnings,
+        bound_modules: json!(t.bound_modules),
+        import_hash: json!(hash),
+        descriptors: t.descriptors,
+        ..ImportFacts::default()
+    };
     for r in t.rows {
         f.libraries.entry(r.library.clone()).or_default().insert(r.kind.name().to_string());
         f.rows.push(ImportEntry {
@@ -414,12 +422,18 @@ fn native_library_calls_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
             json!({"name": name, "kinds": kinds, "imports": count, "by_ordinal_only": ordinals})
         })
         .collect();
+    let descriptors: Vec<&pe::ImportDescriptor> = facts
+        .descriptors
+        .iter()
+        .filter(|d| kind.is_none_or(|k| d.kind.name() == k))
+        .filter(|d| needle.as_deref().is_none_or(|n| holds(&d.library, n)))
+        .collect();
     let (items, cov) = page(&rows, p.offset, p.limit);
     let delay = facts.rows.iter().filter(|r| r.kind == "delay").count();
     let delay_note = if delay > 0 { format!(", {delay} of them delay-loaded") } else { String::new() };
     let summary = format!("{total} imported function(s) from {} librar{}{delay_note}.", libraries.len(), if libraries.len() == 1 { "y" } else { "ies" });
     let mut e = builder(ctx, "native_library_calls_list", input.subject.clone(), params_json(&p))
-        .result(json!({"path": input.path, "format": b.format, "total": total, "matching": rows.len(), "libraries": libraries, "imports": items, "bound_modules": facts.bound_modules, "import_hash": facts.import_hash}))
+        .result(json!({"path": input.path, "format": b.format, "total": total, "matching": rows.len(), "libraries": libraries, "imports": items, "bound_modules": facts.bound_modules, "import_hash": facts.import_hash, "descriptors": descriptors}))
         .summary(summary)
         .confidence(Confidence::Observed)
         .authority(Authority::OriginalFiles)
@@ -1372,6 +1386,17 @@ mod tests {
         let hash = &r["import_hash"];
         assert_eq!(hash["rows"].as_u64().unwrap() as usize, normal);
         assert!(hash["hash"].as_str().is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())) != hash["reason"].is_string());
+
+        // Each descriptor reports where its lookup and address tables sit, and how many functions came from it.
+        let descriptors = r["descriptors"].as_array().unwrap();
+        assert!(descriptors.iter().any(|d| d["kind"] == "normal") && descriptors.iter().any(|d| d["kind"] == "delay"));
+        let read: u64 = descriptors.iter().map(|d| d["functions"].as_u64().unwrap()).sum();
+        assert_eq!(read as usize, r["total"].as_u64().unwrap() as usize);
+        for d in descriptors {
+            assert!(d["iat_rva"].as_u64().unwrap() > 0 && d["name_rva"].as_u64().unwrap() > 0);
+        }
+        assert!(descriptors.iter().filter(|d| d["kind"] == "delay").all(|d| d["attributes"].is_u64()));
+        assert!(descriptors.iter().filter(|d| d["kind"] == "normal").all(|d| d["forwarder_chain"].is_u64() && d["attributes"].is_null()));
 
         let v = call(&e, "native_library_calls_list", json!({"path": p, "contains": "createfile"}));
         assert_eq!(v["result"]["matching"], 1);

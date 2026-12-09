@@ -39,7 +39,10 @@ when: The target is a Portable Executable.
 `native_library_calls_list` shows the imported libraries and functions; they tell you quickly whether the program uses networking, crypto, the registry or the file system. `native_offered_symbols_list` shows what it exports.
 
 ### Who made it and what is embedded
-`native_publisher_show` reads the signature block and publisher. `native_pe_resources_list` lists icons, version info, manifests and embedded files. `native_loadconfig_show` shows the load configuration (security cookie, control-flow guard data).
+`native_publisher_show` reads the signature block and publisher. `native_pe_resources_list` lists icons, version info, manifests and embedded files. `native_loadconfig_show` shows the load configuration (security cookie, control-flow guard data). `native_pe_overlay_show` finds data appended after the program (installer payloads, signature tables). `native_unwind_ranges_list` reads the x64 function table (.pdata) for function boundaries in a stripped file.
+
+### Data structures
+`native_c_types_define` stores C struct, union, enum and typedef declarations with the program; `native_data_show` with a type then lays one out at an address and reads its fields, and `native_c_types_list` lists what is stored.
 
 ### Strings, then functions
 `native_strings_find` (or `native_strings_browse`) for URLs, paths and messages. Then `native_functions_search` for a name and `native_function_study` for a one-call dossier on a function: signature, callers, callees, strings it touches and pseudo-code.
@@ -85,7 +88,7 @@ when: The target is a Mach-O file or an app bundle.
 `apple_objc_classes_list`, `apple_objc_protocols_list`, `apple_swift_types_list`; `apple_swift_symbols_demangle` for readable Swift names; `apple_dispatch_show` for message dispatch metadata.
 
 ### Libraries and a feature trace
-`apple_dylibs_resolve` shows how each library name is found at load time. `apple_ui_action_trace` follows a control to its handler. `apple_app_graph_build` makes a graph you can compare across versions.
+`native_macho_function_starts_list` lists the linker's function starts and the data embedded in code. `apple_dylibs_resolve` shows how each library name is found at load time. `apple_ui_action_trace` follows a control to its handler. `apple_app_graph_build` makes a graph you can compare across versions.
 
 ## workflow: android-app
 title: Triage an Android app (APK)
@@ -123,6 +126,9 @@ when: The target is a raw flash dump, a vendor update file or a microcontroller 
 
 ### Boot data
 `firmware_devicetree_show` reads a device tree (which chips and buses the board has). For a raw code image with no header, reopen with `core_target_open` using format raw-binary, an architecture and an entry point.
+
+### Vector table
+`native_firmware_vectors_show` reads a microcontroller image's interrupt table (ARM-M or RISC-V): stack pointer, handlers, Thumb-bit mistakes and shared default handlers; pass a CMSIS-SVD description to name the interrupts.
 
 ### Code
 Once a region is a program, continue with `native_functions_list`, `native_strings_browse` and `native_function_study`.

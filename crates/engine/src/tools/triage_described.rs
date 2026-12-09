@@ -134,6 +134,7 @@ fn firmware_image(t: &Target) -> Option<Described> {
             steps: vec![
                 json!({"tool": "core_target_open", "args": {"path": path, "format": "raw-binary", "architecture": "arm", "entry_point": base}, "why": format!("open it as raw ARM code loaded at {base}")}),
                 json!({"tool": "native_function_pseudocode", "args": {"function": reset}, "why": format!("read the reset handler; on the CLI add --architecture arm --entry-point {base} (the entry point is the load address)")}),
+                json!({"tool": "native_firmware_vectors_show", "args": {"path": path, "architecture": "armv7-m", "base_address": base}, "why": "list the interrupt handlers in the vector table (use armv6-m for a Cortex-M0, armv8-m.main for a Cortex-M33; add svd_xml to name interrupts)"}),
                 step("native_functions_list", "the functions found once it is opened as raw ARM code"),
                 step("native_strings_find", "text the firmware carries"),
             ],

@@ -15,17 +15,25 @@ pub struct Annotations {
     pub comments: BTreeMap<u64, String>,
     pub inline_comments: BTreeMap<u64, String>,
     pub bookmarks: BTreeMap<u64, String>,
+    /// C declaration statements (struct, union, enum, typedef) the user defined, in order.
+    #[serde(default)]
+    pub c_types: Vec<String>,
 }
 
 impl Annotations {
     /// Overlay unsaved in-memory annotations onto stored annotations loaded from a project,
     /// preserving stored entries for untouched addresses while keeping unsaved edits.
     fn merge_unsaved(&mut self, unsaved: Annotations) {
-        let Annotations { names, comments, inline_comments, bookmarks } = unsaved;
+        let Annotations { names, comments, inline_comments, bookmarks, c_types } = unsaved;
         self.names.extend(names);
         self.comments.extend(comments);
         self.inline_comments.extend(inline_comments);
         self.bookmarks.extend(bookmarks);
+        for t in c_types {
+            if !self.c_types.contains(&t) {
+                self.c_types.push(t);
+            }
+        }
     }
 }
 

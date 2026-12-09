@@ -7,7 +7,7 @@ use super::native_common::{page, params_json, spec};
 use super::static_input::{self, Input, builder};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{Authority, Confidence, Coverage, CoverageStatus, ErrorCode, Limitation, Location, ToolError};
-use craft_anything_formats::{FormatError, dwarf_units, elf_static, kernel_config};
+use craft_anything_formats::{FormatError, dwarf_units, elf_static, kernel_config, pe_unwind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -74,7 +74,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_unwind_ranges_list",
             "Function ranges from unwind data",
-            "Recover function start and size from an ELF file's exception-frame data (.eh_frame), with the common-entry facts (augmentation, signal frame), language-specific data and personality pointers, the matching symbol if any, and whether the .eh_frame_hdr search table agrees with the frame entries. Works on stripped files. Unwind instructions are not evaluated, .debug_frame is only detected and indirect pointers are not followed. Paged.",
+            "Recover function start and size from an ELF file's exception-frame data (.eh_frame), with the common-entry facts (augmentation, signal frame), language-specific data and personality pointers, the matching symbol if any, and whether the .eh_frame_hdr search table agrees with the frame entries. Works on stripped files. Unwind instructions are not evaluated, .debug_frame is only detected and indirect pointers are not followed. For an x64 PE file it reads the .pdata function table instead: begin, end and unwind RVAs, whether each entry is a primary function or a chained fragment (with its parent and primary), and flags for unsorted, overlapping or malformed entries (kind: all, primary, chained, issues). Other PE machines are unsupported. Paged.",
             "Find where functions begin and end in a stripped Linux program, without disassembling it.",
             f,
             e,
@@ -107,16 +107,16 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
 }
 
-const MAX_FILE: u64 = 2 << 30;
-const MAX_LIMIT: usize = 5000;
+pub(super) const MAX_FILE: u64 = 2 << 30;
+pub(super) const MAX_LIMIT: usize = 5000;
 
-fn d_max_file() -> u64 {
+pub(super) fn d_max_file() -> u64 {
     512 << 20
 }
-fn d_limit() -> usize {
+pub(super) fn d_limit() -> usize {
     200
 }
-fn d_max_entries() -> usize {
+pub(super) fn d_max_entries() -> usize {
     100_000
 }
 
@@ -204,9 +204,13 @@ pub struct UnwindParams {
     /// Most ranges read (1..=1000000, default 100000).
     #[serde(default = "d_max_entries")]
     pub max_entries: usize,
-    /// Keep only ranges that contain this address (hex or decimal).
+    /// Keep only ranges that contain this address (hex or decimal); for a PE file, this RVA.
     #[serde(default)]
     pub containing: Option<String>,
+    /// PE files only: `all` (default), `primary`, `chained` (fragments chained to a parent) or
+    /// `issues` (entries with a problem flagged).
+    #[serde(default)]
+    pub kind: Option<String>,
     #[serde(default)]
     pub offset: usize,
     /// Rows per page (1..=5000, default 200).
@@ -248,7 +252,7 @@ pub struct KernelConfigParams {
     pub limit: usize,
 }
 
-fn check_limits(max_file: u64, limit: usize, entries: Option<usize>) -> Result<(), ToolError> {
+pub(super) fn check_limits(max_file: u64, limit: usize, entries: Option<usize>) -> Result<(), ToolError> {
     if !(1 << 10..=MAX_FILE).contains(&max_file) {
         return Err(ToolError::invalid("max_file_bytes must be 1 KiB..=2 GiB"));
     }
@@ -263,7 +267,7 @@ fn check_limits(max_file: u64, limit: usize, entries: Option<usize>) -> Result<(
     Ok(())
 }
 
-fn refuse(e: FormatError, expected: &str) -> ToolError {
+pub(super) fn refuse(e: FormatError, expected: &str) -> ToolError {
     let msg = format!("Couldn't read this as {expected}: {e}");
     match e {
         FormatError::TooLarge(_) => ToolError::new(ErrorCode::OverLimit, msg),
@@ -273,11 +277,11 @@ fn refuse(e: FormatError, expected: &str) -> ToolError {
     }
 }
 
-fn absence(code: &str, what: &str) -> Limitation {
+pub(super) fn absence(code: &str, what: &str) -> Limitation {
     Limitation::new(code, format!("{what} This says only that it is absent from this image; it does not show the feature was never used."))
 }
 
-fn partial(cov: Coverage, truncated: bool) -> Coverage {
+pub(super) fn partial(cov: Coverage, truncated: bool) -> Coverage {
     let mut cov = cov;
     if truncated {
         cov.status = CoverageStatus::Partial;
@@ -286,7 +290,7 @@ fn partial(cov: Coverage, truncated: bool) -> Coverage {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish(
+pub(super) fn finish(
     ctx: &Ctx<'_>,
     op: &str,
     input: &Input,
@@ -458,7 +462,7 @@ fn native_initializers_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     finish(ctx, "native_initializers_list", &input, params_json(&p), result, summary, partial(cov, r.truncated), lims)
 }
 
-fn parse_address(s: &str) -> Result<u64, ToolError> {
+pub(super) fn parse_address(s: &str) -> Result<u64, ToolError> {
     let t = s.trim();
     let v = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         Some(h) => u64::from_str_radix(h, 16),
@@ -472,6 +476,12 @@ fn native_unwind_ranges_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     check_limits(p.max_file_bytes, p.limit, Some(p.max_entries))?;
     let containing = p.containing.as_deref().map(parse_address).transpose()?;
     let input = static_input::load(ctx, p.path.as_deref(), p.max_file_bytes)?;
+    if input.bytes.starts_with(b"MZ") {
+        return pe_unwind_ranges(ctx, &p, &input, containing);
+    }
+    if p.kind.is_some() {
+        return Err(ToolError::invalid("kind applies to PE files only"));
+    }
     let r = elf_static::unwind_ranges(&input.bytes, p.max_entries).map_err(|e| refuse(e, "an ELF file"))?;
     let rows: Vec<&elf_static::UnwindRange> = r.ranges.iter().filter(|x| containing.is_none_or(|a| a >= x.start && a < x.end)).collect();
     let (items, cov) = page(&rows, p.offset, p.limit);
@@ -505,6 +515,52 @@ fn native_unwind_ranges_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         "common_entries": r.cie_count, "frame_entries": r.fde_count, "debug_frame_present": r.debug_frame_present, "search_table": r.header,
         "matching": rows.len(), "ranges": items});
     finish(ctx, "native_unwind_ranges_list", &input, params_json(&p), result, summary, partial(cov, r.truncated), lims)
+}
+
+fn pe_unwind_ranges(ctx: &mut Ctx<'_>, p: &UnwindParams, input: &Input, containing: Option<u64>) -> Result<ToolOutput, ToolError> {
+    let kind = p.kind.as_deref().unwrap_or("all");
+    if !["all", "primary", "chained", "issues"].contains(&kind) {
+        return Err(ToolError::invalid("kind must be all, primary, chained or issues"));
+    }
+    let t = pe_unwind::pdata(&input.bytes, p.max_entries).map_err(|e| refuse(e, "an x64 PE file"))?;
+    let rows: Vec<&pe_unwind::PdataEntry> = t
+        .entries
+        .iter()
+        .filter(|e| match kind {
+            "primary" => e.kind == "primary",
+            "chained" => e.kind == "chained",
+            "issues" => !e.issues.is_empty(),
+            _ => true,
+        })
+        .filter(|e| containing.is_none_or(|a| a >= u64::from(e.begin) && a < u64::from(e.end)))
+        .collect();
+    let (items, cov) = page(&rows, p.offset, p.limit);
+    let summary = if t.directory_size == 0 {
+        "No exception directory (.pdata) in this image.".to_string()
+    } else {
+        format!(
+            "{} function-table entr{}: {} primary, {} chained fragment(s), {} with a problem.",
+            t.total_entries,
+            if t.total_entries == 1 { "y" } else { "ies" },
+            t.primary,
+            t.chained,
+            t.with_issues
+        )
+    };
+    let mut lims = vec![Limitation::new(
+        "ranges_are_unwind_extents",
+        "Entries are what the function table covers: code with no entry (leaf functions, hand-written assembly) has none, and the unwind codes themselves are not evaluated. Chained fragments belong to their primary function.",
+    )];
+    if t.directory_size == 0 {
+        lims.push(absence("no_function_table", "The exception directory is empty."));
+    }
+    if t.truncated {
+        lims.push(Limitation::new("list_capped", format!("Stopped at max_entries={}.", p.max_entries)));
+    }
+    lims.extend(t.warnings.iter().map(|w| Limitation::new("function_table", w.clone())));
+    let result = json!({"path": input.path, "format": "pe-x64", "directory_rva": t.directory_rva, "directory_size": t.directory_size, "total_entries": t.total_entries,
+        "primary": t.primary, "chained": t.chained, "with_issues": t.with_issues, "matching": rows.len(), "entries": items});
+    finish(ctx, "native_unwind_ranges_list", input, params_json(p), result, summary, partial(cov, t.truncated), lims)
 }
 
 fn native_dwarf_units_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {

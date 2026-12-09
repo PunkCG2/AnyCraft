@@ -144,7 +144,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_data_show",
             "Inspect data",
-            "Best-effort typing of data at an address: string, pointer (to a function, string or data), pointer table, integer, or a requested type (u8…u64, i32, i64, f32, f64, pointer, cstring, utf16).",
+            "Best-effort typing of data at an address: string, pointer (to a function, string or data), pointer table, integer, or a requested type (u8…u64, i32, i64, f32, f64, pointer, cstring, utf16, or a C struct, union, enum or typedef stored with native_c_types_define, laid out with field offsets, sizes and values read from the file).",
             "Work out what kind of data is stored somewhere.",
             Native,
             e,
@@ -205,7 +205,7 @@ pub struct DataTypeParams {
     /// Address of the data (0x-hex).
     #[serde(default)]
     pub address: Option<String>,
-    /// Type to read it as: u8, u16, u32, u64, i32, i64, f32, f64, pointer, cstring, utf16. Inferred when omitted.
+    /// Type to read it as: u8, u16, u32, u64, i32, i64, f32, f64, pointer, cstring, utf16, or the name of a C type stored with native_c_types_define (`struct name`, `union name`, `enum name` or a typedef name). Inferred when omitted.
     #[serde(rename = "type", default)]
     pub ty: Option<String>,
 }
@@ -685,6 +685,12 @@ fn native_data_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let p: DataTypeParams = parse_params(params)?;
     select_document(ctx, &p.document)?;
     let a = super::native_common::address_or_cursor(ctx.session, &p.address)?;
+    const BUILTIN: [&str; 11] = ["u8", "u16", "u32", "u64", "i32", "i64", "f32", "f64", "pointer", "cstring", "utf16"];
+    if let Some(ty) = p.ty.as_deref().filter(|t| !BUILTIN.contains(t))
+        && let Some(out) = super::c_type_tools::typed_view(ctx, "native_data_show", params_json(&p), a, ty)?
+    {
+        return Ok(out);
+    }
     let st = native(ctx)?;
     let t = ctx.session.active()?;
     let img = &st.img;
@@ -730,7 +736,11 @@ fn native_data_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
                     let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|u| *u != 0).collect();
                     json!(String::from_utf16_lossy(&units))
                 }),
-                other => return Err(ToolError::invalid(format!("unknown type {other}; use u8, u16, u32, u64, i32, i64, f32, f64, pointer, cstring or utf16"))),
+                other => {
+                    return Err(ToolError::invalid(format!(
+                        "unknown type {other}; use u8, u16, u32, u64, i32, i64, f32, f64, pointer, cstring, utf16 or a C type stored with native_c_types_define"
+                    )));
+                }
             };
             (ty.to_string(), v.ok_or_else(|| ToolError::invalid(format!("{a:#x} isn't backed by enough bytes for {ty}")))?, Confidence::Observed)
         }

@@ -1630,6 +1630,7 @@ dependencies = [
 name = "craft-anything-testkit"
 version = "0.7.0"
 dependencies = [
+ "lzma-rs",
  "miniz_oxide 0.8.9",
  "p256 0.13.2",
  "rand 0.8.8",

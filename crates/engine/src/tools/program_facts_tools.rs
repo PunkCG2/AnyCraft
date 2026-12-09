@@ -14,7 +14,7 @@ use craft_anything_evidence::{
 };
 use craft_anything_formats::authenticode::{self, CertTable, HashStatus, SignatureReport};
 use craft_anything_formats::verify::Verified;
-use craft_anything_formats::{Binary, Format, ai_model, elf, macho_deps, parse_binary, pe};
+use craft_anything_formats::{Binary, Format, ai_model, elf, macho_deps, parse_binary, pe, pe_loadcfg};
 use craft_anything_platform::fs::{read_file_capped, write_atomic};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_library_calls_list",
             "What a program imports",
-            "The functions a program takes from other libraries, without analysing it. Windows programs: the import directory, the delay-load directory and bound imports, by name (with hint) or by ordinal, each saying which kind it is. ELF: the dynamic symbols with their needed version and library. Mach-O: bound symbols with how each library is linked. Libraries are summarised first, then rows are paged (offset/limit); contains keeps rows whose name or library holds that text, kind keeps one kind. Uses the active target unless path is given.",
+            "The functions a program takes from other libraries, without analysing it. Windows programs: the import directory, the delay-load directory and bound imports, by name (with hint) or by ordinal, each saying which kind it is, plus the import hash (MD5 of the normal import table's library.function sequence, so it can be compared with hashes made elsewhere; absent, with the reason, when the sequence is incomplete or not comparable). ELF: the dynamic symbols with their needed version and library. Mach-O: bound symbols with how each library is linked. Libraries are summarised first, then rows are paged (offset/limit); contains keeps rows whose name or library holds that text, kind keeps one kind. Uses the active target unless path is given.",
             "See which outside libraries and functions a program uses.",
             Toolset::Formats,
             e,
@@ -284,6 +284,8 @@ struct ImportFacts {
     /// Libraries with how they're linked, even those no row names.
     libraries: BTreeMap<String, BTreeSet<String>>,
     bound_modules: Value,
+    /// PE only: the import hash and why it is absent when it is.
+    import_hash: Value,
     truncated: bool,
     notes: Vec<String>,
 }
@@ -291,7 +293,9 @@ struct ImportFacts {
 fn pe_import_facts(data: &[u8]) -> Result<ImportFacts, ToolError> {
     let h = pe::headers(data).map_err(|e| format_err(e, "a Windows program"))?;
     let t = pe::import_table(data, &h);
-    let mut f = ImportFacts { truncated: t.truncated, notes: t.warnings, bound_modules: json!(t.bound_modules), ..ImportFacts::default() };
+    let hash = pe_loadcfg::import_hash(&t);
+    let mut f =
+        ImportFacts { truncated: t.truncated, notes: t.warnings, bound_modules: json!(t.bound_modules), import_hash: json!(hash), ..ImportFacts::default() };
     for r in t.rows {
         f.libraries.entry(r.library.clone()).or_default().insert(r.kind.name().to_string());
         f.rows.push(ImportEntry {
@@ -415,7 +419,7 @@ fn native_library_calls_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     let delay_note = if delay > 0 { format!(", {delay} of them delay-loaded") } else { String::new() };
     let summary = format!("{total} imported function(s) from {} librar{}{delay_note}.", libraries.len(), if libraries.len() == 1 { "y" } else { "ies" });
     let mut e = builder(ctx, "native_library_calls_list", input.subject.clone(), params_json(&p))
-        .result(json!({"path": input.path, "format": b.format, "total": total, "matching": rows.len(), "libraries": libraries, "imports": items, "bound_modules": facts.bound_modules}))
+        .result(json!({"path": input.path, "format": b.format, "total": total, "matching": rows.len(), "libraries": libraries, "imports": items, "bound_modules": facts.bound_modules, "import_hash": facts.import_hash}))
         .summary(summary)
         .confidence(Confidence::Observed)
         .authority(Authority::OriginalFiles)
@@ -1362,6 +1366,12 @@ mod tests {
         assert!(delayed["slot"].as_str().unwrap().starts_with("0x"));
         assert_eq!(r["bound_modules"][0]["name"], "USER32.dll");
         assert!(v["summary"].as_str().unwrap().contains("delay-loaded"));
+        // The import hash covers the normal imports only (delay-loaded ones are left out), and
+        // says why when it cannot be made.
+        let normal = r["imports"].as_array().unwrap().iter().filter(|i| i["kind"] == "normal").count();
+        let hash = &r["import_hash"];
+        assert_eq!(hash["rows"].as_u64().unwrap() as usize, normal);
+        assert!(hash["hash"].as_str().is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())) != hash["reason"].is_string());
 
         let v = call(&e, "native_library_calls_list", json!({"path": p, "contains": "createfile"}));
         assert_eq!(v["result"]["matching"], 1);

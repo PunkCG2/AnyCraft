@@ -16,6 +16,8 @@ miniz_oxide = { workspace = true }
 # In-test signing: generate keys and produce real signatures for signature-verification fixtures.
 rsa = { version = "0.9", features = ["sha2"] }
 p256 = { version = "0.13", features = ["ecdsa", "sha256", "pem"] }
+# The LZMA encoder builds the compressed firmware sections of the UEFI fixture.
+lzma-rs = "0.3"
 sha2 = "0.10"
 sha1 = "0.10"
 rand = "0.8"

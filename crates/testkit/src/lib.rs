@@ -29,7 +29,10 @@ pub mod pcap;
 pub mod program_facts;
 pub mod sbpf;
 pub mod sectionless;
+pub mod shortcut;
 pub mod sqlite;
+pub mod uefi;
+pub mod usn;
 pub mod wasm_plugin;
 
 /// Offsets of the functions inside the x86-64 code blob.

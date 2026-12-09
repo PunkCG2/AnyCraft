@@ -49,6 +49,7 @@ pub mod sbpf_tools;
 // Firmware images (built-in signature scan, entropy, carving).
 pub mod firmware_tools;
 pub mod game_archive_tools;
+pub mod inspect_tools;
 // Unreal sounds out of cooked packages.
 pub mod game_unreal_sound;
 // Unity IL2CPP global-metadata.dat: images, types, methods and string literals.
@@ -164,6 +165,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(database_tools::specs());
     v.extend(sbpf_tools::specs());
     v.extend(firmware_tools::specs());
+    v.extend(inspect_tools::specs());
     v.extend(packed_tools::specs());
     v.extend(python_tools::specs());
     v.extend(blob_tools::specs());

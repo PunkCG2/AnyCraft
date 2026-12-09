@@ -655,6 +655,20 @@ fn core_target_triage(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                 };
                 step["args"] = json!({"path": install.display().to_string()});
             }
+            // A universal Mach-O: triage reads one slice, so name them all and the tool that picks one.
+            if craft_anything_formats::macho_deps::is_fat(&t.bytes)
+                && let Ok(slices) = craft_anything_formats::macho_deps::slices(&t.bytes)
+                && slices.len() > 1
+            {
+                let archs: Vec<&str> = slices.iter().map(|s| s.arch.as_str()).collect();
+                r.summary.push_str(&format!(
+                    " It is a universal file with {} architectures ({}); tools that read one slice take an architecture.",
+                    archs.len(),
+                    archs.join(", ")
+                ));
+                r.result["plain_english"] = json!(r.summary.clone());
+                r.result["slices"] = json!(archs);
+            }
             // A program that carries an app's files (a Deno or Node.js single executable, a .NET
             // single-file bundle, a PyInstaller-style payload) says so, with the tool that lists them.
             if let Some(reader) = craft_anything_formats::packed::detect(&t.bytes) {

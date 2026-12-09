@@ -169,7 +169,7 @@ fn firmware_image(t: &Target) -> Option<Described> {
     })
 }
 
-/// An ESP32 NVS partition, or a flash dump whose partition table (at 0x8000) lists one.
+/// An ESP32 NVS partition, or a flash dump whose partition table (usually at 0x8000) lists one.
 fn esp32_flash(t: &Target) -> Option<Described> {
     let (n, b) = (&t.name, &t.bytes[..]);
     let path = t.path.display().to_string();
@@ -191,7 +191,8 @@ fn esp32_flash(t: &Target) -> Option<Described> {
     if table.is_empty() || !table.iter().any(|e| e.kind <= 1) {
         return None;
     }
-    let mut plain = format!("{n} looks like an ESP32 flash dump: it has a partition table at 0x8000 listing {} partition(s)", table.len());
+    let at = esp_nvs::partition_table_offset(b).unwrap_or(esp_nvs::PARTITION_TABLE_AT);
+    let mut plain = format!("{n} looks like an ESP32 flash dump: it has a partition table at {at:#x} listing {} partition(s)", table.len());
     if nvs.is_empty() {
         plain.push_str(", none of them NVS storage.");
     } else {
@@ -380,6 +381,16 @@ fn by_content(t: &Target) -> Option<Described> {
                 json!({"format": "openapi"}),
             ));
         }
+        if craft_anything_analysis::web_flows::detect(b, n) == Some("qlog") {
+            return Some(one(
+                format!("{n} is a qlog file: a log of QUIC and HTTP/3 connection events."),
+                vec!["core", "browser"],
+                "web_recording_show",
+                &path,
+                "list the connections and HTTP/3 requests it records",
+                json!({"format": "qlog"}),
+            ));
+        }
         if craft_anything_analysis::web_flows::detect(b, n) == Some("mitmproxy") {
             return Some(one(
                 format!("{n} is a mitmproxy flow recording: captured web requests and responses."),
@@ -434,6 +445,8 @@ mod tests {
         assert_eq!(kind_of("a.vi", vi).as_deref(), Some("labview-rsrc"));
         let api = br#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{}}"#.to_vec();
         assert_eq!(kind_of("api.json", api).as_deref(), Some("openapi"));
+        let qlog = br#"{"qlog_version":"draft-02","qlog_format":"JSON","traces":[]}"#.to_vec();
+        assert_eq!(kind_of("x.qlog", qlog).as_deref(), Some("qlog"));
     }
 
     #[test]

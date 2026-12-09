@@ -16,7 +16,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "firmware_esp_nvs_show",
         "ESP32 stored settings (NVS)",
-        "Decode the non-volatile storage (NVS) partition of an ESP32 device (ESP-IDF format versions 1 and 2): an NVS partition file, or a 4096-byte aligned slice of a raw flash dump (partition_offset, partition_bytes). Without partition_offset, a full flash dump with a partition table at 0x8000 gets that table's NVS partitions listed to choose from. Page-header, entry-header and variable-data checksums (CRC-32) are verified; the namespace table is rebuilt; u8 to u64, i8 to i64, strings, single-entry blobs and multi-chunk blobs are decoded; damaged entries are reported and skipped, the slots after them are still read; corrupt pages and pages that look XTS-AES encrypted are flagged (nothing is decrypted). Entries are paged (offset/limit) and can be narrowed to one namespace. Strings and numbers whose key looks like a secret (password, key, token, PIN), and all blob contents, show only type and size (blobs also a SHA-256 prefix; secrets get no digest) unless include_values is true.",
+        "Decode the non-volatile storage (NVS) partition of an ESP32 device (ESP-IDF format versions 1 and 2): an NVS partition file, or a 4096-byte aligned slice of a raw flash dump (partition_offset, partition_bytes). Without partition_offset, a full flash dump with a partition table (at 0x8000, or moved to another 4096-byte boundary before 1 MiB) gets that table's NVS partitions listed to choose from. Page-header, entry-header and variable-data checksums (CRC-32) are verified; the namespace table is rebuilt; u8 to u64, i8 to i64, strings, single-entry blobs and multi-chunk blobs are decoded; damaged entries are reported and skipped, the slots after them are still read; corrupt pages and pages that look XTS-AES encrypted are flagged (nothing is decrypted). Entries are paged (offset/limit) and can be narrowed to one namespace. Strings and numbers whose key looks like a secret (password, key, token, PIN), and all blob contents, show only type and size (blobs also a SHA-256 prefix; secrets get no digest) unless include_values is true.",
         "Read the settings stored in an ESP32's flash (Wi-Fi name, saved values, calibration), with secrets hidden unless you ask.",
         Toolset::Formats,
         Effects::EVIDENCE,
@@ -245,7 +245,11 @@ fn firmware_esp_nvs_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let cov = Coverage::page(rendered.len() as u64, wanted.len() as u64, p.offset as u64);
     let hidden = rendered.iter().filter(|v| v["value_hidden"] == true).count();
     let live = n.items.iter().filter(|i| !i.superseded).count();
-    let corrupt = n.pages.iter().filter(|p| p.state == "corrupt" || !p.header_crc_ok && !p.blank).count();
+    // A page with an NVS state word whose header fails its checksum is corrupt. A page with no
+    // state word at all, not blank and not near-random, holds other data: the partition runs past
+    // the stored settings, or the space was reused.
+    let corrupt = n.pages.iter().filter(|p| p.state == "corrupt" || !p.header_crc_ok && !p.blank && p.state != "unknown").count();
+    let foreign = n.pages.iter().filter(|p| p.state == "unknown" && !p.header_crc_ok && !p.blank && !p.looks_encrypted).count();
     let encrypted = n.pages.iter().filter(|p| p.looks_encrypted).count();
     let damaged: usize = n.pages.iter().map(|p| p.damaged).sum();
 
@@ -269,6 +273,9 @@ fn firmware_esp_nvs_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     }
     if corrupt > 0 {
         summary.push_str(&format!(" {corrupt} page(s) corrupt."));
+    }
+    if foreign > 0 {
+        summary.push_str(&format!(" {foreign} page(s) hold other data, not NVS pages."));
     }
     if hidden > 0 {
         summary.push_str(&format!(" {hidden} value(s) hidden (include_values shows them)."));
@@ -305,7 +312,10 @@ fn firmware_esp_nvs_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     if !sliced && !table.is_empty() {
         lims.push(Limitation::new(
             "also_a_flash_dump",
-            "The file also holds a partition table at 0x8000; the whole file was read as one NVS partition because it starts with NVS pages.",
+            format!(
+                "The file also holds a partition table at {:#x}; the whole file was read as one NVS partition because it starts with NVS pages.",
+                nvs::partition_table_offset(&input.bytes).unwrap_or(nvs::PARTITION_TABLE_AT)
+            ),
         ));
     }
 
@@ -337,6 +347,7 @@ fn firmware_esp_nvs_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         "pages_total": n.pages.len(),
         "encryption": {"looks_encrypted": n.likely_encrypted, "pages_like_noise": encrypted},
         "corrupt_pages": corrupt,
+        "non_nvs_pages": foreign,
         "damaged_entries": damaged,
         "issues": n.issues.iter().map(|i| json!({"code": i.code, "page": i.page, "slot": i.slot, "detail": i.detail})).collect::<Vec<_>>(),
         "issues_total": n.issues_total,
@@ -395,7 +406,7 @@ fn offer_partitions(ctx: &mut Ctx<'_>, p: &Params, input: &Input, table: &[nvs::
         "path": input.path,
         "size": len,
         "decoded": false,
-        "partition_table_offset": nvs::PARTITION_TABLE_AT,
+        "partition_table_offset": nvs::partition_table_offset(&input.bytes),
         "partitions": rows,
         "nvs_partitions": nvs_parts.iter().map(|e| partition_json(e, len)).collect::<Vec<_>>(),
         "next": nvs_parts.first().map(|e| json!({"tool": "firmware_esp_nvs_show", "args": {"path": input.path, "partition_offset": e.offset, "partition_bytes": e.size}})),
@@ -429,6 +440,19 @@ mod tests {
 
     fn entry<'a>(v: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
         v["result"]["entries"].as_array().unwrap().iter().find(|e| e["key"] == key).unwrap_or_else(|| panic!("no {key} in {}", v["result"]["entries"]))
+    }
+
+    #[test]
+    fn a_page_of_other_data_is_not_called_corrupt() {
+        let mut img = sample();
+        // A page of program text after the stored settings, as when a partition is reused.
+        let text = b"netconn_gethostbyname: invalid name\0scan done\0";
+        img.extend(text.iter().cycle().take(4096));
+        let p = craft_anything_testkit::temp_file("nvs.bin", &img);
+        let e = Engine::new(crate::testing::session());
+        let v = call(&e, "firmware_esp_nvs_show", json!({"path": p}));
+        assert_eq!(v["result"]["non_nvs_pages"], 1, "{}", v["summary"]);
+        assert_eq!(v["result"]["corrupt_pages"], 0, "{}", v["summary"]);
     }
 
     #[test]

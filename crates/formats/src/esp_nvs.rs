@@ -599,7 +599,7 @@ fn read_page(pi: usize, page: &[u8], recs: &mut Vec<Rec>, ns_defs: &mut Vec<(usi
 // ---------------------------------------------------------------------------------------------
 // Partition table of a full flash dump
 
-/// One row of the partition table at 0x8000.
+/// One row of the partition table (at 0x8000 unless the build moved it).
 #[derive(Debug, Clone)]
 pub struct PartitionEntry {
     pub index: usize,
@@ -649,11 +649,30 @@ impl PartitionEntry {
     }
 }
 
-/// The partition table at 0x8000, when there is one (entries start with the bytes AA 50). Reading
-/// stops at the first blank row or the checksum row.
+/// How far into a dump a moved partition table is looked for.
+const PARTITION_TABLE_SEARCH: usize = 0x10_0000;
+
+/// Where the partition table is: 0x8000, or (when a build sets another partition-table offset)
+/// the first 4096-byte boundary before 1 MiB whose first row is a plausible entry: the AA 50
+/// marker, a 4096-byte aligned offset and a non-zero size that end within 64 MiB.
+pub fn partition_table_offset(data: &[u8]) -> Option<usize> {
+    let plausible = |at: usize| {
+        let Some(row) = data.get(at..at + 32) else { return false };
+        let r = Reader::new(row);
+        let (off, size) = (r.u32_le(4).unwrap_or(0) as u64, r.u32_le(8).unwrap_or(0) as u64);
+        row.get(..2) == Some(&[0xAA, 0x50]) && off % 0x1000 == 0 && size > 0 && off + size <= 64 << 20
+    };
+    if plausible(PARTITION_TABLE_AT) {
+        return Some(PARTITION_TABLE_AT);
+    }
+    (0x1000..PARTITION_TABLE_SEARCH.min(data.len())).step_by(0x1000).find(|at| plausible(*at))
+}
+
+/// The partition table, when there is one (entries start with the bytes AA 50); see
+/// [`partition_table_offset`]. Reading stops at the first blank row or the checksum row.
 pub fn partition_table(data: &[u8]) -> Vec<PartitionEntry> {
     let mut out = Vec::new();
-    let Some(table) = data.get(PARTITION_TABLE_AT..) else { return out };
+    let Some(table) = partition_table_offset(data).and_then(|at| data.get(at..)) else { return out };
     for (i, row) in table.as_chunks::<32>().0.iter().take(95).enumerate() {
         if row.get(..2) != Some(&[0xAA, 0x50]) {
             break;
@@ -800,6 +819,25 @@ mod tests {
         assert!(t.iter().any(|p| p.is_nvs_keys()));
         let start = part.offset as usize;
         assert_eq!(decode(&dump[start..start + part.size as usize]).unwrap().namespaces.len(), 1);
+    }
+
+    #[test]
+    fn a_partition_table_moved_off_0x8000_is_found() {
+        let mut b = fx::Builder::new(2);
+        b.namespace("n", 1);
+        let dump = fx::flash_dump(&b.finish());
+        let at_standard = partition_table(&dump).len();
+        assert!(at_standard > 0);
+        // Move the table to 0x10000 and leave code-like bytes at 0x8000, as a build with another
+        // partition-table offset does.
+        let mut moved = dump.clone();
+        moved.resize(moved.len().max(0x11000), 0xFF);
+        let table: Vec<u8> = dump[PARTITION_TABLE_AT..PARTITION_TABLE_AT + 0x1000].to_vec();
+        moved[0x10000..0x11000].copy_from_slice(&table);
+        moved[PARTITION_TABLE_AT..PARTITION_TABLE_AT + 0x1000].fill(0x5A);
+        assert_eq!(partition_table_offset(&moved), Some(0x10000));
+        assert_eq!(partition_table(&moved).len(), at_standard);
+        assert_eq!(partition_table_offset(&vec![0xFFu8; 0x20000]), None);
     }
 
     #[test]

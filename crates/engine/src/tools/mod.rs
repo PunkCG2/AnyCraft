@@ -110,6 +110,11 @@ pub mod wasm_compare_tools;
 pub mod packed_tools;
 pub mod packet_tools;
 pub mod python_tools;
+// Package metadata, binary blobs and saved records read offline (NuGet, Maven, devicetree, V8 cache, BEAM, crash reports, traces, API contracts, JNI).
+pub mod blob_tools;
+pub mod package_meta_tools;
+pub mod record_tools;
+pub mod static_report;
 // Text sources (scripts, Markdown, settings) read as text, a page of lines at a time.
 pub mod text_tools;
 // Thin read-only wrappers over optional objdump and rizin.
@@ -161,6 +166,9 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(firmware_tools::specs());
     v.extend(packed_tools::specs());
     v.extend(python_tools::specs());
+    v.extend(blob_tools::specs());
+    v.extend(package_meta_tools::specs());
+    v.extend(record_tools::specs());
     v.extend(text_tools::specs());
     v.extend(game_archive_tools::specs());
     v.extend(game_unreal_sound::specs());

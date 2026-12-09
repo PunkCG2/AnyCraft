@@ -884,36 +884,49 @@ fn jadx_source(ctx: &Ctx<'_>, input: &Path, class_java: &str) -> (Value, Option<
         settings.java_set_for_ghidra().or_else(|| craft_anything_engines::locate_configured("java", &settings.engines.tools, &settings.engine_store_dir()));
     let run = craft_anything_engines::jadx::run_single_class(&jadx, java.as_deref(), input, class_java, &out, ctx.cancel.clone());
     let result = match run {
-        Ok(o) if o.success => {
-            let simple = class_java.rsplit('.').next().unwrap_or(class_java);
-            let outer = simple.split('$').next().unwrap_or(simple);
-            match find_file(&out, &format!("{outer}.java"), 0) {
-                Some(f) => match std::fs::metadata(&f).map(|m| m.len()) {
-                    Ok(n) if n <= 2 << 20 => match std::fs::read_to_string(&f) {
-                        Ok(text) => (json!({"status": "ok", "engine": "jadx", "file": rel_to(&out, &f), "text": text}), None),
-                        Err(e) => {
-                            (json!({"status": "failed", "error": e.to_string()}), Some(Limitation::new("jadx_failed", "JADX's output could not be read.")))
-                        }
-                    },
-                    _ => (
-                        json!({"status": "failed", "error": "output larger than 2 MiB"}),
-                        Some(Limitation::new("jadx_output_too_large", "JADX's output was larger than 2 MiB and was not attached.")),
-                    ),
-                },
-                None => (
-                    json!({"status": "failed", "error": "JADX produced no source file for this class", "stderr_tail": tail(&o.stderr_text())}),
-                    Some(Limitation::new("jadx_no_output", "JADX ran but wrote no source for this class (older JADX versions lack --single-class).")),
-                ),
-            }
-        }
-        Ok(o) => (
-            json!({"status": "failed", "exit_code": o.code, "stderr_tail": tail(&o.stderr_text())}),
-            Some(Limitation::new("jadx_failed", "JADX exited with an error; see java_source.stderr_tail.")),
-        ),
+        Ok(o) => jadx_outcome(&out, class_java, o.success, o.code, &o.stderr_text()),
         Err(e) => (json!({"status": "failed", "error": e.message}), Some(Limitation::new("jadx_failed", format!("JADX could not run: {}", e.message)))),
     };
     let _ = std::fs::remove_dir_all(&out);
     result
+}
+
+/// What a finished JADX run left in `out` for `class_java`. JADX exits non-zero when any part of
+/// its input failed to decompile ("finished with errors"), even with `--single-class` and the
+/// asked class written: a source file it wrote is kept, with a limitation, rather than dropped.
+fn jadx_outcome(out: &Path, class_java: &str, success: bool, code: Option<i32>, stderr: &str) -> (Value, Option<Limitation>) {
+    let simple = class_java.rsplit('.').next().unwrap_or(class_java);
+    let outer = simple.split('$').next().unwrap_or(simple);
+    let Some(f) = find_file(out, &format!("{outer}.java"), 0) else {
+        return if success {
+            (
+                json!({"status": "failed", "error": "JADX produced no source file for this class", "stderr_tail": tail(stderr)}),
+                Some(Limitation::new("jadx_no_output", "JADX ran but wrote no source for this class (older JADX versions lack --single-class).")),
+            )
+        } else {
+            (
+                json!({"status": "failed", "exit_code": code, "stderr_tail": tail(stderr)}),
+                Some(Limitation::new("jadx_failed", "JADX exited with an error; see java_source.stderr_tail.")),
+            )
+        };
+    };
+    match std::fs::metadata(&f).map(|m| m.len()) {
+        Ok(n) if n <= 2 << 20 => match std::fs::read_to_string(&f) {
+            Ok(text) if success => (json!({"status": "ok", "engine": "jadx", "file": rel_to(out, &f), "text": text}), None),
+            Ok(text) => (
+                json!({"status": "ok", "engine": "jadx", "file": rel_to(out, &f), "text": text, "exit_code": code, "stderr_tail": tail(stderr)}),
+                Some(Limitation::new(
+                    "jadx_partial",
+                    "JADX reported errors (it exits with an error when any part of the input fails); this class's source was written and is attached, but may be incomplete.",
+                )),
+            ),
+            Err(e) => (json!({"status": "failed", "error": e.to_string()}), Some(Limitation::new("jadx_failed", "JADX's output could not be read."))),
+        },
+        _ => (
+            json!({"status": "failed", "error": "output larger than 2 MiB"}),
+            Some(Limitation::new("jadx_output_too_large", "JADX's output was larger than 2 MiB and was not attached.")),
+        ),
+    }
 }
 
 fn tail(s: &str) -> String {
@@ -1602,6 +1615,28 @@ mod tests {
         let source = &m["result"]["java_source"];
         assert_eq!(source["status"], "ok", "{source}");
         assert_eq!(source["text"].as_str().map(str::trim), Some("class Util {}"));
+    }
+
+    /// JADX exits with an error when any part of an APK fails to decompile, even after writing the
+    /// class asked for with --single-class; that source was dropped as "failed".
+    #[test]
+    fn jadx_source_written_despite_errors_is_kept_with_a_limitation() {
+        let out = tempfile::tempdir().unwrap();
+        let class = out.path().join("sources").join("app").join("lawnchair");
+        std::fs::create_dir_all(&class).unwrap();
+        std::fs::write(class.join("LawnchairApp.java"), "class LawnchairApp {}").unwrap();
+        let stderr = "ERROR - finished with errors, count: 1";
+        let (v, lim) = super::jadx_outcome(out.path(), "app.lawnchair.LawnchairApp", false, Some(1), stderr);
+        assert_eq!(v["status"], "ok", "{v}");
+        assert!(v["text"].as_str().is_some_and(|t| t.contains("LawnchairApp")));
+        assert!(v["stderr_tail"].as_str().is_some_and(|t| t.contains("finished with errors")));
+        assert_eq!(lim.map(|l| l.code), Some("jadx_partial".to_string()));
+        // A clean run attaches it with no limitation; an error with nothing written stays a failure.
+        assert!(super::jadx_outcome(out.path(), "app.lawnchair.LawnchairApp", true, Some(0), "").1.is_none());
+        let empty = tempfile::tempdir().unwrap();
+        let (v, lim) = super::jadx_outcome(empty.path(), "app.lawnchair.LawnchairApp", false, Some(1), stderr);
+        assert_eq!(v["status"], "failed");
+        assert_eq!(lim.map(|l| l.code), Some("jadx_failed".to_string()));
     }
 
     #[test]

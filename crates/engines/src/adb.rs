@@ -13,10 +13,11 @@
 //! capped) and never panic on hostile output.
 
 use craft_anything_evidence::{ErrorCode, ToolError};
-use craft_anything_platform::process::{Cancel, Output, Process};
+use craft_anything_platform::process::{Cancel, Launch, Output, Process};
 use serde::Serialize;
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Default wall-clock deadline for a quick adb command.
@@ -74,7 +75,47 @@ impl Adb {
         &self.path
     }
 
+    /// Make sure adb's server is running, started so that it outlives this process.
+    ///
+    /// Left to itself, the first adb command starts the server as its own child, inside the job
+    /// [`Process`] puts every run in, so the server died with that command: each CLI call paid
+    /// about ten seconds for a new server, and calls made at the same time killed each other's.
+    /// Once per process, when nothing answers on the server port, the server is started apart
+    /// from us: on Windows through the shell (PowerShell's Start-Process), so it inherits none of
+    /// our handles (an inherited output pipe would keep a caller waiting for our output forever)
+    /// and stays in the person's session, where USB devices are visible (a server started through
+    /// WMI saw none); elsewhere adb's own start-server already detaches it. Failures are left to
+    /// the real command.
+    fn ensure_server(&self) {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            let port = std::env::var("ANDROID_ADB_SERVER_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(5037);
+            let up = || std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300)).is_ok();
+            if up() {
+                return;
+            }
+            if cfg!(windows) {
+                // Start-Process goes through the shell, which passes no handles on; the server
+                // stays in the person's session, where it can reach USB devices.
+                let path = self.path.display().to_string().replace('\'', "''");
+                let script = format!("Start-Process -WindowStyle Hidden -FilePath '{path}' -ArgumentList 'start-server'");
+                if let Ok(launched) =
+                    Launch::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).hide_console().label("powershell").start_watched()
+                {
+                    let _ = launched.wait_timeout(Duration::from_secs(20));
+                }
+            } else if let Ok(launched) = Launch::new(&self.path).arg("start-server").label("adb").start_watched() {
+                let _ = launched.wait_timeout(Duration::from_secs(20));
+            }
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while !up() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+    }
+
     fn base(&self) -> Process {
+        self.ensure_server();
         let mut p = Process::new(&self.path)
             .timeout(self.wall)
             .stdout_cap(self.stdout_cap)

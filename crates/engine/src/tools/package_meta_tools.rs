@@ -57,7 +57,7 @@ fn default_limit() -> usize {
 
 fn formats_nuget_package_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: PagedPath = parse_params(params)?;
-    let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    let input = static_input::load(ctx, p.path.as_deref(), static_input::default_max(ctx))?;
     ctx.report(None, format!("Reading {} as a NuGet package", input.name));
     let r = nuget::inspect(&input.bytes).map_err(|e| format_err(e, "a NuGet package (a ZIP)"))?;
     ctx.cancel.check()?;

@@ -299,15 +299,17 @@ impl Default for LimitsParams {
 }
 
 /// A sane ceiling so a single capture can never tie the machine up for too long.
-const MAX_TIMEOUT_MS: u64 = 600_000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 600_000;
 
 fn runtime_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CaptureParams = parse_params(params)?;
     if p.executable.trim().is_empty() {
         return Err(ToolError::invalid("executable is empty"));
     }
-    if p.timeout_ms == 0 || p.timeout_ms > MAX_TIMEOUT_MS {
-        return Err(ToolError::invalid(format!("timeout_ms must be 1..={MAX_TIMEOUT_MS}")));
+    let max_timeout = super::limits_tools::limit(ctx.session, "capture_timeout_max_ms");
+    if p.timeout_ms == 0 || p.timeout_ms > max_timeout {
+        return Err(ToolError::invalid(format!("timeout_ms must be 1..={max_timeout}"))
+            .with_remediation("The ceiling can be changed for this session with settings_limits_set (capture_timeout_max_ms)."));
     }
     for k in p.environment.keys() {
         if k == capture::RUN_ID_ENV {

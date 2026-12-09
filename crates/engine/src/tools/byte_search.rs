@@ -184,7 +184,7 @@ fn native_bytes_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     if p.path.is_none() {
         select_document(ctx, &p.document)?;
     }
-    let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    let input = static_input::load(ctx, p.path.as_deref(), static_input::default_max(ctx))?;
     ctx.report(None, format!("Searching {} ({} bytes)", input.name, input.bytes.len()));
 
     // Address mapping for native programs: the cached image for the active target, a fresh parse for a path.

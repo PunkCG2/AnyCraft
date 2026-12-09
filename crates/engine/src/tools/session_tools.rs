@@ -365,7 +365,7 @@ pub struct ExportParams {
     pub overwrite: bool,
 }
 
-fn core_evidence_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+pub(crate) fn core_evidence_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ExportParams = parse_params(params)?;
     let path = PathBuf::from(&p.path);
     if !path.is_absolute() {
@@ -396,12 +396,12 @@ pub struct ImportParams {
 }
 
 /// Bundles bigger than this are refused (a bundle is text; 512 MiB is far beyond any real one).
-const MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 
 fn core_evidence_import(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: ImportParams = parse_params(params)?;
     let path = PathBuf::from(&p.path);
-    let bytes = craft_anything_platform::fs::read_file_capped(&path, MAX_BUNDLE_BYTES)?;
+    let bytes = craft_anything_platform::fs::read_file_capped(&path, super::limits_tools::limit(ctx.session, "evidence_import_max_bytes"))?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| ToolError::invalid(format!("not a bundle: {e}")))?;
     if v.get("format").and_then(Value::as_str) != Some(BUNDLE_FORMAT) {
         return Err(ToolError::invalid("not a Craft Anything evidence bundle"));

@@ -54,7 +54,7 @@ fn read_bare(bytes: &[u8], version: &str) -> Result<PycFile, ToolError> {
 
 fn formats_bytecode_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: PycParams = parse_params(params)?;
-    let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    let input = static_input::load(ctx, p.path.as_deref(), static_input::default_max(ctx))?;
     ctx.report(None, format!("Reading {} as compiled Python", input.name));
     let file = match p.python_version.as_deref() {
         Some(version) => read_bare(&input.bytes, version)?,

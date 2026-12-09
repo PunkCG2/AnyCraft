@@ -21,6 +21,8 @@ use craft_anything_evidence::{Environment, EvidenceBuilder, ToolError};
 pub mod investigation_tools;
 // Readable Markdown/HTML investigation reports from findings + evidence.
 pub mod evidence_groups;
+pub mod guidance_tools;
+pub mod limits_tools;
 pub mod native_annotate;
 pub mod native_common;
 pub mod native_formats;
@@ -30,6 +32,7 @@ pub mod native_workflows;
 pub mod report_tools;
 pub mod session_tools;
 mod triage_described;
+pub mod workflow_tools;
 // Shared input helpers for the built-in format tools.
 pub mod static_input;
 // Android apps (APK, DEX, resources, Flutter, JEB).
@@ -131,6 +134,9 @@ pub mod rizin_session_tools;
 pub fn all() -> Vec<crate::ToolSpec> {
     let mut v = Vec::new();
     v.extend(session_tools::specs());
+    v.extend(guidance_tools::specs());
+    v.extend(limits_tools::specs());
+    v.extend(workflow_tools::specs());
     v.extend(evidence_groups::specs());
     v.extend(artifact_tools::specs());
     v.extend(js_tools::specs());

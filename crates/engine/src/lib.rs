@@ -114,6 +114,61 @@ impl Availability {
     }
 }
 
+/// Whether `spec` can run in `session` right now, and if not why and how to fix it.
+pub(crate) fn tool_availability(spec: &ToolSpec, session: &Session) -> Availability {
+    if let Some(no) = clean_room::availability(spec.id, session.clean_room()) {
+        return no;
+    }
+    match spec.requires {
+        Requires::Nothing => Availability::ok(),
+        Requires::Target => {
+            if session.active_id().is_some() {
+                Availability::ok()
+            } else {
+                Availability::no("Nothing is open yet.", "Open a file, app or folder first.")
+            }
+        }
+        Requires::Ghidra => {
+            if !session.clean_room() {
+                let st = session.settings.ghidra_status();
+                if st.state.usable() {
+                    Availability::ok()
+                } else {
+                    // The verdict looked up once, so the words can't describe another state.
+                    let (reason, remediation) = tools::deep::why_not_ghidra(&st);
+                    Availability::no(reason, remediation)
+                }
+            } else {
+                Availability::no("This needs Deep mode (with Ghidra), and you're in Clean room mode.", "Turn on Deep mode in the title bar or Settings.")
+            }
+        }
+        Requires::Engine(id) => match session.settings.engine_path(id) {
+            Some(_) => Availability::ok(),
+            None => {
+                let (reason, remediation) = session.settings.engine_not_found(id);
+                Availability::no(reason, remediation)
+            }
+        },
+        Requires::Os(hosts) => {
+            if hosts.contains(&std::env::consts::OS) {
+                Availability::ok()
+            } else {
+                let names = hosts.iter().map(|h| match *h {
+                    "macos" => "macOS",
+                    "windows" => "Windows",
+                    "linux" => "Linux",
+                    other => other,
+                });
+                let names = names.collect::<Vec<_>>().join(" or ");
+                Availability::no(
+                    format!("This needs {names} and is not available on this host ({}).", craft_anything_evidence::host_triple()),
+                    format!("Run it on {names}."),
+                )
+            }
+        }
+    }
+}
+
 /// The engine. Cheap to share behind an `Arc`.
 pub struct Engine {
     registry: Registry,
@@ -285,57 +340,7 @@ impl Engine {
     }
 
     pub fn availability(&self, spec: &ToolSpec, session: &Session) -> Availability {
-        if let Some(no) = clean_room::availability(spec.id, session.clean_room()) {
-            return no;
-        }
-        match spec.requires {
-            Requires::Nothing => Availability::ok(),
-            Requires::Target => {
-                if session.active_id().is_some() {
-                    Availability::ok()
-                } else {
-                    Availability::no("Nothing is open yet.", "Open a file, app or folder first.")
-                }
-            }
-            Requires::Ghidra => {
-                if !session.clean_room() {
-                    let st = session.settings.ghidra_status();
-                    if st.state.usable() {
-                        Availability::ok()
-                    } else {
-                        // The verdict looked up once, so the words can't describe another state.
-                        let (reason, remediation) = tools::deep::why_not_ghidra(&st);
-                        Availability::no(reason, remediation)
-                    }
-                } else {
-                    Availability::no("This needs Deep mode (with Ghidra), and you're in Clean room mode.", "Turn on Deep mode in the title bar or Settings.")
-                }
-            }
-            Requires::Engine(id) => match session.settings.engine_path(id) {
-                Some(_) => Availability::ok(),
-                None => {
-                    let (reason, remediation) = session.settings.engine_not_found(id);
-                    Availability::no(reason, remediation)
-                }
-            },
-            Requires::Os(hosts) => {
-                if hosts.contains(&std::env::consts::OS) {
-                    Availability::ok()
-                } else {
-                    let names = hosts.iter().map(|h| match *h {
-                        "macos" => "macOS",
-                        "windows" => "Windows",
-                        "linux" => "Linux",
-                        other => other,
-                    });
-                    let names = names.collect::<Vec<_>>().join(" or ");
-                    Availability::no(
-                        format!("This needs {names} and is not available on this host ({}).", craft_anything_evidence::host_triple()),
-                        format!("Run it on {names}."),
-                    )
-                }
-            }
-        }
+        tool_availability(spec, session)
     }
 
     /// Run a tool by id. When a project is open, the call is appended to its journal.

@@ -150,7 +150,7 @@ pub struct InventoryParams {
 }
 
 fn load(ctx: &Ctx<'_>, path: Option<&str>) -> Result<Input, ToolError> {
-    let input = static_input::load(ctx, path, static_input::DEFAULT_MAX_BYTES)?;
+    let input = static_input::load(ctx, path, static_input::default_max(ctx))?;
     if !pcap::is_capture(&input.bytes) {
         return Err(ToolError::new(ErrorCode::NotSupported, format!("{} is not a pcap or pcapng capture", input.name))
             .with_remediation("Save the capture as .pcap or .pcapng (for example from Wireshark: File → Save As). HAR files go to web_recording_show."));

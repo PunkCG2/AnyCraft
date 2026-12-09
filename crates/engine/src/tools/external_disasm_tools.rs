@@ -148,7 +148,7 @@ pub struct IlspyParams {
 
 /// The file to hand to the external tool, with its evidence subject.
 pub(super) fn input_file(ctx: &Ctx<'_>, path: Option<&str>) -> Result<(PathBuf, Subject), ToolError> {
-    let i = static_input::load(ctx, path, static_input::DEFAULT_MAX_BYTES)?;
+    let i = static_input::load(ctx, path, static_input::default_max(ctx))?;
     Ok((i.path, i.subject))
 }
 
@@ -396,7 +396,7 @@ fn ilspy_args(op: IlspyOperation, type_name: Option<&str>, file: &Path) -> Resul
 
 fn managed_ilspy_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: IlspyParams = parse_params(params)?;
-    let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    let input = static_input::load(ctx, p.path.as_deref(), static_input::default_max(ctx))?;
     if !craft_anything_formats::pe_is_managed(&input.bytes) {
         return Err(ToolError::unsupported(format!("{} is not a .NET assembly", input.name))
             .with_remediation("ILSpy reads .NET programs and libraries (.exe or .dll with .NET metadata)."));

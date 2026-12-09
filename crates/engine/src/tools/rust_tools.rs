@@ -38,7 +38,7 @@ pub struct RustParams {
 
 fn native_rust_binary_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: RustParams = parse_params(params)?;
-    let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    let input = static_input::load(ctx, p.path.as_deref(), static_input::default_max(ctx))?;
     ctx.report(None, format!("Looking for Rust fingerprints in {}", input.name));
     let bin = craft_anything_formats::parse_binary(&input.bytes).ok();
     ctx.cancel.check()?;

@@ -102,7 +102,7 @@ fn firmware_devicetree_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     if !VIEWS.contains(&view.as_str()) {
         return Err(bad_view(&view, &VIEWS));
     }
-    let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    let input = static_input::load(ctx, p.path.as_deref(), static_input::default_max(ctx))?;
     ctx.report(None, format!("Reading {} as a devicetree blob", input.name));
     let candidates = devicetree::scan(&input.bytes, 64);
     let start = match p.image_offset {
@@ -234,7 +234,7 @@ fn formats_v8_cache_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     if !(1..=65_536).contains(&p.max_strings) {
         return Err(ToolError::invalid("max_strings must be 1 to 65536"));
     }
-    let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    let input = static_input::load(ctx, p.path.as_deref(), static_input::default_max(ctx))?;
     ctx.report(None, format!("Reading {} as a V8 code cache", input.name));
     let c = v8cache::parse(&input.bytes).map_err(|e| format_err(e, "a V8 code cache"))?;
     let payload = input.bytes.get(c.payload_offset..).unwrap_or(&[]);
@@ -309,7 +309,7 @@ fn formats_erlang_beam_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     if !VIEWS.contains(&view.as_str()) {
         return Err(bad_view(&view, &VIEWS));
     }
-    let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    let input = static_input::load(ctx, p.path.as_deref(), static_input::default_max(ctx))?;
     ctx.report(None, format!("Reading {} as a BEAM file", input.name));
     let b = beam::parse(&input.bytes).map_err(|e| format_err(e, "an Erlang BEAM file"))?;
     ctx.cancel.check()?;

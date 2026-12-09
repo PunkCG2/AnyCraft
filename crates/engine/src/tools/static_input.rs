@@ -13,6 +13,11 @@ use std::sync::Arc;
 /// Default cap for inputs read into memory (256 MiB).
 pub const DEFAULT_MAX_BYTES: u64 = 256 << 20;
 
+/// The cap in force for this session: [`DEFAULT_MAX_BYTES`] unless `settings_limits_set` changed it.
+pub fn default_max(ctx: &Ctx<'_>) -> u64 {
+    super::limits_tools::limit(ctx.session, "static_read_max_bytes")
+}
+
 /// A file read for a format tool.
 #[derive(Debug, Clone)]
 pub struct Input {

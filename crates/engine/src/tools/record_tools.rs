@@ -165,7 +165,7 @@ fn web_playwright_trace_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     if !VIEWS.contains(&view.as_str()) {
         return Err(bad_view(&view, &VIEWS));
     }
-    let input = static_input::load(ctx, p.path.as_deref(), static_input::DEFAULT_MAX_BYTES)?;
+    let input = static_input::load(ctx, p.path.as_deref(), static_input::default_max(ctx))?;
     ctx.report(None, format!("Reading {} as a Playwright trace", input.name));
     let t = playwright_trace::parse(&input.bytes).map_err(|e| format_err(e, "a Playwright trace archive"))?;
     ctx.cancel.check()?;

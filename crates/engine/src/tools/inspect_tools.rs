@@ -170,6 +170,8 @@ fn native_loadconfig_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
                 "present"
             } else if dll & 0x4000 != 0 {
                 "requested"
+            } else if has_flag("CF_INSTRUMENTED") {
+                "instrumented, not marked guard-aware in the DLL characteristics"
             } else {
                 "absent"
             },
@@ -270,7 +272,7 @@ fn formats_entropy_runs_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     let p: EntropyParams = parse_params(params)?;
     let input = load(ctx, p.path.as_deref(), MAX_STREAM)?;
     let a = entropy_runs::analyze(&input.bytes, p.window_offset, p.window_length, p.block_size).map_err(|e| ToolError::invalid(e.to_string()))?;
-    let file_entropy = (craft_anything_formats::entropy(&input.bytes) * 1000.0).round() / 1000.0;
+    let file_entropy = entropy_runs::round3(craft_anything_formats::entropy(&input.bytes));
     let mut longest: Vec<&entropy_runs::Run> = a.runs.iter().collect();
     longest.sort_by(|x, y| y.length.cmp(&x.length).then(x.offset.cmp(&y.offset)));
     longest.truncate(10);

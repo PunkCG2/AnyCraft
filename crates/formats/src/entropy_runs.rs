@@ -5,9 +5,9 @@ use crate::entropy;
 use serde::Serialize;
 
 /// Blocks at or above this entropy (bits per byte) are "high".
-pub const HIGH: f32 = 7.2;
+pub const HIGH: f64 = 7.2;
 /// Blocks at or below this entropy are "low".
-pub const LOW: f32 = 1.0;
+pub const LOW: f64 = 1.0;
 /// Largest number of blocks one call produces.
 pub const MAX_BLOCKS: usize = 32_768;
 
@@ -15,7 +15,7 @@ pub const MAX_BLOCKS: usize = 32_768;
 pub struct Block {
     pub offset: u64,
     pub length: u64,
-    pub entropy: f32,
+    pub entropy: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -25,7 +25,7 @@ pub struct Run {
     pub offset: u64,
     pub length: u64,
     pub blocks: usize,
-    pub mean_entropy: f32,
+    pub mean_entropy: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -36,7 +36,7 @@ pub struct Analysis {
     pub blocks: Vec<Block>,
     pub runs: Vec<Run>,
     /// Entropy of the whole window.
-    pub window_entropy: f32,
+    pub window_entropy: f64,
 }
 
 /// Why a window cannot be analysed.
@@ -59,6 +59,11 @@ impl std::fmt::Display for EntropyError {
     }
 }
 
+/// Entropy rounded to three decimals, widened without the noise a plain `f32` to `f64` cast adds.
+pub fn round3(e: f32) -> f64 {
+    (f64::from(e) * 1000.0).round() / 1000.0
+}
+
 /// Analyse `data[offset..offset+length]` (the length is cut to the end of the data).
 pub fn analyze(data: &[u8], offset: u64, length: Option<u64>, block_size: usize) -> Result<Analysis, EntropyError> {
     if !block_size.is_power_of_two() || !(256..=65_536).contains(&block_size) {
@@ -78,11 +83,11 @@ pub fn analyze(data: &[u8], offset: u64, length: Option<u64>, block_size: usize)
     let blocks: Vec<Block> = window
         .chunks(block_size)
         .enumerate()
-        .map(|(i, c)| Block { offset: (start + i * block_size) as u64, length: c.len() as u64, entropy: (entropy(c) * 1000.0).round() / 1000.0 })
+        .map(|(i, c)| Block { offset: (start + i * block_size) as u64, length: c.len() as u64, entropy: round3(entropy(c)) })
         .collect();
     let mut runs: Vec<Run> = Vec::new();
     let mut open: Option<(&'static str, usize, usize, f64)> = None; // kind, first block, count, entropy sum
-    let class = |e: f32| {
+    let class = |e: f64| {
         if e >= HIGH {
             Some("high")
         } else if e <= LOW {
@@ -100,7 +105,7 @@ pub fn analyze(data: &[u8], offset: u64, length: Option<u64>, block_size: usize)
                 offset: a.offset,
                 length: b.offset + b.length - a.offset,
                 blocks: n,
-                mean_entropy: ((sum / n as f64) * 1000.0).round() as f32 / 1000.0,
+                mean_entropy: (sum / n as f64 * 1000.0).round() / 1000.0,
             });
         }
     };
@@ -108,24 +113,17 @@ pub fn analyze(data: &[u8], offset: u64, length: Option<u64>, block_size: usize)
         match (class(b.entropy), open.as_mut()) {
             (Some(k), Some((ok, _, n, sum))) if *ok == k => {
                 *n += 1;
-                *sum += f64::from(b.entropy);
+                *sum += b.entropy;
             }
             (Some(k), _) => {
                 flush(&mut open, &mut runs);
-                open = Some((k, i, 1, f64::from(b.entropy)));
+                open = Some((k, i, 1, b.entropy));
             }
             (None, _) => flush(&mut open, &mut runs),
         }
     }
     flush(&mut open, &mut runs);
-    Ok(Analysis {
-        window_offset: start as u64,
-        window_length: len as u64,
-        block_size,
-        blocks,
-        runs,
-        window_entropy: (entropy(window) * 1000.0).round() / 1000.0,
-    })
+    Ok(Analysis { window_offset: start as u64, window_length: len as u64, block_size, blocks, runs, window_entropy: round3(entropy(window)) })
 }
 
 #[cfg(test)]

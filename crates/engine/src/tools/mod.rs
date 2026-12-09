@@ -119,6 +119,7 @@ pub mod python_tools;
 // Package metadata, binary blobs and saved records read offline (NuGet, Maven, devicetree, V8 cache, BEAM, crash reports, traces, API contracts, JNI).
 pub mod blob_tools;
 pub mod package_meta_tools;
+pub mod package_static_tools;
 pub mod record_tools;
 pub mod static_report;
 // Text sources (scripts, Markdown, settings) read as text, a page of lines at a time.
@@ -180,6 +181,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(python_tools::specs());
     v.extend(blob_tools::specs());
     v.extend(package_meta_tools::specs());
+    v.extend(package_static_tools::specs());
     v.extend(record_tools::specs());
     v.extend(text_tools::specs());
     v.extend(game_archive_tools::specs());

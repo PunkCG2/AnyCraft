@@ -2,12 +2,13 @@
 //! ICC colour profiles, Windows security catalogs and firmware images; and about files whose
 //! general kind (ZIP, text, unknown) hides what they are: NuGet packages, Fiddler and Playwright
 //! archives, mitmproxy flows, OpenAPI documents, Apple crash reports, shortcuts, V8 code caches,
-//! devicetree blobs, Erlang modules, NTFS change journals and packed files such as disk images.
+//! devicetree blobs, Erlang modules, Debian packages, VS Code extensions, OCI image-layout folders,
+//! LabVIEW files, NTFS change journals and packed files such as disk images.
 //! Each kind gets a plain sentence, the facts behind it and next steps (with arguments where we
 //! know them).
 
 use crate::target::{Target, TargetKind};
-use craft_anything_formats::{beam, catalog, devicetree, firmware, ips, lnk, media, packed, usn, v8cache, zip};
+use craft_anything_formats::{beam, catalog, devicetree, firmware, ips, labview, lnk, media, packed, usn, v8cache, zip};
 use serde_json::{Value, json};
 
 /// A finished description of one file.
@@ -34,8 +35,25 @@ pub fn described(t: &Target) -> Option<Described> {
         TargetKind::ColorProfile => color_profile(t),
         TargetKind::Catalog => catalog_file(t),
         TargetKind::Firmware => firmware_image(t),
+        TargetKind::Directory => oci_layout_dir(t),
         _ => None,
     }
+}
+
+/// An OCI image-layout folder: `oci-layout` and `index.json` side by side.
+fn oci_layout_dir(t: &Target) -> Option<Described> {
+    if !t.path.join("oci-layout").is_file() || !t.path.join("index.json").is_file() {
+        return None;
+    }
+    let path = t.path.display().to_string();
+    Some(one(
+        format!("{} is an OCI image layout: a container image stored as a folder of manifests and content-addressed blobs.", t.name),
+        vec!["core", "formats"],
+        "formats_oci_layout_show",
+        &path,
+        "read the image's config and layers and check every blob's digest",
+        json!({"format": "oci-image-layout"}),
+    ))
 }
 
 fn image(t: &Target) -> Described {
@@ -178,6 +196,16 @@ fn by_content(t: &Target) -> Option<Described> {
                 json!({"format": "nupkg"}),
             ));
         }
+        if has(&|m| m == "extension.vsixmanifest") && has(&|m| m == "extension/package.json") {
+            return Some(one(
+                format!("{n} is a VS Code extension package (.vsix)."),
+                vec!["core", "formats"],
+                "formats_vsix_extension_show",
+                &path,
+                "read its identity, entry points, activation events and native code",
+                json!({"format": "vsix"}),
+            ));
+        }
         if has(&|m| m.starts_with("raw/") && m.ends_with("_c.txt")) {
             return Some(one(
                 format!("{n} is a Fiddler session archive (.saz): recorded web requests and responses."),
@@ -199,6 +227,26 @@ fn by_content(t: &Target) -> Option<Described> {
             ));
         }
         return None;
+    }
+    if b.starts_with(b"!<arch>\n") && b.get(8..72).is_some_and(|h| h.starts_with(b"debian-binary")) {
+        return Some(one(
+            format!("{n} is a Debian package (.deb): an ar archive of package metadata and the files it installs."),
+            vec!["core", "formats"],
+            "formats_deb_package_show",
+            &path,
+            "read its control fields, dependencies, maintainer scripts and file inventory",
+            json!({"format": "deb"}),
+        ));
+    }
+    if labview::looks_like_rsrc(b) {
+        return Some(one(
+            format!("{n} is a LabVIEW resource container (.vi, .ctl or .llb): a graphical program or library saved by LabVIEW."),
+            vec!["core", "formats"],
+            "formats_labview_rsrc_show",
+            &path,
+            "read its LabVIEW version and block inventory",
+            json!({"format": "labview-rsrc"}),
+        ));
     }
     if lnk::is_shortcut(b) {
         return Some(one(
@@ -331,8 +379,26 @@ mod tests {
         assert_eq!(kind_of("p.nupkg", nupkg).as_deref(), Some("nupkg"));
         let saz = tk::electron::zip_stored(&[("raw/01_c.txt", b"GET / HTTP/1.1\r\n\r\n"), ("raw/01_s.txt", b"HTTP/1.1 200 OK\r\n\r\n")]);
         assert_eq!(kind_of("s.saz", saz).as_deref(), Some("saz"));
+        let vsix = tk::electron::zip_stored(&[("extension.vsixmanifest", b"<PackageManifest/>"), ("extension/package.json", b"{}")]);
+        assert_eq!(kind_of("e.vsix", vsix).as_deref(), Some("vsix"));
+        let deb = tk::packages::ar(&[("debian-binary", b"2.0\n"), ("control.tar", b""), ("data.tar", b"")]);
+        assert_eq!(kind_of("p.deb", deb).as_deref(), Some("deb"));
+        let mut vi = b"RSRC\r\n\0\x03LVINLBVW".to_vec();
+        vi.extend_from_slice(&[0u8; 40]);
+        assert_eq!(kind_of("a.vi", vi).as_deref(), Some("labview-rsrc"));
         let api = br#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{}}"#.to_vec();
         assert_eq!(kind_of("api.json", api).as_deref(), Some("openapi"));
+    }
+
+    #[test]
+    fn an_oci_layout_folder_is_named_and_an_ordinary_folder_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Target::load(dir.path()).unwrap();
+        assert!(described(&t).is_none());
+        std::fs::write(dir.path().join("oci-layout"), b"{}").unwrap();
+        std::fs::write(dir.path().join("index.json"), b"{}").unwrap();
+        let t = Target::load(dir.path()).unwrap();
+        assert_eq!(described(&t).map(|d| d.facts["format"].as_str().unwrap_or_default().to_string()).as_deref(), Some("oci-image-layout"));
     }
 
     #[test]

@@ -38,10 +38,10 @@ Binwalk 3 has no Windows release; it is built with `cargo install` (about 10 min
 Bundled: Java, Ghidra, adb, JADX, Apktool, Vineflower, Rizin (only `rizin.exe` and `share\`), objdump, GDB with its
 Python, rtl_433, mitmdump, Binwalk 3, unblob, ilspycmd, `tshark` (unpacked from Wireshark's signed MSI with
 `msiexec /a`, which installs nothing; the GUI and its Qt and media libraries are left out, about 146 MB)), YARA 4.6.0
-(`yara64.exe`, BSD-3-Clause; no rules bundled).
+(`yara64.exe`, BSD-3-Clause; no rules bundled), Frida 17 with frida-tools (frozen by
+`frida\build-frida.ps1` into `frida\dist\frida`, about 217 MB, wxWindows Library Licence 3.1).
 
-Not bundled: a Chromium browser, Unity, Unreal, Godot (too big); Frida (Python package, needs Python);
-the Wireshark GUI; LLDB (macOS only).
+Not bundled: a Chromium browser, Unity, Unreal, Godot (too big); the Wireshark GUI; LLDB (macOS only).
 
 ## Licences
 

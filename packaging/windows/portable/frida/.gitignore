@@ -1,0 +1,5 @@
+# Everything build-frida.ps1 creates
+/venv/
+/build/
+/dist/
+*.log

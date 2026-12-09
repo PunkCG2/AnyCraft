@@ -16,6 +16,7 @@
       mitmdump\          mitmdump                                    downloaded from mitmproxy.org (SHA-256 pinned)
       tshark\            tshark (no GUI)                             unpacked from wireshark.org's MSI (SHA-256 pinned)
       yara\              YARA (yara64.exe, yarac64.exe)              downloaded from GitHub (SHA-256 pinned)
+      frida\             frida, frida-ps, frida-ls-devices, frida-trace  copied from -FridaDist (frida\build-frida.ps1)
       binwalk\           Binwalk 3                                   built with cargo from crates.io
       ilspy\             ilspycmd (needs a .NET runtime on the PC)   dotnet tool install
 
@@ -24,7 +25,7 @@
   Ghidra gets JAVA_HOME from engines\jdk at launch, so no absolute path is written anywhere and the
   folder can be moved or copied to another PC.
 
-  Left out on purpose: browsers, Unity, Unreal, Godot (too big); Frida (Python package, needs Python);
+  Left out on purpose: browsers, Unity, Unreal, Godot (too big);
   LLDB (macOS only).
 
 .EXAMPLE
@@ -45,6 +46,8 @@ param(
   [string] $BinwalkRoot = (Join-Path $Source 'target\binwalk'),
   # Output of unblob\build-unblob.ps1 (a folder with unblob.exe); left out if absent.
   [string] $UnblobDist  = (Join-Path $PSScriptRoot 'unblob\dist\unblob'),
+  # The frozen Frida tools (frida\build-frida.ps1 makes them).
+  [string] $FridaDist   = (Join-Path $PSScriptRoot 'frida\dist\frida'),
   [switch] $SkipBuild,
   [switch] $Zip
 )
@@ -219,6 +222,18 @@ try {
   Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/VirusTotal/yara/v4.6.0/COPYING' -OutFile (Join-Path $yr 'COPYING') -UseBasicParsing
   Invoke-Native 'yara --version' { & (Join-Path $yr 'yara64.exe') --version }
 
+  # ---- Frida (frida-tools frozen with PyInstaller, so the folder can move: pip's launchers hold
+  # an absolute python.exe path) ---------------------------------------------------------------------
+  if (Test-Path (Join-Path $FridaDist 'frida.exe')) {
+    Write-Host "==> Frida: copy $FridaDist"
+    $fr = Join-Path $Engines 'frida'
+    if (Test-Path $fr) { Remove-Item -Recurse -Force $fr }
+    Copy-Item -Recurse $FridaDist $fr
+    Invoke-Native 'frida --version' { & (Join-Path $fr 'frida.exe') --version }
+  } else {
+    Write-Warning "Frida not bundled: $FridaDist\frida.exe is missing (run frida\build-frida.ps1)"
+  }
+
   # ---- binwalk 3 (Rust; no Windows release, built from crates.io) -------------------------------
   $bw = Join-Path $BinwalkRoot 'bin\binwalk.exe'
   if (-not (Test-Path $bw)) {
@@ -277,13 +292,14 @@ Engines bundled in CraftAnythingData\engines (each keeps its own licence inside 
   mitmdump    mitmproxy's mitmdump (MIT)
   tshark      Wireshark's tshark and its command-line tools (GPL-2.0), without the GUI
   yara        YARA (BSD-3-Clause); no rules are bundled, scans use rule files you pass
+  frida       Frida and frida-tools (wxWindows Library Licence 3.1), frozen with their Python runtime
   binwalk     Binwalk 3 (MIT); extraction of some formats still calls external unpackers (7z, unsquashfs...)
   ilspy       ilspycmd (MIT); needs a .NET 8+ runtime installed on the PC
   unblob      unblob Windows port (MIT) with 7-Zip, unar, lz4, zstd, lzop, upx, xz, simg2img, lzip and libmagic;
               ext2/3/4 and standard SquashFS go through 7-Zip; vendor SquashFS, partclone, EROFS and
               lzip recovery are not available on Windows
 
-Not bundled: a Chromium browser, Unity, Unreal, Godot, Frida, the Wireshark GUI and LLDB (macOS only).
+Not bundled: a Chromium browser, Unity, Unreal, Godot, the Wireshark GUI and LLDB (macOS only).
 "@ | Set-Content (Join-Path $Out 'ENGINES.txt')
 
 # ---- check: the staged CLI, with no JAVA_HOME and no MinGW on PATH -------------------------------

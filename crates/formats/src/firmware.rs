@@ -238,6 +238,8 @@ pub enum Family {
     DeviceTree,
     Executable,
     Crypto,
+    /// BIOS/UEFI volumes, AMD platform directories and microcontroller flash images.
+    PlatformFirmware,
 }
 
 /// What extraction can do with a region.
@@ -395,6 +397,29 @@ impl<'a> Scanner<'a> {
             b'A' if self.at(i, b"ANDROID!") => self.android_boot(i),
             0x7f if self.at(i, b"\x7fELF") => self.elf(i),
             0xfe | 0xce | 0xcf => self.macho(i),
+            b'$' if i.is_multiple_of(0x400) => amd_directory_at(self.data, i).map(|d| {
+                let what = if d.kind == "$BHD" || d.kind == "$BL2" { "BIOS" } else { "PSP" };
+                reg(
+                    i,
+                    None,
+                    "amd_directory",
+                    Family::PlatformFirmware,
+                    format!("AMD {what} directory {} with {} entries", d.kind, d.entries),
+                    "medium",
+                    Unpack::Carve,
+                    json!({"cookie": d.kind, "entries": d.entries}),
+                )
+            }),
+            0xaa if AMD_EFS_OFFSETS.contains(&i) && self.at(i, &[0xaa, 0x55, 0xaa, 0x55]) => Some(reg(
+                i,
+                None,
+                "amd_embedded_firmware",
+                Family::PlatformFirmware,
+                "AMD embedded firmware structure (points at the platform security processor and BIOS directories)".into(),
+                "medium",
+                Unpack::Carve,
+                json!({}),
+            )),
             _ => None,
         }
     }
@@ -406,6 +431,7 @@ impl<'a> Scanner<'a> {
             b'u' if self.at(i, b"ustar") => self.tar(i.checked_sub(257)?),
             0x53 if self.at(i, &[0x53, 0xef]) => self.ext(i.checked_sub(0x438)?),
             b'C' if self.at(i, b"CD001") => self.iso(i.checked_sub(0x8001)?),
+            b'_' if self.at(i, b"_FVH") => uefi_volume_at(self.data, i.checked_sub(0x28)?).map(|v| uefi_region(&v)),
             _ => None,
         }
     }
@@ -1598,6 +1624,18 @@ pub fn scan(data: &[u8], opts: &ScanOptions, stop: &dyn Fn() -> bool) -> ScanRes
         exhausted: Vec::new(),
     };
     let mut out = ScanResult::default();
+    if let Some(c) = cortex_m_image(data) {
+        out.regions.push(reg(
+            0,
+            Some(64),
+            "cortex_m_firmware",
+            Family::PlatformFirmware,
+            format!("ARM Cortex-M flash image: vector table points into flash at {:#x}, reset handler {:#x}", c.load_address, c.reset_handler),
+            "medium",
+            Unpack::Carve,
+            json!({"load_address": c.load_address, "initial_sp": c.initial_sp, "reset_handler": c.reset_handler, "valid_handlers": c.valid_handlers}),
+        ));
+    }
     let mut skip_until = 0usize;
     let mut i = 0usize;
     while i < data.len() {
@@ -1639,6 +1677,201 @@ pub fn scan(data: &[u8], opts: &ScanOptions, stop: &dyn Fn() -> bool) -> ScanRes
         out.warnings.push("cpio CRC checksum byte budget spent (some member data was not verified)".into());
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Platform firmware: UEFI firmware volumes, AMD embedded firmware, Cortex-M flash images
+
+/// Most bytes searched for firmware volumes when only asking "is this a BIOS image".
+const PLATFORM_SCAN_LIMIT: usize = 64 << 20;
+/// Most firmware volumes listed.
+const MAX_VOLUMES: usize = 4096;
+/// Where the AMD embedded firmware structure may sit (its `AA 55 AA 55` signature).
+const AMD_EFS_OFFSETS: [usize; 6] = [0x02_0000, 0x82_0000, 0xc2_0000, 0xe2_0000, 0xf2_0000, 0xfa_0000];
+
+/// A UEFI firmware volume (UEFI PI specification, volume header with `_FVH` at +0x28).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UefiVolume {
+    pub offset: u64,
+    /// Volume length, cut to the bytes available.
+    pub length: u64,
+    /// `ffs2`, `ffs3` or `other` (a different file system GUID).
+    pub file_system: &'static str,
+    pub revision: u8,
+    pub truncated: bool,
+}
+
+/// Check the volume header at `start`: signature, plausible lengths and its 16-bit checksum.
+pub fn uefi_volume_at(data: &[u8], start: usize) -> Option<UefiVolume> {
+    let r = Reader::new(data);
+    if r.slice(start.checked_add(0x28)?, 4)? != b"_FVH" {
+        return None;
+    }
+    let declared = r.u64_le(start + 0x20)?;
+    let header_len = usize::from(r.u16_le(start + 0x30)?);
+    let revision = r.u8(start + 0x37)?;
+    if header_len < 0x38 || header_len % 2 != 0 || declared < header_len as u64 || !(1..=2).contains(&revision) {
+        return None;
+    }
+    let header = r.slice(start, header_len)?;
+    let sum = header.as_chunks::<2>().0.iter().fold(0u16, |acc, c| acc.wrapping_add(u16::from_le_bytes(*c)));
+    if sum != 0 {
+        return None;
+    }
+    // The file system GUID, in its stored (mixed-endian) byte order.
+    let file_system = match r.slice(start + 0x10, 16)? {
+        [0x78, 0xe5, 0x8c, 0x8c, 0x3d, 0x8a, 0x1c, 0x4f, 0x99, 0x35, 0x89, 0x61, 0x85, 0xc3, 0x2d, 0xd3] => "ffs2",
+        [0x7a, 0xc0, 0x73, 0x54, 0xcb, 0x3d, 0xca, 0x4d, 0xbd, 0x6f, 0x1e, 0x96, 0x89, 0xe7, 0x34, 0x9a] => "ffs3",
+        _ => "other",
+    };
+    let avail = (data.len() - start) as u64;
+    let (length, truncated) = if declared > avail { (avail, true) } else { (declared, false) };
+    Some(UefiVolume { offset: start as u64, length, file_system, revision, truncated })
+}
+
+/// An AMD platform security processor (`$PSP`, `$PL2`) or BIOS (`$BHD`, `$BL2`) directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AmdDirectory {
+    pub offset: u64,
+    /// `$PSP`, `$PL2`, `$BHD` or `$BL2`.
+    pub kind: &'static str,
+    pub entries: u32,
+}
+
+/// A directory header at `i`: four-character cookie, checksum, entry count, then 16-byte entries.
+pub fn amd_directory_at(data: &[u8], i: usize) -> Option<AmdDirectory> {
+    let r = Reader::new(data);
+    let kind = match r.slice(i, 4)? {
+        b"$PSP" => "$PSP",
+        b"$PL2" => "$PL2",
+        b"$BHD" => "$BHD",
+        b"$BL2" => "$BL2",
+        _ => return None,
+    };
+    let entries = r.u32_le(i + 8)?;
+    if !(1..=0x200).contains(&entries) {
+        return None;
+    }
+    let table = r.slice(i + 16, (entries as usize).checked_mul(16)?)?;
+    // An erased table (all 0xFF) or an empty one is not a directory.
+    if table.iter().all(|b| *b == 0xff) || table.iter().all(|b| *b == 0) {
+        return None;
+    }
+    Some(AmdDirectory { offset: i as u64, kind, entries })
+}
+
+/// What a BIOS/UEFI flash image holds, as far as headers say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlatformFirmware {
+    pub volumes: Vec<UefiVolume>,
+    /// More volumes than `volumes` lists.
+    pub volumes_truncated: bool,
+    /// Where the AMD embedded firmware signature was found.
+    pub amd_efs: Option<u64>,
+    pub amd_directories: Vec<AmdDirectory>,
+}
+
+/// Find UEFI firmware volumes and AMD embedded firmware structures. `None` unless the image has
+/// at least one valid volume, or the AMD signature together with one of its directories.
+pub fn platform_firmware(data: &[u8]) -> Option<PlatformFirmware> {
+    let window = data.get(..data.len().min(PLATFORM_SCAN_LIMIT))?;
+    let mut volumes = Vec::new();
+    let mut truncated = false;
+    let mut start = 0usize;
+    while start.saturating_add(0x38) <= window.len() {
+        if window.get(start + 0x28..start + 0x2c) == Some(b"_FVH")
+            && let Some(v) = uefi_volume_at(window, start)
+        {
+            if volumes.len() >= MAX_VOLUMES {
+                truncated = true;
+                break;
+            }
+            start = start.saturating_add(usize::try_from(v.length).unwrap_or(usize::MAX).max(8));
+            volumes.push(v);
+            continue;
+        }
+        start += 8;
+    }
+    let amd_efs = AMD_EFS_OFFSETS.iter().copied().find(|o| window.get(*o..*o + 4) == Some(&[0xaa, 0x55, 0xaa, 0x55])).map(|o| o as u64);
+    let mut amd_directories = Vec::new();
+    if amd_efs.is_some() {
+        let mut at = 0usize;
+        while at < window.len() && amd_directories.len() < 64 {
+            if let Some(d) = amd_directory_at(window, at) {
+                amd_directories.push(d);
+            }
+            at += 0x400;
+        }
+    }
+    if volumes.is_empty() && (amd_efs.is_none() || amd_directories.is_empty()) {
+        return None;
+    }
+    Some(PlatformFirmware { volumes, volumes_truncated: truncated, amd_efs, amd_directories })
+}
+
+/// A raw ARM Cortex-M flash image recognised by its vector table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CortexMImage {
+    /// Where the image is most likely loaded (the start of the flash window its vectors point into).
+    pub load_address: u64,
+    pub initial_sp: u32,
+    /// The reset handler's address with the Thumb bit cleared.
+    pub reset_handler: u32,
+    /// Exception vectors (of the 9 usually used) that point at code inside the image.
+    pub valid_handlers: usize,
+}
+
+/// Flash windows Cortex-M parts map their code at: address zero, STM32-style, and 0x1000_0000.
+const CORTEX_M_FLASH_BASES: [u32; 3] = [0x0800_0000, 0x0000_0000, 0x1000_0000];
+
+/// Recognise a little-endian Cortex-M vector table at offset 0: word 0 is the initial stack
+/// pointer (in the 0x2000_0000 SRAM region, 4-aligned), word 1 the reset handler and the other
+/// exception vectors are Thumb (odd) addresses inside the image's own flash window; at least six
+/// of the nine regular vectors (NMI, HardFault, MemManage, BusFault, UsageFault, SVCall,
+/// DebugMon, PendSV, SysTick) must be such addresses and the rest zero or erased.
+pub fn cortex_m_image(data: &[u8]) -> Option<CortexMImage> {
+    let r = Reader::new(data);
+    if data.len() < 64 {
+        return None;
+    }
+    let sp = r.u32_le(0)?;
+    if !(0x2000_0000..=0x2010_0000).contains(&sp) || sp % 4 != 0 {
+        return None;
+    }
+    let reset = r.u32_le(4)?;
+    let len = data.len() as u64;
+    'bases: for base in CORTEX_M_FLASH_BASES {
+        let inside = |v: u32| v & 1 == 1 && v >= base && u64::from(v & !1) - u64::from(base) < len;
+        if !inside(reset) {
+            continue;
+        }
+        let mut valid = 0usize;
+        for slot in [2, 3, 4, 5, 6, 11, 12, 14, 15] {
+            let v = r.u32_le(slot * 4)?;
+            if inside(v) {
+                valid += 1;
+            } else if v != 0 && v != 0xffff_ffff {
+                continue 'bases;
+            }
+        }
+        if valid >= 6 {
+            return Some(CortexMImage { load_address: u64::from(base), initial_sp: sp, reset_handler: reset & !1, valid_handlers: valid });
+        }
+    }
+    None
+}
+
+fn uefi_region(v: &UefiVolume) -> Region {
+    reg(
+        v.offset as usize,
+        Some(v.length),
+        "uefi_firmware_volume",
+        Family::PlatformFirmware,
+        format!("UEFI firmware volume ({} file system, revision {})", v.file_system, v.revision),
+        if v.truncated { "medium" } else { "high" },
+        Unpack::Carve,
+        json!({"file_system": v.file_system, "revision": v.revision, "truncated": v.truncated}),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------

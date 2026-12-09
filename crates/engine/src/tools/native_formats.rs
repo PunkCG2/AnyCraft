@@ -527,7 +527,13 @@ fn non_native_triage(t: &Target) -> (String, Vec<&'static str>, Vec<(&'static st
         }
         // A script, notes or settings: read as text, not as bytes (#539).
         TargetKind::Text => (
-            format!("{n} is a text file (a script, notes or settings)."),
+            if n.to_ascii_lowercase().ends_with(".inf")
+                && String::from_utf8_lossy(t.bytes.get(..4096.min(t.bytes.len())).unwrap_or_default()).to_ascii_lowercase().contains("[version]")
+            {
+                format!("{n} is a Windows setup information file (INF): the text that tells Windows how to install a driver or program.")
+            } else {
+                format!("{n} is a text file (a script, notes or settings).")
+            },
             vec!["core"],
             vec![(super::text_tools::TEXT_READ_TOOL, "read it as text, a page at a time"), ("native_bytes_find", "search it for a word or bytes")],
         ),
@@ -585,6 +591,12 @@ fn core_target_triage(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         }
         fallback => {
             let (mut plain, mut toolsets, mut tools) = non_native_triage(&t);
+            let described = super::triage_described::described(&t);
+            if let Some(d) = &described {
+                plain.clone_from(&d.plain);
+                toolsets.clone_from(&d.toolsets);
+                tools.clear();
+            }
             let mut builder = builder;
             if let Err(error) = fallback
                 && native_kind
@@ -617,6 +629,10 @@ fn core_target_triage(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             });
             if let Some((g, _)) = game {
                 result["game"] = json!(g);
+            }
+            if let Some(d) = described {
+                result["next_steps"] = json!(d.steps);
+                result["details"] = d.facts;
             }
             builder
                 .result(result)

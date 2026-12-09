@@ -29,6 +29,7 @@ pub mod native_listing;
 pub mod native_workflows;
 pub mod report_tools;
 pub mod session_tools;
+mod triage_described;
 // Shared input helpers for the built-in format tools.
 pub mod static_input;
 // Android apps (APK, DEX, resources, Flutter, JEB).

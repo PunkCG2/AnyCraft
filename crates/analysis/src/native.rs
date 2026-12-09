@@ -157,6 +157,21 @@ pub fn triage_beside(bin: &Binary, data: &[u8], file_name: &str, beside: &[(Flut
     r
 }
 
+/// A Windows kernel driver: a PE file for the NATIVE subsystem that links the kernel (or a
+/// kernel-mode framework), or is named `.sys`. Native-subsystem programs that load no kernel
+/// library (early-boot tools) are not called drivers.
+fn is_windows_driver(bin: &Binary, file_name: &str) -> bool {
+    if bin.format != Format::Pe || bin.info.get("subsystem").map(String::as_str) != Some("native") {
+        return false;
+    }
+    let kernel = ["ntoskrnl", "ntkrnl", "hal.dll", "wdfldr", "fltmgr", "ndis.sys", "storport", "classpnp", "ks.sys", "win32k", "netio", "usbd.sys", "hidclass"];
+    file_name.to_ascii_lowercase().ends_with(".sys")
+        || bin.libraries.iter().any(|l| {
+            let l = l.to_ascii_lowercase();
+            kernel.iter().any(|k| l.contains(k))
+        })
+}
+
 /// A plain-English description of what a native binary is, plus where to go next.
 pub fn triage(bin: &Binary, data: &[u8], file_name: &str) -> Report {
     triage_beside(bin, data, file_name, &[])
@@ -181,7 +196,9 @@ fn triage_hints(bin: &Binary, data: &[u8], file_name: &str, hints: &[Hint], dart
         Format::Coff => "Windows (object file)",
         Format::Raw => "no operating system (raw code)",
     };
+    let driver = is_windows_driver(bin, file_name);
     let what = match bin.kind {
+        _ if driver => "a driver (kernel-mode code that Windows loads to run a device or service)",
         "shared-library" => "a library (code other programs load)",
         "relocatable" => "an object file (not linked into a program yet)",
         "core" => "a crash dump (memory of a program that crashed)",

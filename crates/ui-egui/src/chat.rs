@@ -129,6 +129,10 @@ pub fn suggestions(kind: Option<TargetKind>) -> Vec<&'static str> {
         Some(Plist) => vec!["What settings are in here?"],
         Some(Evm) => vec!["What does this contract do?", "Who can move funds?"],
         Some(Text) => vec!["What does this text say?", "What is this file for?"],
+        Some(Image) => vec!["What is this picture?", "Is anything hidden in this file?"],
+        Some(ColorProfile) => vec!["What is this colour profile for?", "Which device does it describe?"],
+        Some(Catalog) => vec!["What does this catalog vouch for?", "Who signed it?"],
+        Some(Firmware) => vec!["What is in this firmware image?", "Which chip or board is it for?", "Where does the code start?"],
         Some(Unknown) => vec!["What kind of file is this?", "Is there any readable text inside?"],
     }
 }

@@ -96,6 +96,14 @@ pub enum TargetKind {
     RawBinary,
     /// Plain text, such as notes, source files and settings.
     Text,
+    /// A picture (PNG, JPEG, GIF, BMP, WebP, ICO and other formats the shared table names).
+    Image,
+    /// An ICC colour profile.
+    ColorProfile,
+    /// A Windows security catalog (a signed list of file hashes).
+    Catalog,
+    /// A BIOS/UEFI flash image or a raw microcontroller (Cortex-M) flash image.
+    Firmware,
     Unknown,
 }
 
@@ -123,6 +131,10 @@ impl TargetKind {
             TargetKind::DosCom => "A DOS program",
             TargetKind::RawBinary => "Raw machine code",
             TargetKind::Text => "A text file (notes, source code or settings)",
+            TargetKind::Image => "A picture",
+            TargetKind::ColorProfile => "A colour profile (ICC)",
+            TargetKind::Catalog => "A Windows security catalog (a signed list of file hashes)",
+            TargetKind::Firmware => "A firmware image (BIOS/UEFI or microcontroller flash)",
             TargetKind::Unknown => "A file we don't recognise yet",
         }
     }
@@ -190,6 +202,7 @@ pub fn sniff(bytes: &[u8], name: &str) -> TargetKind {
         Some(Kind::Dex) => TargetKind::Dex,
         Some(Kind::Zip) => sniff_zip(bytes, &lower),
         Some(Kind::BinaryPlist) => TargetKind::Plist,
+        Some(k) if k.family() == craft_sniff::Family::Image => TargetKind::Image,
         Some(_) => TargetKind::Unknown,
         None => sniff_unsigned(bytes, &lower),
     }
@@ -222,6 +235,20 @@ fn sniff_unsigned(bytes: &[u8], lower: &str) -> TargetKind {
         TargetKind::Script
     } else if looks_like_text(bytes) {
         TargetKind::Text
+    } else {
+        sniff_binary(bytes)
+    }
+}
+
+/// Binary formats that have no signature in the shared table, told apart by their own headers.
+fn sniff_binary(bytes: &[u8]) -> TargetKind {
+    use craft_anything_formats as f;
+    if f::media::icc_profile(bytes).is_some() {
+        TargetKind::ColorProfile
+    } else if f::catalog::catalog_info(bytes).is_some() {
+        TargetKind::Catalog
+    } else if f::firmware::cortex_m_image(bytes).is_some() || f::firmware::platform_firmware(bytes).is_some() {
+        TargetKind::Firmware
     } else {
         TargetKind::Unknown
     }
@@ -373,8 +400,8 @@ mod tests {
         assert_eq!(sniff(b"PK\x03\x04", "lib.jar"), TargetKind::Jar);
         assert_eq!(sniff(b"PK\x05\x06\0\0\0\0", "empty.zip"), TargetKind::Zip);
         assert_eq!(sniff(b"<?xml?><plist version=\"1.0\"/>", "Info.plist"), TargetKind::Plist);
-        // Media and archives the shared table names are not targets we inspect by kind.
-        assert_eq!(sniff(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "icon.png"), TargetKind::Unknown);
+        // Archives the shared table names are not targets we inspect by kind.
+        assert_eq!(sniff(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "icon.png"), TargetKind::Image);
         assert_eq!(sniff(b"070701", "archive.cpio"), TargetKind::Unknown);
         assert_eq!(sniff(b"", "x"), TargetKind::Unknown);
         assert_eq!(sniff(b"console.log(1)", "main.js"), TargetKind::Script);
@@ -388,6 +415,47 @@ mod tests {
         assert_eq!(sniff(b"", "empty.txt"), TargetKind::Unknown);
         assert_eq!(TargetKind::Text.id(), "text");
         assert!(TargetKind::Text.plain().contains("text file"));
+    }
+
+    /// Kinds with no signature in the shared table are told apart by their own headers, and
+    /// look-alikes (an erased flash dump, a wrong stack pointer) stay unknown.
+    #[test]
+    fn sniffs_profiles_and_firmware_by_header() {
+        let mut icc = vec![0u8; 132];
+        icc[..4].copy_from_slice(&132u32.to_be_bytes());
+        icc[8] = 4;
+        icc[12..16].copy_from_slice(b"mntr");
+        icc[16..20].copy_from_slice(b"RGB ");
+        icc[20..24].copy_from_slice(b"XYZ ");
+        icc[36..40].copy_from_slice(b"acsp");
+        assert_eq!(sniff(&icc, "x.icm"), TargetKind::ColorProfile);
+        icc[36] = 0;
+        assert_eq!(sniff(&icc, "x.icm"), TargetKind::Unknown);
+
+        let words = [
+            0x2000_0400u32,
+            0x0800_01b9,
+            0x0800_01bb,
+            0x0800_01bb,
+            0x0800_01bb,
+            0x0800_01bb,
+            0x0800_01bb,
+            0,
+            0,
+            0,
+            0,
+            0x0800_01bb,
+            0x0800_01bb,
+            0,
+            0x0800_01bb,
+            0x0800_01bb,
+        ];
+        let mut flash: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        flash.resize(0x400, 0xff);
+        assert_eq!(sniff(&flash, "fw.bin"), TargetKind::Firmware);
+        assert_eq!(sniff(&[0xff; 0x400], "fw.bin"), TargetKind::Unknown, "an erased dump is not firmware");
+        flash[3] = 0x40;
+        assert_eq!(sniff(&flash, "fw.bin"), TargetKind::Unknown, "a stack outside SRAM is not a vector table");
     }
 
     /// Guards that chunked target rechecking matches `sha256_hex` across multiple chunks, detects

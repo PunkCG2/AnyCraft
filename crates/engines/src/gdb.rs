@@ -271,6 +271,28 @@ fn c_result(class: &str, sess: &mut GdbSession, waiting_for_stop: &mut bool) {
     }
 }
 
+/// The program to start for `gdb`, with the environment it needs. Some Windows builds (MinGW
+/// packages with Python) ship `gdb.exe` as a small launcher that sets `PYTHONHOME` and `PATH` and
+/// then starts `gdborig.exe`, but drops the quoting of arguments on the way, so `-iex "set
+/// pagination off"` arrives split. When that pair is found, the real debugger is started directly
+/// with the launcher's environment: `PYTHONHOME` = `<root>/opt`, and `<root>/opt/bin` first on `PATH`.
+fn direct_gdb(gdb: &Path) -> (PathBuf, Vec<(String, std::ffi::OsString)>) {
+    let Some(bin) = gdb.parent() else { return (gdb.to_path_buf(), Vec::new()) };
+    let real = bin.join(if cfg!(windows) { "gdborig.exe" } else { "gdborig" });
+    let opt = bin.parent().map(|root| root.join("opt"));
+    match opt {
+        Some(opt) if real.is_file() && opt.join("bin").is_dir() => {
+            let mut path = std::ffi::OsString::from(opt.join("bin").as_os_str());
+            if let Some(old) = std::env::var_os("PATH") {
+                path.push(if cfg!(windows) { ";" } else { ":" });
+                path.push(old);
+            }
+            (real, vec![("PYTHONHOME".into(), opt.into_os_string()), ("PATH".into(), path)])
+        }
+        _ => (gdb.to_path_buf(), Vec::new()),
+    }
+}
+
 impl GdbSession {
     /// Start GDB (machine interface, no init files, auto-loaded scripts and pagination off) with
     /// `program` loaded (not run), optionally a core file and the program's arguments.
@@ -302,9 +324,12 @@ impl GdbSession {
             p.lines.push_back(l.to_string());
         };
         let push_err = push.clone();
-        let mut proc = Process::new(gdb)
-            .args(&a)
-            .env("DEBUGINFOD_URLS", "")
+        let (exe, extra_env) = direct_gdb(gdb);
+        let mut builder = Process::new(&exe).args(&a).env("DEBUGINFOD_URLS", "");
+        for (k, v) in extra_env {
+            builder = builder.env(k, v);
+        }
+        let mut proc = builder
             .stdin(StdinMode::Piped)
             // A debugging session can sit idle for a long time; closing it or the session end stops it.
             .timeout(Duration::from_secs(8 * 3600))
@@ -421,6 +446,24 @@ impl GdbSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gdb_launcher_beside_the_real_debugger_is_bypassed_with_its_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(root.path().join("opt").join("bin")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let launcher = bin.join("gdb.exe");
+        std::fs::write(&launcher, b"x").unwrap();
+        // Without the real debugger and its opt folder, the launcher is used as given.
+        assert_eq!(direct_gdb(&launcher).0, launcher);
+        let real = bin.join(if cfg!(windows) { "gdborig.exe" } else { "gdborig" });
+        std::fs::write(&real, b"x").unwrap();
+        let (exe, env) = direct_gdb(&launcher);
+        assert_eq!(exe, real);
+        assert!(env.iter().any(|(k, v)| k == "PYTHONHOME" && std::path::Path::new(v).ends_with("opt")));
+        assert!(env.iter().any(|(k, v)| k == "PATH" && v.to_string_lossy().starts_with(&*root.path().join("opt").join("bin").to_string_lossy())));
+    }
 
     #[test]
     fn unquote_octal_utf8() {

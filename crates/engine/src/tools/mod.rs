@@ -100,6 +100,7 @@ pub mod byte_search;
 // Rust programs: toolchain, crates, panic paths, symbols, cargo-auditable data.
 pub mod rust_tools;
 // Imports, exports, signature blocks, AI model headers, matching builds, exporting pseudo-C.
+pub mod elf_static_tools;
 pub mod program_facts_tools;
 // Electron fuse wire in a packaged Electron executable.
 pub mod electron_fuse_tools;
@@ -172,6 +173,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(byte_search::specs());
     v.extend(rust_tools::specs());
     v.extend(program_facts_tools::specs());
+    v.extend(elf_static_tools::specs());
     v.extend(electron_fuse_tools::specs());
     v.extend(wasm_compare_tools::specs());
     v.extend(packet_tools::specs());

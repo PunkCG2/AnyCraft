@@ -1527,6 +1527,7 @@ dependencies = [
  "craft-tar",
  "craft-wasm",
  "craft-zip",
+ "gimli",
  "lzma-rs",
  "miniz_oxide 0.8.9",
  "object 0.36.7",

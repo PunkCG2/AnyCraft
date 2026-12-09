@@ -22,6 +22,7 @@ pub mod formats;
 pub mod games;
 pub mod http;
 pub mod java;
+pub mod jni;
 pub mod managed;
 pub mod packed;
 pub mod pcap;

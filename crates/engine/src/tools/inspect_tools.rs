@@ -1072,6 +1072,7 @@ fn variable_json(v: &uefi_nvram::Variable, bytes: &[u8], preview: usize, store_o
         "attributes": hex(u64::from(v.attributes)),
         "attribute_names": v.attribute_names,
         "next_link": v.next_link,
+        "parent_offset": v.parent,
         "data": {"offset": v.data_offset, "length": v.data_length, "sha256": sha256_hex(data), "preview_hex": s_hex(shown), "preview_ascii": text, "preview_utf16": wide},
     })
 }
@@ -1135,7 +1136,7 @@ fn firmware_uefi_variables_list(ctx: &mut Ctx<'_>, params: Value) -> Result<Tool
     .limitation(Limitation::new("signature_scan", "Stores and records are found by signature and checked for a plausible structure; a store whose header is damaged, or one that is encrypted, is not found. Absence is not proof."))
     .limitation(Limitation::new("data_not_interpreted", "Variable data is shown as bytes (hash, preview). Its meaning (boot options, keys, setup values) is not decoded."));
     if !n.nvar.is_empty() {
-        e = e.limitation(Limitation::new("nvar_best_effort", "The NVAR record layout is read from observed images, not a specification. Records with a GUID-table index are reported with the index; the table is not resolved. Extended headers are left inside the data, and nesting of default stores is not reported."));
+        e = e.limitation(Limitation::new("nvar_best_effort", "The NVAR record layout is read from observed images, not a specification. Records with a GUID-table index are reported with the index; the table is not resolved. Extended headers are left inside the data. Records inside a defaults record (StdDefaults, MfgDefaults) are read and name it as their parent."));
     }
     if deleted > 0 {
         e = e.limitation(Limitation::new(

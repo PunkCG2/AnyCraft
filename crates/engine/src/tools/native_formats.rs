@@ -655,6 +655,20 @@ fn core_target_triage(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                 };
                 step["args"] = json!({"path": install.display().to_string()});
             }
+            // A program that carries an app's files (a Deno or Node.js single executable, a .NET
+            // single-file bundle, a PyInstaller-style payload) says so, with the tool that lists them.
+            if let Some(reader) = craft_anything_formats::packed::detect(&t.bytes) {
+                let note = format!(" It is a {} with files packed inside; core_packed_files_list lists them.", reader.title().to_lowercase());
+                r.summary.push_str(&note);
+                r.result["plain_english"] = json!(r.summary.clone());
+                r.result["packed_files"] = json!({"format": reader.id(), "title": reader.title()});
+                if let Some(steps) = r.result["next_steps"].as_array_mut() {
+                    steps.insert(
+                        0,
+                        json!({"tool": "core_packed_files_list", "args": {"path": t.path.display().to_string()}, "why": "list the files packed inside"}),
+                    );
+                }
+            }
             if t.kind == TargetKind::Managed {
                 r.result["plain_english"] = json!(format!("{} This is a .NET assembly: use the .NET tools for readable C#-level results.", r.summary));
                 r.summary = r.result["plain_english"].as_str().unwrap_or_default().to_string();

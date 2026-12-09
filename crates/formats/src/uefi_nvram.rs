@@ -40,6 +40,9 @@ pub struct Variable {
     pub next_link: Option<u32>,
     /// A record with neither name nor GUID of its own.
     pub data_only: bool,
+    /// Offset of the record that holds this one inside its data: AMI keeps default values
+    /// (`StdDefaults`, `MfgDefaults`) as an NVAR record whose data is a run of NVAR records.
+    pub parent: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,6 +184,7 @@ fn vss_store(data: &[u8], at: usize, auth: bool, budget: &mut usize) -> Option<S
             data_length: data_size as u64,
             next_link: None,
             data_only: false,
+            parent: None,
         });
         *budget -= 1;
         p = (p + total + 3) & !3;
@@ -197,6 +201,8 @@ fn nvar_records(data: &[u8], budget: &mut usize, notes: &mut Vec<String>) -> Vec
     let mut out: Vec<Variable> = Vec::new();
     let mut from = 0usize;
     let mut prev_end = usize::MAX;
+    // Records whose data is itself a run of records: (data start, record end, record offset).
+    let mut holders: Vec<(usize, usize, usize)> = Vec::new();
     while let Some(rel) = data.get(from..).and_then(|h| find_bytes(h, b"NVAR", usize::MAX)) {
         let at = from + rel;
         from = at + 1;
@@ -253,6 +259,8 @@ fn nvar_records(data: &[u8], budget: &mut usize, notes: &mut Vec<String>) -> Vec
             break;
         }
         *budget -= 1;
+        holders.retain(|(_, end, _)| at < *end);
+        let parent = holders.last().map(|(_, _, off)| *off as u64);
         let valid = attrs & 0x80 != 0;
         out.push(Variable {
             format: "nvar",
@@ -284,9 +292,18 @@ fn nvar_records(data: &[u8], budget: &mut usize, notes: &mut Vec<String>) -> Vec
             data_length: (body.len() - data_start.min(body.len())) as u64,
             next_link: (next != 0x00ff_ffff).then_some(next),
             data_only,
+            parent,
         });
-        prev_end = at + size;
-        from = at + size;
+        let data_at = at + 10 + data_start;
+        if data_at < at + size && data.get(data_at..data_at + 4) == Some(b"NVAR") {
+            // A defaults record: read the records inside its data instead of skipping them.
+            holders.push((data_at, at + size, at));
+            prev_end = data_at;
+            from = data_at;
+        } else {
+            prev_end = at + size;
+            from = at + size;
+        }
     }
     out
 }
@@ -327,6 +344,35 @@ mod tests {
         assert!(n.nvar[1].guid.is_none());
         assert!(n.nvar[2].data_only && n.nvar[2].name.is_none());
         assert!(n.nvar.windows(2).all(|w| w[0].offset + w[0].size <= w[1].offset));
+    }
+
+    #[test]
+    fn records_inside_a_defaults_record_are_read_and_point_to_it() {
+        fn record(name: &str, data: &[u8]) -> Vec<u8> {
+            // ASCII name, GUID-table index 0, valid.
+            let mut body = vec![0u8];
+            body.extend(name.as_bytes());
+            body.push(0);
+            body.extend(data);
+            let mut r = b"NVAR".to_vec();
+            r.extend(((10 + body.len()) as u16).to_le_bytes());
+            r.extend([0xff, 0xff, 0xff, 0x83]);
+            r.extend(body);
+            r
+        }
+        let inner = [record("Setup", &[1, 2, 3]), record("Lang", b"eng")].concat();
+        let mut img = vec![0xffu8; 32];
+        let holder_at = img.len();
+        img.extend(record("StdDefaults", &inner));
+        img.extend(record("BootOrder", &[0, 0]));
+        img.extend([0xffu8; 32]);
+        let n = scan(&img, 100);
+        let names: Vec<_> = n.nvar.iter().map(|v| v.name.clone().unwrap_or_default()).collect();
+        assert_eq!(names, ["StdDefaults", "Setup", "Lang", "BootOrder"]);
+        assert_eq!(n.nvar[1].parent, Some(holder_at as u64));
+        assert_eq!(n.nvar[2].parent, Some(holder_at as u64));
+        assert_eq!(n.nvar[0].parent, None);
+        assert_eq!(n.nvar[3].parent, None, "the record after the holder is outside it");
     }
 
     #[test]

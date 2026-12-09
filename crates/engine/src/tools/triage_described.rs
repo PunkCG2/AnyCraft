@@ -1,9 +1,13 @@
 //! What `core_target_triage` says about files that are neither programs nor archives: pictures,
-//! ICC colour profiles, Windows security catalogs and firmware images. Each kind gets a plain
-//! sentence, the facts behind it and next steps (with arguments where we know them).
+//! ICC colour profiles, Windows security catalogs and firmware images; and about files whose
+//! general kind (ZIP, text, unknown) hides what they are: NuGet packages, Fiddler and Playwright
+//! archives, mitmproxy flows, OpenAPI documents, Apple crash reports, shortcuts, V8 code caches,
+//! devicetree blobs, Erlang modules, NTFS change journals and packed files such as disk images.
+//! Each kind gets a plain sentence, the facts behind it and next steps (with arguments where we
+//! know them).
 
 use crate::target::{Target, TargetKind};
-use craft_anything_formats::{catalog, firmware, media};
+use craft_anything_formats::{beam, catalog, devicetree, firmware, ips, lnk, media, packed, usn, v8cache, zip};
 use serde_json::{Value, json};
 
 /// A finished description of one file.
@@ -20,6 +24,11 @@ fn step(tool: &str, why: &str) -> Value {
 
 /// Describe `t` when it is one of the kinds above. `None` for every other kind.
 pub fn described(t: &Target) -> Option<Described> {
+    if matches!(t.kind, TargetKind::Zip | TargetKind::Text | TargetKind::Unknown)
+        && let Some(d) = by_content(t)
+    {
+        return Some(d);
+    }
     match t.kind {
         TargetKind::Image => Some(image(t)),
         TargetKind::ColorProfile => color_profile(t),
@@ -139,4 +148,190 @@ fn firmware_image(t: &Target) -> Option<Described> {
         ],
         facts: json!({"format": if amd { "amd-uefi-bios" } else { "uefi-bios" }, "platform_firmware": f}),
     })
+}
+
+fn one(plain: String, toolsets: Vec<&'static str>, tool: &str, path: &str, why: &str, facts: Value) -> Described {
+    Described { plain, toolsets, steps: vec![json!({"tool": tool, "args": {"path": path}, "why": why})], facts }
+}
+
+/// Files a general kind (ZIP, text, unknown) hides, recognised by their content.
+fn by_content(t: &Target) -> Option<Described> {
+    let (n, b) = (&t.name, &t.bytes[..]);
+    let path = t.path.display().to_string();
+    if zip::looks_like_zip(b) {
+        let z = zip::parse(b, 4096).ok()?;
+        let names: Vec<&str> = z.entries.iter().map(|e| e.name.as_str()).collect();
+        let has = |f: &dyn Fn(&str) -> bool| names.iter().any(|m| f(m));
+        if has(&|m| !m.contains('/') && m.to_ascii_lowercase().ends_with(".nuspec")) {
+            return Some(one(
+                format!("{n} is a NuGet package: a .NET library with its manifest (.nuspec)."),
+                vec!["core", "formats", "managed"],
+                "formats_nuget_package_show",
+                &path,
+                "read its manifest, dependencies and assemblies",
+                json!({"format": "nupkg"}),
+            ));
+        }
+        if has(&|m| m.starts_with("raw/") && m.ends_with("_c.txt")) {
+            return Some(one(
+                format!("{n} is a Fiddler session archive (.saz): recorded web requests and responses."),
+                vec!["core", "browser"],
+                "web_recording_show",
+                &path,
+                "list the recorded requests, with secrets hidden",
+                json!({"format": "saz"}),
+            ));
+        }
+        if has(&|m| m.ends_with(".trace")) && has(&|m| m.ends_with(".network")) {
+            return Some(one(
+                format!("{n} is a Playwright trace: the steps, page loads, network and console of a recorded browser test."),
+                vec!["core", "browser"],
+                "web_playwright_trace_show",
+                &path,
+                "list the recorded actions, requests and errors",
+                json!({"format": "playwright-trace"}),
+            ));
+        }
+        return None;
+    }
+    if lnk::is_shortcut(b) {
+        return Some(one(
+            format!("{n} is a Windows shortcut (.lnk)."),
+            vec!["core", "formats"],
+            "formats_shortcut_show",
+            &path,
+            "see where it points, its times and the machine it was made on",
+            json!({"format": "lnk"}),
+        ));
+    }
+    if let Ok(c) = v8cache::parse(b) {
+        return Some(one(
+            format!(
+                "{n} is a V8 code cache (compiled JavaScript, as bytenode or Node's vm module write it) for a source of {} characters; it holds no readable source.",
+                c.source_length
+            ),
+            vec!["core", "formats", "javascript"],
+            "formats_v8_cache_show",
+            &path,
+            "read its header and the strings it carries",
+            json!({"format": "v8-code-cache"}),
+        ));
+    }
+    if b.starts_with(&[0xd0, 0x0d, 0xfe, 0xed])
+        && let Ok(tree) = devicetree::parse(b)
+    {
+        let compatible = tree
+            .nodes
+            .first()
+            .and_then(|r| r.properties.iter().find(|p| p.name == "compatible"))
+            .and_then(|p| p.raw.split(|c| *c == 0).next().map(|c| String::from_utf8_lossy(c).into_owned()))
+            .filter(|c| !c.is_empty());
+        let mut plain = format!("{n} is a devicetree blob (.dtb): the hardware description a boot loader hands to Linux, with {} nodes", tree.nodes.len());
+        if let Some(c) = compatible {
+            plain.push_str(&format!(", for \"{c}\""));
+        }
+        plain.push('.');
+        return Some(one(plain, vec!["core", "formats"], "firmware_devicetree_show", &path, "read its nodes and properties", json!({"format": "dtb"})));
+    }
+    if b.starts_with(b"FOR1")
+        && let Ok(m) = beam::parse(b)
+    {
+        let module = m.module.clone().unwrap_or_else(|| "?".into());
+        return Some(one(
+            format!("{n} is a compiled Erlang/Elixir module (BEAM) named {module}."),
+            vec!["core", "formats"],
+            "formats_erlang_beam_show",
+            &path,
+            "read its exports, imports and atoms",
+            json!({"format": "beam", "module": module}),
+        ));
+    }
+    if let Some(reader) = packed::detect(b) {
+        return Some(one(
+            format!("{n} is a {} with files packed inside.", reader.title().to_lowercase()),
+            vec!["core", "formats"],
+            "core_packed_files_list",
+            &path,
+            "list the files inside",
+            json!({"format": reader.id()}),
+        ));
+    }
+    let lower = n.to_ascii_lowercase();
+    if t.kind == TargetKind::Text || lower.ends_with(".ips") {
+        let head = String::from_utf8_lossy(&b[..b.len().min(1 << 16)]).into_owned();
+        if head.contains("\"bug_type\"") && ips::parse(b, ips::Limits::default()).is_ok() {
+            return Some(one(
+                format!("{n} is an Apple crash report (.ips)."),
+                vec!["core", "apple"],
+                "apple_crash_report_show",
+                &path,
+                "see the exception, the crashed thread and the loaded images",
+                json!({"format": "ips"}),
+            ));
+        }
+        let first = head.trim_start();
+        if first.starts_with('{') && (first.contains("\"openapi\"") || first.contains("\"swagger\"")) && first.contains("\"paths\"") {
+            return Some(one(
+                format!("{n} is an API description (OpenAPI/Swagger)."),
+                vec!["core", "browser"],
+                "web_api_contract_show",
+                &path,
+                "list its operations and schemas",
+                json!({"format": "openapi"}),
+            ));
+        }
+        if craft_anything_analysis::web_flows::detect(b, n) == Some("mitmproxy") {
+            return Some(one(
+                format!("{n} is a mitmproxy flow recording: captured web requests and responses."),
+                vec!["core", "browser"],
+                "web_recording_show",
+                &path,
+                "list the recorded requests, with secrets hidden",
+                json!({"format": "mitmproxy"}),
+            ));
+        }
+    }
+    if t.kind == TargetKind::Unknown {
+        let parsed = usn::parse(b, 0, 64);
+        if parsed.records.len() >= 2 && parsed.records.first().is_some_and(|r| r.offset == 0) && parsed.unparsed_bytes == 0 {
+            return Some(one(
+                format!("{n} is an NTFS change journal ($UsnJrnl:$J): a log of file creations, renames and deletions."),
+                vec!["core", "formats"],
+                "formats_ntfs_journal_list",
+                &path,
+                "list the journal's records, by file name or reason",
+                json!({"format": "usn-journal"}),
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_anything_testkit as tk;
+    use std::path::PathBuf;
+
+    fn kind_of(name: &str, bytes: Vec<u8>) -> Option<String> {
+        let t = Target::from_bytes(PathBuf::from(format!("/x/{name}")), name.into(), bytes);
+        described(&t).map(|d| d.facts["format"].as_str().unwrap_or_default().to_string())
+    }
+
+    #[test]
+    fn general_kinds_that_hide_a_known_format_are_named() {
+        assert_eq!(kind_of("a.lnk", tk::shortcut::lnk()).as_deref(), Some("lnk"));
+        let nupkg = tk::electron::zip_stored(&[("Pkg.nuspec", b"<package/>"), ("lib/net8.0/Pkg.dll", b"MZ")]);
+        assert_eq!(kind_of("p.nupkg", nupkg).as_deref(), Some("nupkg"));
+        let saz = tk::electron::zip_stored(&[("raw/01_c.txt", b"GET / HTTP/1.1\r\n\r\n"), ("raw/01_s.txt", b"HTTP/1.1 200 OK\r\n\r\n")]);
+        assert_eq!(kind_of("s.saz", saz).as_deref(), Some("saz"));
+        let api = br#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{}}"#.to_vec();
+        assert_eq!(kind_of("api.json", api).as_deref(), Some("openapi"));
+    }
+
+    #[test]
+    fn an_ordinary_zip_or_text_stays_unnamed() {
+        assert!(kind_of("a.zip", tk::electron::zip_stored(&[("readme.txt", b"hi")])).is_none());
+        assert!(kind_of("notes.txt", b"just some notes\n".to_vec()).is_none());
+    }
 }

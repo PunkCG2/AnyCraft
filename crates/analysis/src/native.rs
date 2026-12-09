@@ -208,6 +208,9 @@ fn triage_hints(bin: &Binary, data: &[u8], file_name: &str, hints: &[Hint], dart
     let what = match bin.kind {
         _ if kernel_image => "a Linux kernel image (what a boot loader or UEFI firmware starts; its EFI stub lets it pass for a Windows-format program)",
         _ if driver => "a driver (kernel-mode code that Windows loads to run a device or service)",
+        "relocatable" if bin.format == Format::Elf && bin.sections.iter().any(|s| s.name == ".modinfo") => {
+            "a Linux kernel module (.ko: code the kernel loads at run time, such as a driver)"
+        }
         "shared-library" => "a library (code other programs load)",
         "relocatable" => "an object file (not linked into a program yet)",
         "core" => "a crash dump (memory of a program that crashed)",

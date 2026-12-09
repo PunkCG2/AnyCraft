@@ -496,13 +496,22 @@ impl PackedFormat for DiskImage {
 // ---------------------------------------------------------------------------------------------
 // Deno compiled program
 
-/// The trailer of a program built by `deno compile`. The regions are located; their contents
-/// (a module graph and a snapshot of packages) are not decoded.
+/// A program built by `deno compile`. Two layouts are read:
+///
+/// - Deno 2 (observed in builds from 2025 on): a payload bounded by the magic `d3n0l4nd` at both
+///   ends, kept in a resource or section of the program. It opens with a 64-bit little-endian
+///   length and a JSON metadata object; further on, a JSON file list (`[{"File":{"n":…,"o":[offset,
+///   length]}}, {"Dir":{"n":…,"e":[…]}}]`) whose offsets point into the data block that follows it.
+///   Each listed file is a member that can be taken out.
+/// - Older releases: a trailer at the very end, the magic then four big-endian 64-bit positions.
+///   The regions are located; their contents are not decoded.
 pub struct DenoProgram;
 
 const DENO_MAGIC: &[u8; 8] = b"d3n0l4nd";
 /// Magic plus four 64-bit positions.
 const DENO_TRAILER: usize = 8 + 32;
+/// How far before the closing magic the opening one is looked for.
+const DENO_PAYLOAD_SEARCH: usize = 512 << 20;
 
 fn deno_regions(data: &[u8]) -> Option<(usize, [usize; 4])> {
     let at = data.len().checked_sub(DENO_TRAILER)?;
@@ -518,6 +527,135 @@ fn deno_regions(data: &[u8]) -> Option<(usize, [usize; 4])> {
     (p.windows(2).all(|w| w[0] <= w[1]) && p[3] <= at).then_some((at, p))
 }
 
+/// The Deno 2 payload: (start of the opening magic, start of the closing magic). The closing magic
+/// ends the file or its last section; the opening one is the nearest earlier magic followed by a
+/// length that fits and a JSON object.
+fn deno2_payload(data: &[u8]) -> Option<(usize, usize)> {
+    let r = Reader::new(data);
+    // The closing magic is the last one in the file; section padding may follow it.
+    let tail_from = data.len().saturating_sub(4096);
+    let close = tail_from + data.get(tail_from..)?.windows(8).rposition(|w| w == DENO_MAGIC)?;
+    let lo = close.saturating_sub(DENO_PAYLOAD_SEARCH);
+    let mut hi = close;
+    while hi > lo {
+        let window = data.get(lo..hi)?;
+        let rel = window.windows(8).rposition(|w| w == DENO_MAGIC)?;
+        let open = lo + rel;
+        let len = usize::try_from(r.u64_le(open + 8)?).ok()?;
+        let body = open + 16;
+        if body.checked_add(len).is_some_and(|e| e <= close)
+            && data.get(body) == Some(&b'{')
+            && serde_json::from_slice::<Value>(&data[body..body + len]).is_ok_and(|v| v.is_object())
+        {
+            return Some((open, close));
+        }
+        hi = open;
+    }
+    None
+}
+
+/// A JSON value with every non-null field whose name mentions `env` hidden: the metadata can carry
+/// environment values from an env file.
+fn without_env_values(v: Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, v)| {
+                    let hide = k.to_ascii_lowercase().contains("env") && !v.is_null() && !v.is_boolean();
+                    (k, if hide { json!("[hidden]") } else { without_env_values(v) })
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.into_iter().map(without_env_values).collect()),
+        other => other,
+    }
+}
+
+/// Walk a Deno file list: files become entries at `blob + offset`.
+fn deno_files(list: &Value, prefix: &str, blob: usize, blob_len: usize, out: &mut Vec<PackedEntry>, notes: &mut Vec<String>, depth: usize) {
+    let Some(items) = list.as_array() else { return };
+    if depth > 64 {
+        notes.push("The file list nests deeper than 64 folders; deeper entries are not listed.".into());
+        return;
+    }
+    for item in items {
+        if let Some(f) = item.get("File") {
+            let name = f.get("n").and_then(Value::as_str).unwrap_or("?");
+            let path = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
+            let range = f
+                .get("o")
+                .and_then(Value::as_array)
+                .and_then(|o| Some((usize::try_from(o.first()?.as_u64()?).ok()?, usize::try_from(o.get(1)?.as_u64()?).ok()?)));
+            match range {
+                Some((off, len)) if off.checked_add(len).is_some_and(|e| e <= blob_len) => {
+                    out.push(entry(path, blob + off, len, Some(len as u64), Compression::None, "file"))
+                }
+                _ => notes.push(format!("{path}: its data range is missing or falls outside the data block, so it is not listed.")),
+            }
+        } else if let Some(d) = item.get("Dir") {
+            let name = d.get("n").and_then(Value::as_str).unwrap_or("?");
+            let path = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
+            deno_files(d.get("e").unwrap_or(&Value::Null), &path, blob, blob_len, out, notes, depth + 1);
+        } else if let Some(l) = item.get("Symlink") {
+            let name = l.get("n").and_then(Value::as_str).unwrap_or("?");
+            notes.push(format!("{prefix}/{name} is a link; links are not listed as members."));
+        }
+    }
+}
+
+fn deno2_list(data: &[u8], open: usize, close: usize) -> Result<PackedListing, FormatError> {
+    let r = Reader::new(data);
+    let meta_len = r.u64_le(open + 8).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| FormatError::Malformed("Deno metadata length".into()))?;
+    let meta_at = open + 16;
+    let metadata: Value =
+        serde_json::from_slice(data.get(meta_at..meta_at + meta_len).unwrap_or(&[])).map_err(|e| FormatError::Malformed(format!("Deno metadata: {e}")))?;
+    let mut entries = vec![entry("metadata.json", meta_at, meta_len, Some(meta_len as u64), Compression::None, "json")];
+    let mut notes = vec!["Deno 2 layout read from observed programs, not a specification: the metadata, the file list and the data block are located; anything between them (package snapshots, source maps) is not decoded.".to_string()];
+    // The file list: a 64-bit length then a JSON array, followed by the data block's 64-bit length.
+    let mut found = None;
+    let mut q = meta_at + meta_len;
+    while q + 8 < close {
+        if data.get(q + 8) == Some(&b'[')
+            && let Some(n) = r.u64_le(q).and_then(|n| usize::try_from(n).ok())
+            && q + 8 + n <= close
+            && let Ok(list) = serde_json::from_slice::<Value>(&data[q + 8..q + 8 + n])
+            && list.as_array().is_some_and(|a| a.iter().any(|i| i.get("File").is_some() || i.get("Dir").is_some()))
+        {
+            let blob_len_at = q + 8 + n;
+            let blob_len = r.u64_le(blob_len_at).and_then(|m| usize::try_from(m).ok()).unwrap_or(0);
+            let blob = blob_len_at + 8;
+            if blob + blob_len <= close {
+                found = Some((list, blob, blob_len, q));
+                break;
+            }
+        }
+        q += 1;
+    }
+    match &found {
+        Some((list, blob, blob_len, at)) => {
+            entries.push(entry("file_list.json", at + 8, list_len(*at, data), None, Compression::None, "json"));
+            let before = entries.len();
+            deno_files(list, "", *blob, *blob_len, &mut entries, &mut notes, 0);
+            if entries.len() == before {
+                notes.push("The file list names no files.".into());
+            }
+        }
+        None => notes.push("No file list was found in the payload; only the metadata is listed.".into()),
+    }
+    let facts = json!({
+        "layout": "deno2",
+        "payload_offset": open,
+        "payload_end": close + 8,
+        "metadata": without_env_values(metadata),
+    });
+    Ok(PackedListing { facts, entries, notes, truncated: false })
+}
+
+/// The file list's own length (the 64-bit word at `at`).
+fn list_len(at: usize, data: &[u8]) -> usize {
+    Reader::new(data).u64_le(at).and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
+}
+
 impl PackedFormat for DenoProgram {
     fn id(&self) -> &'static str {
         "deno_program"
@@ -528,10 +666,15 @@ impl PackedFormat for DenoProgram {
     }
 
     fn detect(&self, data: &[u8]) -> bool {
-        deno_regions(data).is_some()
+        deno_regions(data).is_some() || deno2_payload(data).is_some()
     }
 
     fn list(&self, data: &[u8]) -> Result<PackedListing, FormatError> {
+        if deno_regions(data).is_none()
+            && let Some((open, close)) = deno2_payload(data)
+        {
+            return deno2_list(data, open, close);
+        }
         let (at, p) = deno_regions(data).ok_or_else(|| FormatError::Malformed("no Deno trailer with rising positions at the end of the file".into()))?;
         let names = ["module_graph", "metadata", "package_snapshot", "extra"];
         let ends = [p[1], p[2], p[3], at];
@@ -551,8 +694,14 @@ impl PackedFormat for DenoProgram {
             .iter()
             .find(|e| e.path == "metadata")
             .and_then(|e| data.get(e.offset as usize..(e.offset + e.stored_size) as usize))
-            .and_then(|b| serde_json::from_slice(b).ok());
-        Ok(PackedListing { facts: json!({"host_program_bytes": p[0], "positions": p, "metadata": metadata_json}), entries, notes, truncated: false })
+            .and_then(|b| serde_json::from_slice(b).ok())
+            .map(without_env_values);
+        Ok(PackedListing {
+            facts: json!({"layout": "trailer", "host_program_bytes": p[0], "positions": p, "metadata": metadata_json}),
+            entries,
+            notes,
+            truncated: false,
+        })
     }
 }
 
@@ -763,6 +912,35 @@ mod tests {
         assert_eq!(l.entries[0].size, Some(8 * 512));
         assert!(l.facts["partitions"][0]["methods"].as_array().unwrap().iter().any(|m| m == "zlib"));
         assert!(DiskImage.read(&img, &l.entries[0], 100).is_err(), "extraction is not offered");
+    }
+
+    #[test]
+    fn a_deno2_payload_lists_its_files_and_hides_env_values() {
+        fn le(n: usize) -> [u8; 8] {
+            (n as u64).to_le_bytes()
+        }
+        let meta = br#"{"argv":[],"env_vars_from_env_file":{"TOKEN":"abc"},"entrypoint_key":"app.js"}"#;
+        let list = br#"[{"File":{"n":"app.js","o":[0,5]}},{"Dir":{"n":"lib","e":[{"File":{"n":"x.js","o":[5,3]}}]}}]"#;
+        let blob = b"hellobye";
+        let mut f = vec![0x4du8, 0x5a];
+        f.resize(256, 0);
+        f.extend(DENO_MAGIC);
+        f.extend(le(meta.len()));
+        f.extend(meta);
+        f.extend([0u8; 12]);
+        f.extend(le(list.len()));
+        f.extend(list);
+        f.extend(le(blob.len()));
+        f.extend(blob);
+        f.extend(DENO_MAGIC);
+        assert!(packed::detect(&f).is_some_and(|r| r.id() == "deno_program"));
+        let l = DenoProgram.list(&f).unwrap();
+        let app = l.entries.iter().find(|e| e.path == "app.js").unwrap();
+        assert_eq!(&f[app.offset as usize..(app.offset + app.stored_size) as usize], b"hello");
+        let x = l.entries.iter().find(|e| e.path == "lib/x.js").unwrap();
+        assert_eq!(&f[x.offset as usize..(x.offset + x.stored_size) as usize], b"bye");
+        let facts = l.facts.to_string();
+        assert!(!facts.contains("abc"), "env values stay out: {facts}");
     }
 
     #[test]

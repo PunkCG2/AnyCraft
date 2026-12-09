@@ -958,6 +958,18 @@ fn keys(v: &Value) -> Vec<String> {
     v.as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default()
 }
 
+/// The version of a plain Bun runtime: a program with Bun's section (`.bun` or `__bun`) but no
+/// compiled app in it, and Bun's version banner in its text.
+fn bun_runtime_version(bin: &craft_anything_formats::Binary, data: &[u8]) -> Option<String> {
+    if !bin.sections.iter().any(|s| s.name == ".bun" || s.name == "__bun") {
+        return None;
+    }
+    let at = craft_anything_formats::find_bytes(data, b"Bun v", usize::MAX)?;
+    let tail = data.get(at + 5..(at + 25).min(data.len()))?;
+    let n = tail.iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count();
+    (n >= 3).then(|| format!("Bun v{}", String::from_utf8_lossy(&tail[..n]).trim_end_matches('.')))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::native_common::test_support::*;
@@ -1280,16 +1292,4 @@ mod tests {
         let r = call(&e, "native_function_study", json!({"function": "entry"}));
         assert!(r["result"]["pseudocode"].as_str().is_some());
     }
-}
-
-/// The version of a plain Bun runtime: a program with Bun's section (`.bun` or `__bun`) but no
-/// compiled app in it, and Bun's version banner in its text.
-fn bun_runtime_version(bin: &craft_anything_formats::Binary, data: &[u8]) -> Option<String> {
-    if !bin.sections.iter().any(|s| s.name == ".bun" || s.name == "__bun") {
-        return None;
-    }
-    let at = craft_anything_formats::find_bytes(data, b"Bun v", usize::MAX)?;
-    let tail = data.get(at + 5..(at + 25).min(data.len()))?;
-    let n = tail.iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count();
-    (n >= 3).then(|| format!("Bun v{}", String::from_utf8_lossy(&tail[..n]).trim_end_matches('.')))
 }

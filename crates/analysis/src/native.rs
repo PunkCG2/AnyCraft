@@ -172,13 +172,21 @@ fn is_windows_driver(bin: &Binary, file_name: &str) -> bool {
         })
 }
 
+/// A Linux kernel image: an x86 bzImage carries the boot-protocol signature `HdrS` at 0x202 (its EFI
+/// stub makes it a valid PE file too), and an arm64/RISC-V `Image` carries its magic at 0x38.
+fn is_linux_kernel_image(data: &[u8]) -> bool {
+    data.get(0x202..0x206) == Some(b"HdrS".as_slice()) || matches!(data.get(0x38..0x3c), Some(b"ARM\x64") | Some(b"RSC\x05"))
+}
+
 /// A plain-English description of what a native binary is, plus where to go next.
 pub fn triage(bin: &Binary, data: &[u8], file_name: &str) -> Report {
     triage_beside(bin, data, file_name, &[])
 }
 
 fn triage_hints(bin: &Binary, data: &[u8], file_name: &str, hints: &[Hint], dart_path: Option<&str>) -> Report {
+    let kernel_image = is_linux_kernel_image(data);
     let os = match bin.format {
+        _ if kernel_image => "Linux",
         Format::Elf => {
             if bin.libraries.iter().any(|l| l.contains("liblog.so") || l.contains("libandroid")) {
                 "Android"
@@ -198,6 +206,7 @@ fn triage_hints(bin: &Binary, data: &[u8], file_name: &str, hints: &[Hint], dart
     };
     let driver = is_windows_driver(bin, file_name);
     let what = match bin.kind {
+        _ if kernel_image => "a Linux kernel image (what a boot loader or UEFI firmware starts; its EFI stub lets it pass for a Windows-format program)",
         _ if driver => "a driver (kernel-mode code that Windows loads to run a device or service)",
         "shared-library" => "a library (code other programs load)",
         "relocatable" => "an object file (not linked into a program yet)",
@@ -218,7 +227,9 @@ fn triage_hints(bin: &Binary, data: &[u8], file_name: &str, hints: &[Hint], dart
     if let Some(l) = lang.first() {
         plain.push_str(&format!(" It looks like it was made with {}.", l.label));
     }
-    if !packers.is_empty() {
+    if kernel_image {
+        plain.push_str(" The kernel itself is stored compressed inside it; native_kernel_config_show reads its embedded configuration, if it has one.");
+    } else if !packers.is_empty() {
         plain.push_str(&format!(
             " It appears to be packed or protected ({}), so most of its real code is hidden until it runs.",
             packers.iter().map(|p| p.label.as_str()).collect::<Vec<_>>().join(", ")
@@ -1274,6 +1285,20 @@ mod tests {
         let img = Image::parse(Arc::from(bytes)).unwrap();
         let p = Program::analyze(&img, &Limits::default(), &NoControl).unwrap();
         (img, p)
+    }
+
+    #[test]
+    fn a_kernel_image_with_an_efi_stub_is_called_a_linux_kernel() {
+        let pe = tk::pe64();
+        let bin = craft_anything_formats::parse_binary(&pe).unwrap();
+        assert!(!triage(&bin, &pe, "p").summary.contains("Linux kernel"));
+        let mut kernel = pe.clone();
+        kernel.resize(kernel.len().max(0x300), 0);
+        kernel[0x202..0x206].copy_from_slice(b"HdrS");
+        let bin = craft_anything_formats::parse_binary(&kernel).unwrap();
+        let plain = triage(&bin, &kernel, "vmlinuz");
+        assert!(plain.summary.contains("Linux kernel image"), "{}", plain.summary);
+        assert!(!plain.summary.contains("for Windows"), "{}", plain.summary);
     }
 
     #[test]

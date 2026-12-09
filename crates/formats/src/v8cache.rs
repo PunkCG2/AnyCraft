@@ -3,10 +3,11 @@
 //! payload-length word. The payload is V8's internal serialised form: it is not decoded here, and
 //! it isn't source.
 //!
-//! Word roles follow the layout V8's code serializer has used across recent releases: magic,
-//! version hash, source hash, flag hash, payload length, checksum. They are inferred from that
+//! Word roles follow the two layouts V8's code serializer has used: magic, version hash, source
+//! hash, flag hash, payload length, checksum; and the newer one (seen from Node 22 on) with a
+//! read-only snapshot checksum word before the payload length. They are inferred from that
 //! layout, not confirmed against the V8 build that wrote the file; the length relation is the only
-//! check that can be made from the bytes themselves.
+//! check that can be made from the bytes themselves, and it also says which layout applies.
 
 use crate::FormatError;
 use crate::bytes::Reader;
@@ -51,28 +52,39 @@ pub fn parse(data: &[u8]) -> Result<CodeCache, FormatError> {
     if (magic >> 16) as u16 != MAGIC_HIGH {
         return Err(FormatError::Unsupported("the first word isn't a V8 code-cache magic (high half 0xC0DE)".into()));
     }
-    let payload_length = r.u32_le(16).ok_or_else(|| FormatError::Truncated("V8 code cache header".into()))? as usize;
-    let header_size = HEADER_SIZES.iter().copied().find(|h| h.checked_add(payload_length) == Some(data.len())).ok_or_else(|| {
-        FormatError::Unsupported("the payload-length word doesn't match the file size for any known header size, so this layout isn't admitted".into())
-    })?;
+    // Older layout: the payload length is word 4. Newer layout: word 4 is a read-only snapshot
+    // checksum and the payload length is word 5. Each layout is admitted only when its length word
+    // accounts for the rest of the file after one of the known header sizes.
+    let fits = |at: usize| -> Option<(usize, usize)> {
+        let len = r.u32_le(at)? as usize;
+        HEADER_SIZES.iter().copied().filter(|h| *h > at + 4 || (*h == 20 && at == 16)).find(|h| h.checked_add(len) == Some(data.len())).map(|h| (h, len))
+    };
+    let (length_at, (header_size, payload_length)) = match (fits(16), fits(20)) {
+        (Some(found), _) => (16, found),
+        (None, Some(found)) => (20, found),
+        (None, None) => {
+            return Err(FormatError::Unsupported(
+                "the payload-length word doesn't match the file size for any known header size, so this layout isn't admitted".into(),
+            ));
+        }
+    };
     let word = |name: &'static str, offset: usize, role: &'static str| {
         r.u32_le(offset).map(|value| Word { name, offset, value, role }).ok_or_else(|| FormatError::Truncated("V8 code cache header".into()))
     };
-    let mut words = vec![
-        word("magic", 0, "inferred")?,
-        word("version_hash", 4, "inferred")?,
-        word("source_hash", 8, "inferred")?,
-        word("flag_hash", 12, "inferred")?,
-        word("payload_length", 16, "confirmed")?,
-        word("checksum", 20, "inferred")?,
-    ];
-    if header_size == 20 {
-        words.pop();
+    let mut words =
+        vec![word("magic", 0, "inferred")?, word("version_hash", 4, "inferred")?, word("source_hash", 8, "inferred")?, word("flag_hash", 12, "inferred")?];
+    if length_at == 20 {
+        words.push(word("read_only_snapshot_checksum", 16, "inferred")?);
     }
-    let mut extra = 24;
-    while extra < header_size {
-        words.push(word("unnamed_header_word", extra, "unknown")?);
-        extra += 4;
+    words.push(word("payload_length", length_at, "confirmed")?);
+    let mut next = length_at + 4;
+    if next < header_size {
+        words.push(word("checksum", next, "inferred")?);
+        next += 4;
+    }
+    while next < header_size {
+        words.push(word("unnamed_header_word", next, "unknown")?);
+        next += 4;
     }
     let source_hash = r.u32_le(8).unwrap_or(0);
     Ok(CodeCache {
@@ -116,6 +128,21 @@ mod tests {
             assert_eq!(c.source_length, 5000);
             assert!(c.words.iter().any(|w| w.name == "payload_length" && w.role == "confirmed"));
         }
+    }
+
+    #[test]
+    fn the_newer_layout_puts_the_length_after_a_snapshot_checksum() {
+        // magic, version, source, flags, read-only snapshot checksum, length, checksum, padding.
+        let payload = [9u8; 64];
+        let mut v = Vec::new();
+        for w in [0xc0de_06a9u32, 0x1111_2222, 41, 0x3333_4444, 0x5555_6666, payload.len() as u32, 0x7777_8888, 0] {
+            v.extend(w.to_le_bytes());
+        }
+        v.extend(payload);
+        let c = parse(&v).unwrap();
+        assert_eq!(c.payload_offset + c.payload_length, v.len());
+        assert!(c.words.iter().any(|w| w.name == "read_only_snapshot_checksum"));
+        assert!(c.words.iter().any(|w| w.name == "payload_length" && w.offset > 16 && w.role == "confirmed"));
     }
 
     #[test]

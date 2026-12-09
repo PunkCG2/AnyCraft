@@ -12,6 +12,8 @@ pub mod js_source;
 pub mod js_trace;
 pub mod native;
 pub mod standin;
+pub mod web_flows;
 pub mod web_har;
 pub mod web_openapi;
+pub mod web_proto;
 pub mod web_scripts;

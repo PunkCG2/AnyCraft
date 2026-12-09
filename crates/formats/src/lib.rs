@@ -75,6 +75,7 @@ pub mod rust_bin;
 pub mod solana;
 pub mod sourcemap;
 pub mod sqlite;
+pub mod sqlite_wal;
 pub mod strings;
 pub mod swift;
 pub mod swift_demangle;

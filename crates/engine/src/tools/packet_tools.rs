@@ -24,7 +24,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "packets_capture_show",
             "Packet capture overview",
-            "Summarize a saved pcap or pcapng capture with the built-in decoder (nothing installed): format, interfaces and link types, packet and byte counts, time span, frames per protocol, busiest addresses, conversations (flows) with packets and bytes in each direction and the application protocols seen (paged), DNS questions and answers, HTTP/1.x requests (method, Host, target; credentials removed) and TLS ClientHello server names (SNI) and ALPN. Decodes Ethernet (VLAN), raw IP, Linux cooked and loopback links; IPv4, IPv6, TCP, UDP, ICMP. Each packet is decoded on its own: no stream reassembly, no decryption.",
+            "Summarize a saved pcap or pcapng capture with the built-in decoder (nothing installed): format, interfaces and link types, packet and byte counts, time span, frames per protocol, busiest addresses, conversations (flows) with packets and bytes in each direction and the application protocols seen (paged), DNS questions and answers, HTTP/1.x requests (method, Host, target; credentials removed) and TLS ClientHello server names (SNI) and ALPN. Decodes Ethernet (VLAN), raw IP, Linux cooked and loopback links; IPv4, IPv6, TCP, UDP, ICMP. Each packet is decoded on its own: no stream reassembly, no decryption. With `display_filter` (needs tshark) only the matching packets are summarised.",
             "See who talked to whom in a saved network capture, and which sites were looked up.",
             Toolset::Formats,
             e,
@@ -35,13 +35,24 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "packets_fields_show",
             "Packet fields",
-            "List decoded fields of individual packets in a saved pcap or pcapng capture, paged: frame number, time, link, protocol stack, addresses and ports, conversation (flow) id, IP TTL, TCP flags/sequence/window, UDP and ICMP details, DNS questions and answers, HTTP/1.x request or status line with Host, TLS ClientHello SNI/ALPN/versions. Filter by protocol (e.g. dns, tls, http, tcp, udp, icmp, ipv6, arp), IP address, port, or flow id from packets_capture_show. Built-in decoder.",
+            "List decoded fields of individual packets in a saved pcap or pcapng capture, paged: frame number, time, link, protocol stack, addresses and ports, conversation (flow) id, IP TTL, TCP flags/sequence/window, UDP and ICMP details, DNS questions and answers, HTTP/1.x request or status line with Host, TLS ClientHello SNI/ALPN/versions. Filter by protocol (e.g. dns, tls, http, tcp, udp, icmp, ipv6, arp), IP address, port, or flow id from packets_capture_show. Built-in decoder, or tshark when `display_filter` or `tshark_fields` is given (full Wireshark dissectors, any filter, custom fields; credential and payload fields redacted).",
             "Look at individual packets in a capture, filtered by protocol, address or port.",
             Toolset::Formats,
             e,
             Requires::Nothing,
             schema_of::<FieldsParams>,
             packets_fields_show,
+        ),
+        spec(
+            "packets_fields_search",
+            "Find tshark fields",
+            "Search Wireshark's field registry (`tshark -G fields`) for field names matching words in the name, abbreviation or description, best match first, with type and protocol. Use the abbreviations as `tshark_fields` of packets_fields_show or in a display filter. Needs tshark (engine store, PATH or Wireshark folder); reads no capture.",
+            "Find the Wireshark field name for a thing you want to extract.",
+            Toolset::Formats,
+            Effects::NATIVE_EVIDENCE,
+            Requires::Nothing,
+            schema_of::<FieldSearchParams>,
+            packets_fields_search,
         ),
         spec(
             "engines_tshark_check",
@@ -90,6 +101,10 @@ pub struct CaptureParams {
     /// summary or complete (default).
     #[serde(default)]
     pub detail: Detail,
+    /// A Wireshark display filter (for example `tcp.port == 443 && tls.handshake`). Needs tshark:
+    /// tshark keeps the matching packets and the overview is built from only those.
+    #[serde(default)]
+    pub display_filter: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -116,6 +131,17 @@ pub struct FieldsParams {
     /// Packets per page (1–1000, default 50).
     #[serde(default = "d_fields_limit")]
     pub limit: usize,
+    /// A Wireshark display filter. Needs tshark. With it (or `tshark_fields`) the packets come from
+    /// tshark's full dissectors instead of the built-in decoder, and the protocol, ip, port and flow
+    /// filters above are not used (put them in the display filter).
+    #[serde(default)]
+    pub display_filter: Option<String>,
+    /// tshark field names to extract per packet (for example `["ip.src", "http.host"]`); find names
+    /// with packets_fields_search. Needs tshark. Default when only a filter is given: frame.number,
+    /// frame.time_epoch, ip.src, ip.dst, _ws.col.protocol, _ws.col.info. Fields that carry credentials
+    /// or payload bodies (cookies, authorization, passwords, file data) come back as "[redacted]".
+    #[serde(default)]
+    pub tshark_fields: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
@@ -187,7 +213,21 @@ fn packets_capture_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let input = load(ctx, p.path.as_deref())?;
     ctx.report(None, format!("Decoding {}", input.name));
     let cancel = ctx.cancel.clone();
-    let s = pcap::summarize(&input.bytes, &|| cancel.is_cancelled()).map_err(|e| format_err(e, "a packet capture"))?;
+    let filter = clean_filter(p.display_filter.as_deref())?;
+    let filtered_bytes: Option<Vec<u8>> = match &filter {
+        Some(f) => {
+            let exe = require_tshark(ctx, "A display filter")?;
+            ctx.report(None, "Filtering with tshark");
+            let out = run_tshark_checked(ctx, &exe, &["-n", "-r", &input.path.to_string_lossy(), "-Y", f, "-w", "-"], 512 << 20)?;
+            if out.stdout_truncated {
+                return Err(ToolError::invalid("The filtered capture is larger than 512 MiB.").with_remediation("Use a narrower display filter."));
+            }
+            Some(out.stdout)
+        }
+        None => None,
+    };
+    let bytes: &[u8] = filtered_bytes.as_deref().unwrap_or(&input.bytes);
+    let s = pcap::summarize(bytes, &|| cancel.is_cancelled()).map_err(|e| format_err(e, "a packet capture"))?;
     ctx.cancel.check()?;
     let (flows, cov) = page(&s.flows, p.offset, p.limit);
     let duration = s.first_ts_ns.zip(s.last_ts_ns).map(|(a, b)| b.saturating_sub(a) as f64 / 1e9);
@@ -203,6 +243,12 @@ fn packets_capture_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         s.http_requests.len()
     );
     let mut lims = common_limitations();
+    if let Some(f) = &filter {
+        lims.push(Limitation::new(
+            "display_filter_applied",
+            format!("Only packets matching the display filter ({f}) were summarised: tshark selected them and the built-in decoder summarised them, so counts cover the matching packets only and per-packet decoding limits still apply."),
+        ));
+    }
     if !s.warnings.is_empty() {
         lims.push(Limitation::new("read_warnings", "Some packets or timestamps may be missing from the summary. See the capture warnings for details."));
     }
@@ -225,6 +271,7 @@ fn packets_capture_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             "format": s.format,
             "version": s.version,
             "interfaces": s.interfaces,
+            "display_filter": filter,
             "packets": s.packets,
             "bytes": s.bytes,
             "first_time": time(s.first_ts_ns),
@@ -274,6 +321,9 @@ fn packets_fields_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let want_proto = p.protocol.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     let limit = p.limit.clamp(1, 1000);
     let input = load(ctx, p.path.as_deref())?;
+    if p.display_filter.is_some() || p.tshark_fields.is_some() {
+        return packets_fields_tshark(ctx, &p, &input, limit);
+    }
     ctx.report(None, format!("Decoding packets in {}", input.name));
     let mut cap = Capture::new(&input.bytes).map_err(|e| format_err(e.into(), "a packet capture"))?;
     let mut flows = FlowTable::default();
@@ -346,6 +396,273 @@ fn packets_fields_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
 
 // ---------------------------------------------------------------------------------------------
 // tshark
+
+const DEFAULT_FIELDS: &[&str] = &["frame.number", "frame.time_epoch", "ip.src", "ip.dst", "_ws.col.protocol", "_ws.col.info"];
+
+/// A display filter that is safe to hand to tshark as one argument (it never goes through a shell).
+fn clean_filter(f: Option<&str>) -> Result<Option<String>, ToolError> {
+    let Some(f) = f.map(str::trim).filter(|f| !f.is_empty()) else { return Ok(None) };
+    if f.len() > 2000 || f.chars().any(|c| c.is_control()) {
+        return Err(ToolError::invalid("display_filter must be one line of at most 2000 characters"));
+    }
+    Ok(Some(f.to_string()))
+}
+
+fn clean_field(f: &str) -> Result<String, ToolError> {
+    let f = f.trim();
+    let ok = !f.is_empty() && f.len() <= 128 && f.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':'));
+    if ok { Ok(f.to_string()) } else { Err(ToolError::invalid(format!("{f:?} is not a tshark field name (letters, digits, `_ . - :` only)"))) }
+}
+
+/// Fields whose values are credentials or whole payload bodies, which are never copied out.
+fn field_is_sensitive(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    const WORDS: &[&str] = &[
+        "authorization",
+        "cookie",
+        "passw",
+        "token",
+        "secret",
+        "api_key",
+        "apikey",
+        "credential",
+        "auth_",
+        "_auth",
+        "sessionid",
+        "session_id",
+        "file_data",
+        "payload",
+        "data.data",
+        "data.text",
+        "urlencoded-form",
+        "json.value",
+        "json.member",
+        "reassembled.data",
+        "cdata",
+        "line-based-text",
+        "mime_multipart",
+        "ntlmssp",
+        "kerberos.cipher",
+        "ftp.request.arg",
+        "imap.request",
+        "smtp.req.parameter",
+        "pop.request.parameter",
+    ];
+    WORDS.iter().any(|w| n.contains(w)) || n == "data" || n.ends_with(".auth")
+}
+
+/// A URI value without its query string (query values often carry tokens).
+fn without_query(v: &str) -> String {
+    match v.split_once('?') {
+        Some((head, _)) => format!("{head}?[query removed]"),
+        None => v.to_string(),
+    }
+}
+
+fn require_tshark(ctx: &Ctx<'_>, what: &str) -> Result<PathBuf, ToolError> {
+    find_tshark(ctx).ok_or_else(|| {
+        let (reason, fix) = ctx.session.settings.engine_not_found("tshark");
+        ToolError::new(ErrorCode::EngineMissing, format!("{what} needs Wireshark's tshark. {reason}")).with_remediation(fix)
+    })
+}
+
+fn run_tshark_checked(ctx: &Ctx<'_>, exe: &PathBuf, args: &[&str], stdout_cap: usize) -> Result<craft_anything_platform::process::Output, ToolError> {
+    let cancel = ctx.cancel.clone();
+    craft_anything_platform::Process::new(exe)
+        .args(args)
+        .timeout(Duration::from_secs(300))
+        .idle_timeout(Duration::from_secs(120))
+        .stdout_cap(stdout_cap)
+        .stderr_cap(1 << 20)
+        .cancel_when(move || cancel.is_cancelled())
+        .label("tshark")
+        .remediation("Check the display filter syntax and field names (packets_fields_search lists valid fields), and that the capture opens in Wireshark.")
+        .run_checked()
+}
+
+fn packets_fields_tshark(ctx: &mut Ctx<'_>, p: &FieldsParams, input: &Input, limit: usize) -> Result<ToolOutput, ToolError> {
+    let exe = require_tshark(ctx, "A display filter or custom field list")?;
+    let filter = clean_filter(p.display_filter.as_deref())?;
+    let fields: Vec<String> = match &p.tshark_fields {
+        Some(f) if !f.is_empty() => f.iter().map(|x| clean_field(x)).collect::<Result<_, _>>()?,
+        _ => DEFAULT_FIELDS.iter().map(|s| (*s).to_string()).collect(),
+    };
+    if fields.len() > 64 {
+        return Err(ToolError::invalid("at most 64 tshark_fields per call"));
+    }
+    ctx.report(None, format!("Running tshark on {}", input.name));
+    let path = input.path.to_string_lossy().into_owned();
+    let mut args: Vec<&str> = vec!["-n", "-r", &path];
+    if let Some(f) = &filter {
+        args.extend(["-Y", f]);
+    }
+    args.extend(["-T", "fields", "-E", "header=y", "-E", "separator=/t", "-E", "occurrence=a", "-E", "aggregator=,", "-E", "quote=n"]);
+    for f in &fields {
+        args.extend(["-e", f]);
+    }
+    let out = run_tshark_checked(ctx, &exe, &args, 64 << 20)?;
+    let text = out.stdout_text();
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+    let sensitive: Vec<bool> = fields.iter().map(|f| field_is_sensitive(f)).collect();
+    let mut rows = Vec::new();
+    let mut matched = 0u64;
+    for line in lines.filter(|l| !l.is_empty()) {
+        matched += 1;
+        if matched <= p.offset as u64 || rows.len() >= limit {
+            continue;
+        }
+        let mut row = serde_json::Map::new();
+        for (i, v) in line.split('\t').enumerate() {
+            let Some(name) = fields.get(i) else { break };
+            let shown = if sensitive.get(i).copied().unwrap_or(false) && !v.is_empty() {
+                "[redacted]".to_string()
+            } else if name.ends_with("uri") || name.ends_with("request.line") {
+                without_query(v)
+            } else {
+                v.to_string()
+            };
+            row.insert(name.clone(), json!(shown));
+        }
+        rows.push(Value::Object(row));
+    }
+    let redacted: Vec<&String> = fields.iter().zip(&sensitive).filter(|(_, s)| **s).map(|(f, _)| f).collect();
+    let shown = rows.len() as u64;
+    let mut lims = vec![
+        Limitation::new(
+            "tshark_dissectors",
+            "Rows come from tshark's dissectors, run with name resolution off; what it shows depends on its version and on the capture (encrypted payloads stay encrypted).",
+        ),
+        Limitation::new(
+            "recording_only",
+            "A capture shows only what was recorded on that interface during that time; traffic that is missing here may still have happened.",
+        ),
+    ];
+    if out.stdout_truncated {
+        lims.push(Limitation::new("tshark_output_capped", "tshark printed more than 64 MiB; later packets are not listed. Narrow the display filter."));
+    }
+    if !redacted.is_empty() {
+        lims.push(Limitation::new(
+            "fields_redacted",
+            format!(
+                "Values of credential or payload fields were replaced by [redacted]: {}.",
+                redacted.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        ));
+    }
+    lims.push(Limitation::new(
+        "best_effort_redaction",
+        "Redaction is by field name; a credential inside a field not named like one (a log line, an info column) is shown as recorded. Query strings are cut from URI fields.",
+    ));
+    let cov = if out.stdout_truncated { static_input::partial(shown) } else { Coverage::page(shown, matched, p.offset as u64) };
+    let summary =
+        format!("{matched} packet(s){} (tshark); showing {shown} from #{}.", if filter.is_some() { " match the display filter" } else { "" }, p.offset);
+    let b = builder(ctx, "packets_fields_show", input.subject.clone(), params_json(p))
+        .result(json!({
+            "path": input.path,
+            "engine": "tshark",
+            "display_filter": filter,
+            "fields": fields,
+            "header": header,
+            "redacted_fields": redacted,
+            "matched_packets": matched,
+            "offset": p.offset,
+            "limit": limit,
+            "packets": rows,
+        }))
+        .summary(summary)
+        .confidence(Confidence::Observed)
+        .authority(Authority::EarlierRecord)
+        .limitations(lims)
+        .coverage(cov)
+        .location(Location::new("path", input.path.display().to_string()));
+    Ok(ToolOutput::evidence(b.build()?))
+}
+
+// ---------------------------------------------------------------------------------------------
+// packets_fields_search
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FieldSearchParams {
+    /// Words to look for in field names, abbreviations (`http.host`) and descriptions; all must match.
+    pub query: String,
+    /// Only fields of this protocol abbreviation (for example `http`).
+    #[serde(default)]
+    pub protocol: Option<String>,
+    /// Fields to return, best match first (1–500, default 50).
+    #[serde(default = "d_field_search_limit")]
+    pub limit: usize,
+}
+
+fn d_field_search_limit() -> usize {
+    50
+}
+
+/// One `F` row of `tshark -G fields`: tab-separated name, abbreviation, type, parent protocol, base, mask, description.
+fn parse_registry_row(line: &str) -> Option<(String, String, String, String, String)> {
+    let c: Vec<&str> = line.split('\t').collect();
+    if c.first() != Some(&"F") || c.len() < 5 {
+        return None;
+    }
+    Some((c[1].to_string(), c[2].to_string(), c[3].to_string(), c[4].to_string(), c.get(7).copied().unwrap_or("").to_string()))
+}
+
+fn packets_fields_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: FieldSearchParams = parse_params(params)?;
+    let words: Vec<String> = p.query.split_whitespace().map(str::to_ascii_lowercase).collect();
+    if words.is_empty() {
+        return Err(ToolError::invalid("query is empty"));
+    }
+    let proto = p.protocol.as_deref().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+    let limit = p.limit.clamp(1, 500);
+    let exe = require_tshark(ctx, "Searching the field registry")?;
+    ctx.report(None, "Reading tshark's field registry");
+    let out = run_tshark_checked(ctx, &exe, &["-G", "fields"], 128 << 20)?;
+    let text = out.stdout_text();
+    let mut hits: Vec<(u8, Value)> = Vec::new();
+    let mut scanned = 0u64;
+    for line in text.lines() {
+        let Some((name, abbrev, ty, parent, blurb)) = parse_registry_row(line) else { continue };
+        scanned += 1;
+        if proto.as_deref().is_some_and(|w| !parent.eq_ignore_ascii_case(w)) {
+            continue;
+        }
+        let (ab, nm, bl) = (abbrev.to_ascii_lowercase(), name.to_ascii_lowercase(), blurb.to_ascii_lowercase());
+        let all = format!("{ab} {nm} {bl}");
+        if !words.iter().all(|w| all.contains(w.as_str())) {
+            continue;
+        }
+        let rank = if words.iter().any(|w| &ab == w) {
+            0
+        } else if words.iter().all(|w| ab.contains(w.as_str())) {
+            1
+        } else if words.iter().all(|w| nm.contains(w.as_str())) {
+            2
+        } else {
+            3
+        };
+        hits.push((rank, json!({"field": abbrev, "name": name, "type": ty, "protocol": parent, "description": blurb})));
+    }
+    hits.sort_by_key(|h| h.0);
+    let total = hits.len() as u64;
+    let rows: Vec<Value> = hits.into_iter().take(limit).map(|h| h.1).collect();
+    let shown = rows.len() as u64;
+    let summary = format!("{total} tshark field(s) match {:?}; showing {shown}.", p.query);
+    let mut lims =
+        vec![Limitation::new("registry_of_this_tshark", "The registry lists fields of the tshark that ran; another version may know more or fewer fields.")];
+    if out.stdout_truncated {
+        lims.push(Limitation::new("registry_capped", "tshark's field list was longer than 128 MiB; later fields are not searched."));
+    }
+    let b = builder(ctx, "packets_fields_search", Subject { kind: "engine".into(), sha256: None, name: Some("tshark".into()) }, params_json(&p))
+        .result(json!({"query": p.query, "protocol": proto, "registry_fields_scanned": scanned, "matches": total, "fields": rows, "use_with": "packets_fields_show (tshark_fields)"}))
+        .summary(summary)
+        .confidence(Confidence::Observed)
+        .authority(Authority::EarlierRecord)
+        .limitations(lims)
+        .coverage(Coverage::page(shown, total, 0));
+    Ok(ToolOutput::evidence(b.build()?))
+}
 
 /// tshark from Settings → Engines, the engine store or PATH, then Wireshark's standard folder.
 fn find_tshark(ctx: &Ctx<'_>) -> Option<PathBuf> {
@@ -663,6 +980,51 @@ mod tests {
         assert_eq!(r["http_requests"][0]["value"], "GET example.com http://example.com/a?b=1");
         let v = call(&e, "engines_tshark_check", json!({}));
         assert!(v["result"]["available"].is_boolean());
+    }
+
+    #[test]
+    fn registry_rows_are_read_and_odd_ones_skipped() {
+        use super::parse_registry_row;
+        let row = "F\tHost\thttp.host\tFT_STRING\thttp\t0\t0x0\tHTTP request host";
+        assert_eq!(parse_registry_row(row).map(|r| (r.1, r.3)), Some(("http.host".to_string(), "http".to_string())));
+        assert!(parse_registry_row("P\tHypertext Transfer Protocol\thttp").is_none());
+        assert!(parse_registry_row("F\tshort").is_none());
+    }
+
+    #[test]
+    fn credential_and_payload_fields_are_never_shown() {
+        use super::{clean_field, clean_filter, field_is_sensitive, without_query};
+        for f in ["http.cookie", "http.authorization", "http.file_data", "tcp.payload", "ftp.request.arg", "json.value.string"] {
+            assert!(field_is_sensitive(f), "{f}");
+        }
+        for f in ["ip.src", "http.host", "tls.handshake.extensions_server_name", "frame.len"] {
+            assert!(!field_is_sensitive(f), "{f}");
+        }
+        assert!(!without_query("/a?token=SECRET").contains("SECRET"));
+        assert!(clean_field("ip.src").is_ok() && clean_field("ip.src; rm -rf").is_err() && clean_field("").is_err());
+        assert!(clean_filter(Some("tcp.port == 443")).is_ok() && clean_filter(Some("a\nb")).is_err());
+        assert_eq!(clean_filter(Some("  ")).unwrap(), None);
+    }
+
+    #[test]
+    fn tshark_features_work_or_say_the_engine_is_missing() {
+        let e = Engine::new(crate::testing::session());
+        let p = temp_file("t.pcapng", &fx::pcapng(&fx::sample_frames()));
+        let have = call(&e, "engines_tshark_check", json!({}))["result"]["available"].as_bool().unwrap_or(false);
+        let runs = [
+            ("packets_capture_show", json!({"path": p, "display_filter": "dns"})),
+            ("packets_fields_show", json!({"path": p, "display_filter": "dns", "tshark_fields": ["frame.number", "ip.src"]})),
+            ("packets_fields_search", json!({"query": "http host"})),
+        ];
+        for (id, params) in runs {
+            if have {
+                let v = call(&e, id, params);
+                assert!(v["summary"].as_str().is_some(), "{id}");
+            } else {
+                // Skips cleanly: a typed, actionable error, never a half result.
+                assert_eq!(call_err(&e, id, params).code, craft_anything_evidence::ErrorCode::EngineMissing, "{id}");
+            }
+        }
     }
 
     #[test]

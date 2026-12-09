@@ -390,6 +390,47 @@ pub fn indexed_rowid_db() -> Vec<u8> {
     file
 }
 
+/// One transaction: the database size in pages afterwards, and the (page number, page bytes) frames.
+pub type WalCommit = (u32, Vec<(u32, Vec<u8>)>);
+
+/// Test helper: write a WAL (little-endian words) holding `commits`; the last frame of a commit
+/// carries the database size.
+pub fn build_wal(page_size: usize, commits: &[WalCommit]) -> Vec<u8> {
+    let mut w = Vec::new();
+    for v in [0x377f_0682u32, 3_007_000, page_size as u32, 0, 0xAAAA_0001, 0xBBBB_0002] {
+        w.extend_from_slice(&v.to_be_bytes());
+    }
+    let (mut s0, mut s1) = checksum(&w, 0, 0);
+    w.extend_from_slice(&s0.to_be_bytes());
+    w.extend_from_slice(&s1.to_be_bytes());
+    for (size, pages) in commits {
+        for (i, (pgno, data)) in pages.iter().enumerate() {
+            let mut head = Vec::new();
+            head.extend_from_slice(&pgno.to_be_bytes());
+            head.extend_from_slice(&(if i + 1 == pages.len() { *size } else { 0 }).to_be_bytes());
+            head.extend_from_slice(&0xAAAA_0001u32.to_be_bytes());
+            head.extend_from_slice(&0xBBBB_0002u32.to_be_bytes());
+            (s0, s1) = checksum(&head[..8], s0, s1);
+            (s0, s1) = checksum(data, s0, s1);
+            w.extend_from_slice(&head);
+            w.extend_from_slice(&s0.to_be_bytes());
+            w.extend_from_slice(&s1.to_be_bytes());
+            w.extend_from_slice(data);
+        }
+    }
+    w
+}
+
+/// The WAL checksum (little-endian words) over `data`, whose length is a multiple of 8.
+fn checksum(data: &[u8], mut s0: u32, mut s1: u32) -> (u32, u32) {
+    let words: Vec<u32> = data.chunks(4).map(|c| c.iter().rev().fold(0u32, |a, b| (a << 8) | u32::from(*b))).collect();
+    for pair in words.chunks(2) {
+        s0 = s0.wrapping_add(pair.first().copied().unwrap_or(0)).wrapping_add(s1);
+        s1 = s1.wrapping_add(pair.get(1).copied().unwrap_or(0)).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

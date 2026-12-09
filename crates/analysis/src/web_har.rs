@@ -7,8 +7,9 @@
 //! they appear in kept text, in raw, percent-encoded and JSON-escaped spellings; a sensitive value
 //! used as a JSON property name drops that property.
 
+use crate::web_flows::{self, Capture};
+use crate::web_proto;
 use craft_anything_formats::har::{self, HarEntry};
-use craft_anything_formats::sourcemap::base64_decode;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -403,19 +404,20 @@ fn merge_outlines(a: Value, b: Value) -> Value {
 
 fn body_outline(
     mime: Option<&str>,
-    text: Option<&str>,
-    encoding: Option<&str>,
+    body: Option<Vec<u8>>,
+    content_encoding: Option<&str>,
     params: &[(String, Option<String>)],
     red: &mut Redactor,
     pointer: &str,
 ) -> Value {
     let mime_l = mime.unwrap_or("").to_ascii_lowercase();
-    let decoded_bytes = match (text, encoding) {
-        (Some(t), Some("base64")) => base64_decode(t),
-        (Some(t), _) => Some(t.as_bytes().to_vec()),
-        _ => None,
-    };
+    let decoded_bytes = body;
     let bytes = decoded_bytes.as_ref().map_or(0, Vec::len);
+    if web_proto::is_proto_mime(&mime_l)
+        && let Some(raw) = decoded_bytes.as_deref()
+    {
+        return web_proto::outline_for_view(raw, &mime_l, content_encoding);
+    }
     let decoded = decoded_bytes.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
     let json_like = mime_l.contains("json") || decoded.as_deref().is_some_and(|t| t.trim_start().starts_with('{') || t.trim_start().starts_with('['));
     if json_like && let Some(v) = decoded.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()) {
@@ -457,6 +459,10 @@ fn body_outline(
     json!({"kind": if mime_l.is_empty() { "unknown".to_string() } else { red.text(&format!("{pointer}/mime"), &mime_l) }, "bytes": bytes})
 }
 
+fn header_value<'a>(h: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    h.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
+
 fn headers_view(h: &[(String, String)], pointer: &str, red: &mut Redactor) -> Vec<Value> {
     h.iter()
         .take(200)
@@ -481,14 +487,16 @@ fn headers_view(h: &[(String, String)], pointer: &str, red: &mut Redactor) -> Ve
         .collect()
 }
 
-fn entry_view(e: &HarEntry, red: &mut Redactor) -> Value {
+fn entry_view(e: &HarEntry, cap: &Capture, red: &mut Redactor) -> Value {
     let base = format!("/log/entries/{}", e.ordinal);
     let (url, query_names) = safe_url(&e.request.url, &format!("{base}/request/url"), red);
     let (_, host, path, _, _) = split_url(&e.request.url);
+    let req_enc = header_value(&e.request.headers, "content-encoding");
+    let res_enc = header_value(&e.response.headers, "content-encoding");
     let req_body =
-        e.request.post.as_ref().map(|p| body_outline(p.mime.as_deref(), p.text.as_deref(), None, &p.params, red, &format!("{base}/request/postData")));
-    let res_body =
-        body_outline(e.response.mime.as_deref(), e.response.text.as_deref(), e.response.encoding.as_deref(), &[], red, &format!("{base}/response/content"));
+        e.request.post.as_ref().map(|p| body_outline(p.mime.as_deref(), cap.body(e, false), req_enc, &p.params, red, &format!("{base}/request/postData")));
+    let res_body = body_outline(e.response.mime.as_deref(), cap.body(e, true), res_enc, &[], red, &format!("{base}/response/content"));
+    let grpc_status = header_value(&e.response.headers, "grpc-status").map(|v| red.text(&format!("{base}/response/grpc-status"), v));
     let redirect = e.response.redirect_url.as_deref().map(|u| safe_url(u, &format!("{base}/response/redirectURL"), red).0);
     if !e.request.cookie_names.is_empty() || !e.response.cookie_names.is_empty() {
         red.log.push(json!({"pointer": format!("{base}/cookies"), "reason": "auth-header"}));
@@ -514,6 +522,7 @@ fn entry_view(e: &HarEntry, red: &mut Redactor) -> Value {
         // Present whenever a request body was declared, even one whose text was not captured.
         "request_mime": e.request.post.as_ref().map(|p| red.text(&format!("{base}/request/postData/mime"), p.mime.as_deref().unwrap_or(""))),
         "response_body": res_body,
+        "grpc_status": grpc_status,
         "response_mime": e.response.mime.as_deref().map(|value| red.text(&format!("{base}/response_mime"), value)),
         "response_bytes": e.response.content_size,
         "redirect_url": redirect,
@@ -536,7 +545,13 @@ fn response_sizes(entries: &[HarEntry], field: impl Fn(&har::HarResponse) -> Opt
 
 /// Inspect a HAR capture.
 pub fn inspect_har(bytes: &[u8], opts: &HarOptions) -> Result<Value, String> {
-    let har = har::parse(bytes, opts.max_entries.max(1)).map_err(|e| e.to_string())?;
+    let cap = web_flows::parse_capture(bytes, "har", opts.max_entries)?;
+    inspect_capture(&cap, opts)
+}
+
+/// Inspect any recording [`web_flows`] reads: the same view for every format.
+pub fn inspect_capture(cap: &Capture, opts: &HarOptions) -> Result<Value, String> {
+    let har = &cap.har;
     let mut red = Redactor::new(&opts.hidden_values);
     let mut methods: BTreeMap<String, usize> = BTreeMap::new();
     let mut statuses: BTreeMap<String, usize> = BTreeMap::new();
@@ -550,7 +565,7 @@ pub fn inspect_har(bytes: &[u8], opts: &HarOptions) -> Result<Value, String> {
     let mut surface: BTreeMap<String, Value> = BTreeMap::new();
     let mut views = Vec::new();
     for e in &har.entries {
-        let view = entry_view(e, &mut red);
+        let view = entry_view(e, cap, &mut red);
         *methods.entry(view["method"].as_str().unwrap_or_default().to_ascii_uppercase()).or_default() += 1;
         *statuses.entry(format!("{}xx", e.response.status / 100)).or_default() += 1;
         let host = view["host"].as_str().unwrap_or("").to_string();
@@ -617,7 +632,7 @@ pub fn inspect_har(bytes: &[u8], opts: &HarOptions) -> Result<Value, String> {
     let mut redactions = red.log;
     redactions.truncate(5000);
     Ok(json!({
-        "format": "har",
+        "format": cap.format,
         "har_version": version,
         "creator": creator,
         "pages": har.pages,
@@ -635,6 +650,8 @@ pub fn inspect_har(bytes: &[u8], opts: &HarOptions) -> Result<Value, String> {
         "redactions": redactions,
         "sensitive_value_declarations": opts.hidden_values.len(),
         "truncated": har.truncated,
+        "capture_details": cap.details,
+        "notes": cap.notes,
     }))
 }
 
@@ -749,6 +766,10 @@ fn har_entry(r: &Value, started: &str) -> Value {
 /// Now, as an ISO 8601 UTC stamp (`2026-11-14T09:30:00Z`), for a recording's `startedDateTime`.
 pub fn utc_iso_now() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    utc_iso(secs)
+}
+
+pub(crate) fn utc_iso_secs(secs: u64) -> String {
     utc_iso(secs)
 }
 

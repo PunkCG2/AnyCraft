@@ -70,7 +70,12 @@ Fixed:
 
 - Packet tools use our built-in pcap/pcapng decoder (`packets_capture_show` for an overview,
   `packets_fields_show` for per-packet fields); `packets_inventory_show` uses tshark when it's
-  installed.
+  installed. A display filter (`packets_capture_show`, `packets_fields_show`), custom field lists
+  (`packets_fields_show`) and the field-registry search (`packets_fields_search`) need tshark and
+  are untested against a live tshark in CI: the tests cover the parsing and redaction helpers and
+  check that a missing tshark gives a typed `EngineMissing` error.
+- Network recordings (`web_recording_show`): HAR, mitmproxy flow dumps, Fiddler `.saz` archives and
+  qlog; `web_body_decode` reads protobuf and gRPC bodies without a schema.
 - Cutter sessions (`native_cutter_sessions_list`, `native_cutter_command_run`): **New**. The person
   shares a session with `=h& 9090` in Cutter's console; commands are read-only (the
   native_rizin_command_run allow-list) and only 127.0.0.1 is contacted. Tested against a stand-in

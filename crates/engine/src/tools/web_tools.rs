@@ -7,8 +7,10 @@ use super::artifact_tools::{
     unlisted_note, unlisted_under, walk_dir, write_new_file,
 };
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use craft_anything_analysis::web_har::{HarOptions, contains_hidden_value, inspect_har};
+use craft_anything_analysis::web_flows;
+use craft_anything_analysis::web_har::{HarOptions, contains_hidden_value, inspect_capture};
 use craft_anything_analysis::web_openapi::export_openapi;
+use craft_anything_analysis::web_proto::{self, Framing};
 use craft_anything_analysis::web_scripts::{
     ExtractedScripts, ScriptBudget, parse_map, plan_layout, scripts_from_capture_within, scripts_from_har_within, trace_location,
 };
@@ -48,13 +50,24 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "web_recording_show",
             title: "Inspect a network recording",
-            summary: "Read a HAR capture offline: requests, methods, statuses, hosts, timings and an API surface grouped by method + origin + path template, with JSON bodies reduced to outlines (no values). Cookies, credential headers, URL user-info and credential-like query values are never kept; secrets the caller names are redacted in raw, URL-encoded and JSON-escaped forms. Paged (offset/limit) or pick entries with record_numbers.",
+            summary: "Read a network recording offline: a HAR capture, a mitmproxy flow dump (tnetstring), a Fiddler .saz session archive or a QUIC qlog trace (format is detected from the bytes; set `format` to override). Same view for all: requests, methods, statuses, hosts, timings and an API surface grouped by method + origin + path template, with JSON bodies reduced to outlines (no values) and protobuf/gRPC bodies reduced to field-number outlines plus the gRPC status. Cookies, credential headers, URL user-info and credential-like query values are never kept; secrets the caller names are redacted in raw, URL-encoded and JSON-escaped forms. Paged (offset/limit) or pick entries with record_numbers. qlog has no bodies and no wall-clock times (stream byte unions and endpoint-declared loss are in capture_details); password-protected .saz archives are refused. Decode one body in depth with web_body_decode.",
             beginner: "Understand which servers an app talked to and what it asked for, from a saved recording, without exposing passwords or cookies.",
             toolset: Toolset::Formats,
             effects: Effects::EVIDENCE,
             requires: Requires::Nothing,
             input_schema: schema_of::<NetworkCaptureParams>,
             run: web_recording_show,
+        },
+        ToolSpec {
+            id: "web_body_decode",
+            title: "Decode a protobuf or gRPC body",
+            summary: "Read one recorded request or response body without a schema: protobuf fields by number with wire type, a guessed kind (varint, fixed, string, bytes, nested message) and the other plausible readings as candidates; gRPC length-prefixed frames (framing auto, raw, grpc, grpc-web or grpc-web-text), per-frame messages, the trailer grpc-status and grpc-message. Works on any recording web_recording_show reads. gzip/deflate content encoding and gzip-compressed gRPC messages are undone; other compression is reported as unknown. Shape only by default; include_values=true adds numbers and short text (redacted against hidden_values), so only turn it on for bodies that cannot hold credentials. Nothing is guessed past what the bytes allow: a body that does not parse is reported as not decoded.",
+            beginner: "Look inside a binary app-to-server message (protobuf or gRPC) from a recording without needing the .proto file.",
+            toolset: Toolset::Formats,
+            effects: Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<BodyDecodeParams>,
+            run: web_body_decode,
         },
         ToolSpec {
             id: "web_openapi_export",
@@ -279,7 +292,24 @@ pub enum CaptureFormat {
     #[default]
     Auto,
     Har,
+    /// mitmproxy flow dump (tnetstring).
     Mitmproxy,
+    /// Fiddler session archive (.saz).
+    Saz,
+    /// QUIC qlog (JSON or JSON-SEQ).
+    Qlog,
+}
+
+impl CaptureFormat {
+    fn label(self) -> Option<&'static str> {
+        match self {
+            CaptureFormat::Auto => None,
+            CaptureFormat::Har => Some("har"),
+            CaptureFormat::Mitmproxy => Some("mitmproxy"),
+            CaptureFormat::Saz => Some("saz"),
+            CaptureFormat::Qlog => Some("qlog"),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -319,32 +349,46 @@ fn without_hidden_values(e: ToolError, hidden: &[String]) -> ToolError {
     safe
 }
 
+/// Read a capture file for the tools that only understand HAR (the OpenAPI export, the endpoint comparison).
 pub(crate) fn read_har_file(path_text: &str, format: CaptureFormat, hidden: &[String]) -> Result<(PathBuf, Vec<u8>), ToolError> {
-    let (path, bytes) = abs_path(path_text, "path")
-        .and_then(|path| read_capped(&path, 512 * 1024 * 1024).map(|bytes| (path, bytes)))
-        .map_err(|e| without_hidden_values(e, hidden))?;
-    // The HAR parser accepts a UTF-8 byte order mark, so auto-detection looks past one.
-    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    let looks_json = text.iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|b| *b == b'{');
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    let mitm_name = lower.ends_with(".mitm") || lower.ends_with(".flow") || lower.ends_with(".flows");
-    if format == CaptureFormat::Mitmproxy || (format == CaptureFormat::Auto && (!looks_json || mitm_name)) {
-        return Err(ToolError::new(ErrorCode::FeatureMissing, "native mitmproxy flow files are not read by the built-in engine yet")
-            .with_remediation("Export the flows to HAR first (in mitmproxy: `mitmdump -nr flows.mitm --set hardump=capture.har`), then inspect the HAR."));
+    let (path, bytes, label) = read_capture_file(path_text, format, hidden)?;
+    if label != "har" {
+        return Err(ToolError::new(ErrorCode::FeatureMissing, format!("this tool reads HAR captures; this one is {label}"))
+            .with_remediation("Inspect it with web_recording_show, or export it to HAR first."));
     }
     Ok((path, bytes))
 }
 
+/// Read a recording and name its format: the caller's choice, else what the bytes look like.
+fn read_capture_file(path_text: &str, format: CaptureFormat, hidden: &[String]) -> Result<(PathBuf, Vec<u8>, &'static str), ToolError> {
+    let (path, bytes) = abs_path(path_text, "path")
+        .and_then(|path| read_capped(&path, 512 * 1024 * 1024).map(|bytes| (path, bytes)))
+        .map_err(|e| without_hidden_values(e, hidden))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let label = match format.label() {
+        Some(l) => l,
+        None => web_flows::detect(&bytes, &name).ok_or_else(|| {
+            ToolError::new(ErrorCode::NotSupported, "This file is not a recognised network recording.")
+                .with_remediation("Pass a HAR, a mitmproxy flow dump, a Fiddler .saz archive or a qlog file; set `format` if detection is wrong.")
+        })?,
+    };
+    Ok((path, bytes, label))
+}
+
 fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: NetworkCaptureParams = parse_params(params)?;
-    let (path, bytes) = read_har_file(&p.path, p.format, &p.hidden_values)?;
+    let (path, bytes, label) = read_capture_file(&p.path, p.format, &p.hidden_values)?;
     let limit = p.limit.clamp(1, 1000);
     let opts = HarOptions { hidden_values: p.hidden_values.clone(), offset: p.offset, limit, record_numbers: p.record_numbers.clone(), max_entries: 500_000 };
-    let r = inspect_har(&bytes, &opts).map_err(|e| {
+    let read_err = |e: String| {
         let shown = path.to_string_lossy();
         let shown = if contains_hidden_value(&shown, &p.hidden_values) { "capture" } else { &shown };
-        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}")).with_remediation("Pass a HAR 1.2 file (browser dev tools: Save all as HAR).")
-    })?;
+        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}")).with_remediation(
+            "Pass a HAR 1.2 file, a mitmproxy flow dump, a Fiddler .saz archive (not password-protected) or a qlog file; set `format` if detection chose wrongly.",
+        )
+    };
+    let cap = web_flows::parse_capture(&bytes, label, opts.max_entries).map_err(read_err)?;
+    let r = inspect_capture(&cap, &opts).map_err(read_err)?;
     let total = r["entries_total"].as_u64().unwrap_or(0);
     let shown = r["entries"].as_array().map_or(0, Vec::len) as u64;
     let file_digest = sha256_hex(&bytes);
@@ -369,7 +413,7 @@ fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         env(ctx),
     )
     .params(
-        json!({"format": "har", "offset": p.offset, "limit": limit, "record_numbers": p.record_numbers, "sensitive_value_declarations": p.hidden_values.len()}),
+        json!({"format": label, "offset": p.offset, "limit": limit, "record_numbers": p.record_numbers, "sensitive_value_declarations": p.hidden_values.len()}),
     )
     .result(r)
     .summary(summary)
@@ -378,6 +422,9 @@ fn web_recording_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     .limitation(Limitation::new("values_not_kept", "Body values, cookies and credentials are deliberately not kept; JSON bodies are reduced to their outline."))
     .limitation(Limitation::new("historical", "A recording shows what happened once, not every request the app can make."))
     .coverage(coverage);
+    for (i, note) in cap.notes.iter().enumerate() {
+        b = b.limitation(Limitation::new(format!("{label}_note_{}", i + 1), note.clone()));
+    }
     if total == 0 {
         b = b.limitation(Limitation::new("empty", "The capture has no entries."));
     }
@@ -402,6 +449,109 @@ pub struct OpenApiExportParams {
     #[serde(default)]
     pub literal_segments: Vec<String>,
 }
+
+// ---------------------------------------------------------------------------------------------
+// web_body_decode
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BodySide {
+    Request,
+    #[default]
+    Response,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum FramingParam {
+    /// Chosen from the content type, else tried as gRPC frames, then as one raw message.
+    #[default]
+    Auto,
+    /// One protobuf message with no framing.
+    Raw,
+    Grpc,
+    GrpcWeb,
+    /// gRPC-web frames carried as base64 text.
+    GrpcWebText,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BodyDecodeParams {
+    /// Absolute path of the recording (HAR, mitmproxy flows, Fiddler .saz, qlog).
+    pub path: String,
+    #[serde(default)]
+    pub format: CaptureFormat,
+    /// Entry to read (0-based, the `ordinal` web_recording_show lists).
+    pub record_number: usize,
+    /// request or response (default).
+    #[serde(default)]
+    pub body: BodySide,
+    #[serde(default)]
+    pub framing: FramingParam,
+    /// Add decoded numbers and short text beside the shape. Off by default: bodies can hold credentials.
+    #[serde(default)]
+    pub include_values: bool,
+    /// Values to redact wherever they appear. Only their count is recorded.
+    #[serde(default)]
+    pub hidden_values: Vec<String>,
+}
+
+fn web_body_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: BodyDecodeParams = parse_params(params)?;
+    let (path, bytes, label) = read_capture_file(&p.path, p.format, &p.hidden_values)?;
+    let fail = |e: String| {
+        let shown = path.to_string_lossy();
+        let shown = if contains_hidden_value(&shown, &p.hidden_values) { "capture" } else { &shown };
+        ToolError::new(ErrorCode::GarbledOutput, format!("{shown}: {e}"))
+    };
+    let cap = web_flows::parse_capture(&bytes, label, 500_000).map_err(fail)?;
+    let framing = match p.framing {
+        FramingParam::Auto => Framing::Auto,
+        FramingParam::Raw => Framing::Raw,
+        FramingParam::Grpc => Framing::Grpc,
+        FramingParam::GrpcWeb => Framing::GrpcWeb,
+        FramingParam::GrpcWebText => Framing::GrpcWebText,
+    };
+    let r = web_proto::decode_entry(&cap, p.record_number, p.body == BodySide::Response, framing, p.include_values, &p.hidden_values)
+        .map_err(|e| fail(e).with_remediation("List entries with web_recording_show; qlog recordings carry no bodies."))?;
+    let decoded = r["decoded"].as_bool().unwrap_or(false);
+    let file_digest = sha256_hex(&bytes);
+    let digest_is_secret = p.hidden_values.contains(&file_digest);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !contains_hidden_value(n, &p.hidden_values));
+    let summary = if decoded {
+        format!(
+            "Entry {} {} body read as {} ({} frame(s)).",
+            p.record_number,
+            if p.body == BodySide::Response { "response" } else { "request" },
+            r["framing"].as_str().unwrap_or("?"),
+            r["frame_count"].as_u64().unwrap_or(1)
+        )
+    } else {
+        format!("Entry {} body did not decode as {}.", p.record_number, r["framing"].as_str().unwrap_or("protobuf"))
+    };
+    let mut b = EvidenceBuilder::new("web_body_decode", Subject { kind: "capture".into(), sha256: (!digest_is_secret).then_some(file_digest), name }, env(ctx))
+        .params(json!({"format": label, "record_number": p.record_number, "body": if p.body == BodySide::Response { "response" } else { "request" }, "include_values": p.include_values, "sensitive_value_declarations": p.hidden_values.len()}))
+        .result(r)
+        .summary(summary)
+        .confidence(if decoded { Confidence::Inferred } else { Confidence::Observed })
+        .authority(Authority::EarlierRecord)
+        .limitation(Limitation::new("no_schema", "Without the .proto the reader cannot tell a string from bytes or a message, a signed from an unsigned number, or name any field; kinds are guesses and every other plausible reading is listed in candidates."))
+        .limitation(Limitation::new("historical", "A recording shows what happened once, not every message the app can send."))
+        .coverage(Coverage::complete(1));
+    if p.include_values {
+        b = b.limitation(Limitation::new(
+            "values_included",
+            "Values were requested: text is cut to 80 characters and redacted against hidden_values only, so it may still hold personal data or credentials.",
+        ));
+    } else {
+        b = b.limitation(Limitation::new("values_not_kept", "Only the shape of the message is reported; no number or text value is kept."));
+    }
+    Ok(ToolOutput::evidence(b.build()?))
+}
+
+// ---------------------------------------------------------------------------------------------
+// web_openapi_export
 
 fn web_openapi_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: OpenApiExportParams = parse_params(params)?;
@@ -1176,7 +1326,8 @@ mod tests {
         assert!(r["result"]["api_surface"].as_array().unwrap().iter().any(|o| o["operation"] == "POST https://app.test/api/notes/{n}"));
         let mitm = dir.path().join("flows.mitm");
         std::fs::write(&mitm, b"\x00\x01binary").unwrap();
-        assert_eq!(call(&e, "web_recording_show", json!({"path": mitm})).unwrap_err().code, ErrorCode::FeatureMissing);
+        // A flow file that is not one is refused outright, not shown half read.
+        assert_eq!(call(&e, "web_recording_show", json!({"path": mitm})).unwrap_err().code, ErrorCode::GarbledOutput);
         // Export the scripts the HAR saved, then analyse the folder.
         let out = dir.path().join("export");
         let x = call(&e, "web_scripts_save", json!({"capture_path": hp, "output_directory": out})).unwrap();
@@ -1184,6 +1335,185 @@ mod tests {
         let input = x["result"]["files_folder"].as_str().unwrap().to_string();
         let a = call(&e, "js_app_map", json!({"input_path": input})).unwrap();
         assert!(a["result"]["endpoints"].as_array().unwrap().iter().any(|ep| ep["url"] == "/api/notes"));
+    }
+
+    // ---- other recording formats, built in code ----
+
+    fn tn(kind: char, payload: &[u8]) -> Vec<u8> {
+        let mut v = format!("{}:", payload.len()).into_bytes();
+        v.extend_from_slice(payload);
+        v.push(kind as u8);
+        v
+    }
+    fn tn_b(s: &[u8]) -> Vec<u8> {
+        tn(',', s)
+    }
+    fn tn_dict(pairs: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let body: Vec<u8> = pairs.iter().flat_map(|(k, v)| [tn_b(k.as_bytes()), v.clone()].concat()).collect();
+        tn('}', &body)
+    }
+    fn tn_headers(h: &[(&str, &str)]) -> Vec<u8> {
+        let items: Vec<u8> = h.iter().flat_map(|(k, v)| tn(']', &[tn_b(k.as_bytes()), tn_b(v.as_bytes())].concat())).collect();
+        tn(']', &items)
+    }
+    fn tn_int(i: i64) -> Vec<u8> {
+        tn('#', i.to_string().as_bytes())
+    }
+    fn tn_float(f: f64) -> Vec<u8> {
+        tn('^', f.to_string().as_bytes())
+    }
+    fn mitm_flow(path: &str, status: i64, req_body: &[u8], res_body: &[u8], res_headers: &[(&str, &str)]) -> Vec<u8> {
+        let req = tn_dict(&[
+            ("method", tn_b(b"POST")),
+            ("scheme", tn_b(b"https")),
+            ("host", tn_b(b"api.example.test")),
+            ("port", tn_int(443)),
+            ("path", tn_b(path.as_bytes())),
+            ("http_version", tn_b(b"HTTP/2.0")),
+            ("headers", tn_headers(&[("Host", "api.example.test"), ("Authorization", "Bearer SECRET-TOKEN"), ("Content-Type", "application/json")])),
+            ("content", tn_b(req_body)),
+            ("timestamp_start", tn_float(1_767_225_600.0)),
+            ("timestamp_end", tn_float(1_767_225_600.1)),
+        ]);
+        let res = tn_dict(&[
+            ("status_code", tn_int(status)),
+            ("reason", tn_b(b"OK")),
+            ("http_version", tn_b(b"HTTP/2.0")),
+            ("headers", tn_headers(res_headers)),
+            ("content", tn_b(res_body)),
+            ("timestamp_start", tn_float(1_767_225_600.3)),
+            ("timestamp_end", tn_float(1_767_225_600.4)),
+        ]);
+        tn_dict(&[("type", tn_b(b"http")), ("version", tn_int(21)), ("request", req), ("response", res)])
+    }
+    fn pb_len(n: u8, payload: &[u8]) -> Vec<u8> {
+        [vec![(n << 3) | 2, payload.len() as u8], payload.to_vec()].concat()
+    }
+
+    #[test]
+    fn mitmproxy_flows_read_like_a_har_and_keep_secrets_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let mut file = mitm_flow(
+            "/v1/items/42",
+            200,
+            br#"{"name":"SECRET-TOKEN"}"#,
+            br#"{"id":42}"#,
+            &[("Content-Type", "application/json"), ("Set-Cookie", "sid=SECRET-TOKEN")],
+        );
+        // A non-HTTP flow in the same file is counted, not mistaken for a request.
+        file.extend(tn_dict(&[("type", tn_b(b"tcp")), ("version", tn_int(21))]));
+        let path = dir.path().join("session.mitm");
+        std::fs::write(&path, &file).unwrap();
+        let r = call(&e, "web_recording_show", json!({"path": path, "hidden_values": ["SECRET-TOKEN"]})).unwrap();
+        let text = r.to_string();
+        assert!(!text.contains("SECRET-TOKEN"), "{text}");
+        assert_eq!(r["result"]["format"], "mitmproxy");
+        assert_eq!(r["result"]["entries_total"], 1);
+        assert_eq!(r["result"]["capture_details"]["non_http_flows"]["tcp"], 1);
+        assert!(r["result"]["api_surface"].as_array().unwrap().iter().any(|o| o["operation"] == "POST https://api.example.test/v1/items/{n}"));
+        assert_eq!(r["result"]["entries"][0]["status"], 200);
+        assert!(r["result"]["entries"][0]["time_ms"].as_f64().unwrap() > 0.0);
+        assert!(r["result"]["entries"][0]["request_body"]["outline"].is_object());
+    }
+
+    #[test]
+    fn fiddler_archive_reads_requests_and_refuses_what_is_not_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let req = b"GET /data HTTP/1.1\r\nHost: shop.example.test\r\nCookie: sid=SECRET-TOKEN\r\n\r\n";
+        let body = b"{\"ok\":true}";
+        let res = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", body.len()).into_bytes();
+        let res = [res, body.to_vec(), b"\r\n0\r\n\r\n".to_vec()].concat();
+        let tunnel = b"CONNECT shop.example.test:443 HTTP/1.1\r\nHost: shop.example.test:443\r\n\r\n";
+        let xml = br#"<Session SID="2"><SessionTimers ClientBeginRequest="2026-01-01T10:00:00.0000000+00:00" ClientDoneResponse="2026-01-01T10:00:00.2500000+00:00" /></Session>"#;
+        let saz = craft_anything_testkit::electron::zip_stored(&[
+            ("raw/1_c.txt", tunnel.as_slice()),
+            ("raw/2_c.txt", req.as_slice()),
+            ("raw/2_s.txt", res.as_slice()),
+            ("raw/2_m.xml", xml.as_slice()),
+        ]);
+        let path = dir.path().join("trace.saz");
+        std::fs::write(&path, &saz).unwrap();
+        let r = call(&e, "web_recording_show", json!({"path": path, "hidden_values": ["SECRET-TOKEN"]})).unwrap();
+        assert!(!r.to_string().contains("SECRET-TOKEN"));
+        assert_eq!(r["result"]["format"], "saz");
+        let entry = &r["result"]["entries"][0];
+        // The tunnel is left out; its host makes the later path-only request HTTPS; the chunked body is joined.
+        assert_eq!(r["result"]["entries_total"], 1);
+        assert!(entry["url"].as_str().unwrap().starts_with("https://shop.example.test/data"));
+        assert_eq!(entry["response_body"]["kind"], "json");
+        assert!(entry["time_ms"].as_f64().unwrap() > 0.0);
+        let not_saz = dir.path().join("plain.saz");
+        std::fs::write(&not_saz, craft_anything_testkit::electron::zip_stored(&[("readme.txt", b"hi".as_slice())])).unwrap();
+        assert_eq!(call(&e, "web_recording_show", json!({"path": not_saz})).unwrap_err().code, ErrorCode::GarbledOutput);
+    }
+
+    #[test]
+    fn qlog_traces_give_streams_and_unions_without_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let qlog = json!({"qlog_version": "0.3", "traces": [{"vantage_point": {"type": "client"}, "events": [
+            {"time": 1.0, "name": "http:frame_created", "data": {"stream_id": 0, "frame": {"frame_type": "headers", "headers": [
+                {"name": ":method", "value": "GET"}, {"name": ":scheme", "value": "https"}, {"name": ":authority", "value": "q.example.test"},
+                {"name": ":path", "value": "/a"}, {"name": "authorization", "value": "Bearer SECRET-TOKEN"}]}}},
+            {"time": 11.0, "name": "http:frame_parsed", "data": {"stream_id": 0, "frame": {"frame_type": "headers", "headers": [{"name": ":status", "value": "200"}]}}},
+            {"time": 12.0, "name": "transport:packet_received", "data": {"frames": [
+                {"frame_type": "stream", "stream_id": 0, "offset": 0, "length": 1000}, {"frame_type": "stream", "stream_id": 0, "offset": 500, "length": 1000}]}},
+            {"time": 13.0, "name": "transport:packet_lost", "data": {}}
+        ]}]});
+        let path = dir.path().join("trace.qlog");
+        std::fs::write(&path, serde_json::to_vec(&qlog).unwrap()).unwrap();
+        let r = call(&e, "web_recording_show", json!({"path": path, "hidden_values": ["SECRET-TOKEN"]})).unwrap();
+        assert!(!r.to_string().contains("SECRET-TOKEN"));
+        assert_eq!(r["result"]["format"], "qlog");
+        assert_eq!(r["result"]["entries"][0]["status"], 200);
+        // Overlapping stream ranges are counted once: 1500 bytes, not 2000.
+        assert_eq!(r["result"]["entries"][0]["response_bytes"], 1500);
+        assert_eq!(r["result"]["capture_details"]["packets"]["declared_lost_by_endpoint"], 1);
+        assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["message"].as_str().is_some_and(|m| m.contains("no request or response body"))));
+        // A JSON-SEQ log reads the same way.
+        let seq = format!(
+            "\u{1e}{}\n\u{1e}{}\n",
+            json!({"qlog_format": "JSON-SEQ", "trace": {"vantage_point": {"type": "server"}}}),
+            json!({"time": 1.0, "name": "transport:packet_sent", "data": {"frames": []}})
+        );
+        let sp = dir.path().join("trace.sqlog");
+        std::fs::write(&sp, seq).unwrap();
+        let r = call(&e, "web_recording_show", json!({"path": sp})).unwrap();
+        assert_eq!(r["result"]["capture_details"]["packets"]["sent"], 1);
+    }
+
+    #[test]
+    fn grpc_and_protobuf_bodies_decode_without_a_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let message = [vec![0x08, 0x2a], pb_len(2, b"hello world"), pb_len(3, &[0x08, 0x01])].concat();
+        let mut grpc = vec![0u8, 0, 0, 0, message.len() as u8];
+        grpc.extend_from_slice(&message);
+        let file = mitm_flow("/pkg.Svc/Get", 200, &grpc, &grpc, &[("Content-Type", "application/grpc"), ("grpc-status", "0")]);
+        let path = dir.path().join("grpc.mitm");
+        std::fs::write(&path, &file).unwrap();
+        let shown = call(&e, "web_recording_show", json!({"path": path})).unwrap();
+        assert_eq!(shown["result"]["entries"][0]["grpc_status"], "0");
+        assert_eq!(shown["result"]["entries"][0]["response_body"]["kind"], "grpc");
+        let d = call(&e, "web_body_decode", json!({"path": path, "record_number": 0})).unwrap();
+        let text = d.to_string();
+        assert_eq!(d["result"]["framing"], "grpc");
+        assert_eq!(d["result"]["decoded"], true);
+        let fields = d["result"]["frames"][0]["message"]["fields"].as_array().unwrap();
+        assert_eq!(fields.iter().map(|f| f["number"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(fields[2]["guess"], "message");
+        assert!(!text.contains("hello world"), "values stay out unless asked for");
+        let v = call(&e, "web_body_decode", json!({"path": path, "record_number": 0, "body": "request", "include_values": true})).unwrap();
+        assert!(v.to_string().contains("hello world"));
+        // A truncated frame is not guessed at.
+        let cut = mitm_flow("/x", 200, b"", &grpc[..grpc.len() - 3], &[("Content-Type", "application/grpc")]);
+        let cp = dir.path().join("cut.mitm");
+        std::fs::write(&cp, &cut).unwrap();
+        let c = call(&e, "web_body_decode", json!({"path": cp, "record_number": 0})).unwrap();
+        assert_eq!(c["result"]["decoded"], false);
+        assert_eq!(call(&e, "web_body_decode", json!({"path": cp, "record_number": 9})).unwrap_err().code, ErrorCode::GarbledOutput);
     }
 
     #[test]

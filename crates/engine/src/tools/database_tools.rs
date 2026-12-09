@@ -7,6 +7,7 @@ use super::static_input::{self, builder, format_err};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{Authority, Confidence, Coverage, CoverageStatus, Limitation, Location, ToolError};
 use craft_anything_formats::sqlite::{self, SqliteDb};
+use craft_anything_formats::sqlite_wal;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "db_sqlite_show",
         "SQLite database contents",
-        "Read a SQLite 3 database file without running any SQL: the header (page size, page count, text encoding, SQLite version that wrote it, WAL mode, freelist), the schema from sqlite_schema (tables, indexes, views and triggers with their CREATE statements and, for tables, parsed column names and types), per-table row counts (counted by walking the b-tree, bounded), and a page of rows from a named table (offset/limit; values as JSON; BLOBs shown as length plus a SHA-256 prefix, never dumped). Everything is bounded and read-only. Built-in parser (no SQLite library).",
+        "Read a SQLite 3 database file without running any SQL: the header (page size, page count, text encoding, SQLite version that wrote it, WAL mode, freelist), the schema from sqlite_schema (tables, indexes, views and triggers with their CREATE statements and, for tables, parsed column names and types), per-table row counts (counted by walking the b-tree, bounded), and a page of rows from a named table (offset/limit; values as JSON; BLOBs shown as length plus a SHA-256 prefix, never dumped). A sibling `-wal` log is applied in memory (committed frames only, checksum-checked; read_wal=false to skip). Everything is bounded and read-only. Built-in parser (no SQLite library).",
         "Look inside an app's SQLite database: its tables, columns and some rows.",
         Toolset::Database,
         Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
@@ -44,25 +45,58 @@ pub struct SqliteParams {
     /// Rows per page (1–100000, default 100).
     #[serde(default = "d_limit")]
     pub limit: usize,
+    /// Apply the committed frames of a sibling `<file>-wal` log before reading (default true). Set
+    /// false to read only what the main file holds.
+    #[serde(default = "d_true")]
+    pub read_wal: bool,
+}
+
+fn d_true() -> bool {
+    true
+}
+
+/// What happened to a `-wal` sibling.
+enum WalOutcome {
+    Absent,
+    NotRead,
+    Merged(sqlite_wal::WalMerge),
+    Unreadable(String),
 }
 
 fn db_sqlite_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SqliteParams = parse_params(params)?;
     let input = static_input::load(ctx, p.path.as_deref(), sqlite::MAX_INPUT as u64)?;
     ctx.report(None, format!("Reading SQLite database {}", input.name));
-    let db = SqliteDb::parse(&input.bytes).map_err(|e| {
+    let wal_path = {
+        let mut sib = input.path.clone().into_os_string();
+        sib.push("-wal");
+        std::path::PathBuf::from(sib)
+    };
+    let wal_outcome = if !wal_path.is_file() {
+        WalOutcome::Absent
+    } else if !p.read_wal {
+        WalOutcome::NotRead
+    } else {
+        match static_input::load_path(&wal_path.to_string_lossy(), 1 << 30) {
+            Ok(w) => match sqlite_wal::merge_wal(&input.bytes, &w.bytes) {
+                Ok(m) => WalOutcome::Merged(m),
+                Err(e) => WalOutcome::Unreadable(e.to_string()),
+            },
+            Err(e) => WalOutcome::Unreadable(e.message),
+        }
+    };
+    let data: &[u8] = match &wal_outcome {
+        WalOutcome::Merged(m) => &m.bytes,
+        _ => &input.bytes,
+    };
+    let db = SqliteDb::parse(data).map_err(|e| {
         format_err(e, "a SQLite database")
             .with_remediation("Check the file is a SQLite 3 database. An encrypted database (for example SQLCipher) has no readable header and cannot be read.")
     })?;
     ctx.cancel.check()?;
     let overview = db.overview();
 
-    // A -wal sidecar next to the file means the newest committed data may not be in this file.
-    let wal_sibling = {
-        let mut sib = input.path.clone().into_os_string();
-        sib.push("-wal");
-        std::path::PathBuf::from(sib).is_file()
-    };
+    let wal_sibling = !matches!(wal_outcome, WalOutcome::Absent);
 
     // Per-table row counts and column info.
     let mut tables = Vec::new();
@@ -157,15 +191,29 @@ fn db_sqlite_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
         "row_counts_derived",
         "Row counts are computed by walking each table's b-tree, not read from a stored value; they count only rows present in this file.",
     )];
-    if h.wal_mode || wal_sibling {
-        lims.push(Limitation::new(
+    match &wal_outcome {
+        WalOutcome::Merged(m) => {
+            lims.push(Limitation::new(
+                "wal_merged",
+                format!(
+                    "The -wal log next to this file was merged in memory: {} committed transaction(s), {} frame(s) applied; {} unfinished frame(s) and {} trailing byte(s) were ignored. Nothing was written to disk. Row counts and rows reflect the log's newest commit, not the main file alone.",
+                    m.commits, m.applied_frames, m.uncommitted_frames, m.ignored_tail_bytes
+                ),
+            ));
+        }
+        WalOutcome::NotRead => lims.push(Limitation::new(
             "wal_not_read",
-            if wal_sibling {
-                "A write-ahead log (-wal) sits next to this file. The newest committed rows may live there and are NOT merged in; only the main database file was read."
-            } else {
-                "The header declares WAL mode. If a -wal sidecar exists elsewhere, its newest committed rows are not included here."
-            },
-        ));
+            "A -wal sidecar sits next to this file but read_wal is false: the newest committed rows are NOT merged in.",
+        )),
+        WalOutcome::Unreadable(why) => lims.push(Limitation::new(
+            "wal_unreadable",
+            format!("A -wal sidecar sits next to this file but could not be applied ({why}); only the main database file was read, so the newest committed rows may be missing."),
+        )),
+        WalOutcome::Absent if h.wal_mode => lims.push(Limitation::new(
+            "wal_not_read",
+            "The header declares WAL mode but no -wal file sits next to it. Any uncheckpointed rows are not part of this copy.",
+        )),
+        WalOutcome::Absent => {}
     }
     if h.text_encoding == "utf-16le" || h.text_encoding == "utf-16be" {
         lims.push(Limitation::new(
@@ -210,12 +258,18 @@ fn db_sqlite_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
         }
     });
 
-    let ev = builder(ctx, "db_sqlite_show", input.subject.clone(), json!({"path": input.path, "table": p.table, "offset": p.offset, "limit": limit}))
+    let ev = builder(ctx, "db_sqlite_show", input.subject.clone(), json!({"path": input.path, "table": p.table, "offset": p.offset, "limit": limit, "read_wal": p.read_wal}))
         .result(json!({
             "header": overview.header,
             "file_size": overview.file_size,
             "page_count": overview.page_count_from_size,
             "wal_sidecar_present": wal_sibling,
+            "wal": match &wal_outcome {
+                WalOutcome::Merged(m) => json!({"status": "merged", "page_size": m.page_size, "valid_frames": m.valid_frames, "applied_frames": m.applied_frames, "commits": m.commits, "uncommitted_frames": m.uncommitted_frames, "ignored_tail_bytes": m.ignored_tail_bytes, "pages_after": m.db_pages_after, "checkpoint_sequence": m.checkpoint_sequence}),
+                WalOutcome::NotRead => json!({"status": "not_read"}),
+                WalOutcome::Unreadable(why) => json!({"status": "unreadable", "reason": why}),
+                WalOutcome::Absent => json!({"status": "absent"}),
+            },
             "integrity_notes": overview.integrity_notes,
             "tables": tables,
             "other_objects": other_objects,
@@ -424,6 +478,31 @@ mod tests {
         let v = call(&e, "db_sqlite_show", json!({"path": p}));
         assert!(v["summary"].as_str().unwrap().contains("WAL"));
         assert!(v["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "wal_not_read"));
+    }
+
+    #[test]
+    fn a_wal_sibling_adds_its_committed_rows() {
+        use craft_anything_testkit::sqlite::{PAGE_SIZE, build_wal, table_db};
+        let e = Engine::new(crate::testing::session());
+        let sql = "CREATE TABLE t(n INT)";
+        let one = table_db(sql, &[(1, vec![fx::Val::Int(1)])]);
+        let two = table_db(sql, &[(1, vec![fx::Val::Int(1)]), (2, vec![fx::Val::Int(2)])]);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("app.db");
+        std::fs::write(&db, &one).unwrap();
+        let before = call(&e, "db_sqlite_show", json!({"path": db, "table": "t"}));
+        let page2 = two[PAGE_SIZE..2 * PAGE_SIZE].to_vec();
+        std::fs::write(dir.path().join("app.db-wal"), build_wal(PAGE_SIZE, &[(2, vec![(2, page2)])])).unwrap();
+        let after = call(&e, "db_sqlite_show", json!({"path": db, "table": "t"}));
+        assert!(after["result"]["rows"]["total_rows"].as_u64() > before["result"]["rows"]["total_rows"].as_u64());
+        assert_eq!(after["result"]["wal"]["status"], "merged");
+        assert!(after["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "wal_merged"));
+        let skipped = call(&e, "db_sqlite_show", json!({"path": db, "table": "t", "read_wal": false}));
+        assert_eq!(skipped["result"]["rows"]["total_rows"], before["result"]["rows"]["total_rows"]);
+        assert!(skipped["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "wal_not_read"));
+        std::fs::write(dir.path().join("app.db-wal"), b"garbage that is no log at all, 40 bytes long..").unwrap();
+        let bad = call(&e, "db_sqlite_show", json!({"path": db, "table": "t"}));
+        assert_eq!(bad["result"]["wal"]["status"], "unreadable");
     }
 
     #[test]

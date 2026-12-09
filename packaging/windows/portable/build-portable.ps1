@@ -15,6 +15,7 @@
       rtl433\            rtl_433                                     downloaded from GitHub (SHA-256 pinned)
       mitmdump\          mitmdump                                    downloaded from mitmproxy.org (SHA-256 pinned)
       tshark\            tshark (no GUI)                             unpacked from wireshark.org's MSI (SHA-256 pinned)
+      yara\              YARA (yara64.exe, yarac64.exe)              downloaded from GitHub (SHA-256 pinned)
       binwalk\           Binwalk 3                                   built with cargo from crates.io
       ilspy\             ilspycmd (needs a .NET runtime on the PC)   dotnet tool install
 
@@ -205,6 +206,19 @@ try {
   Remove-Item -Recurse -Force $wsx, $msi
   Invoke-Native 'tshark --version' { & (Join-Path $ts 'tshark.exe') --version | Select-Object -First 1 }
 
+  # ---- YARA (official VirusTotal release; GitHub lists the asset's SHA-256, checked on first
+  # download, 2026-12-09). The licence is fetched from the same tag. ------------------------------
+  Write-Host '==> YARA 4.6.0'
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) 'yara-4.6.0-2443-win64.zip'
+  Get-Pinned 'https://github.com/VirusTotal/yara/releases/download/v4.6.0/yara-4.6.0-2443-win64.zip' `
+    '5e7124f173ed442458429ac0f79a4db2c024cc183c595737d477a7575d81e6dc' $tmp
+  $yr = Join-Path $Engines 'yara'
+  if (Test-Path $yr) { Remove-Item -Recurse -Force $yr }
+  Expand-Archive -Force $tmp $yr
+  Remove-Item $tmp -Force
+  Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/VirusTotal/yara/v4.6.0/COPYING' -OutFile (Join-Path $yr 'COPYING') -UseBasicParsing
+  Invoke-Native 'yara --version' { & (Join-Path $yr 'yara64.exe') --version }
+
   # ---- binwalk 3 (Rust; no Windows release, built from crates.io) -------------------------------
   $bw = Join-Path $BinwalkRoot 'bin\binwalk.exe'
   if (-not (Test-Path $bw)) {
@@ -262,6 +276,7 @@ Engines bundled in CraftAnythingData\engines (each keeps its own licence inside 
   rtl433      rtl_433 (GPL-2.0)
   mitmdump    mitmproxy's mitmdump (MIT)
   tshark      Wireshark's tshark and its command-line tools (GPL-2.0), without the GUI
+  yara        YARA (BSD-3-Clause); no rules are bundled, scans use rule files you pass
   binwalk     Binwalk 3 (MIT); extraction of some formats still calls external unpackers (7z, unsquashfs...)
   ilspy       ilspycmd (MIT); needs a .NET 8+ runtime installed on the PC
   unblob      unblob Windows port (MIT) with 7-Zip, unar, lz4, zstd, lzop, upx, xz, simg2img, lzip and libmagic;

@@ -109,6 +109,7 @@ pub const TOOLS: &[&str] = &[
     "engines_apktool_check",
     "engines_jeb_check",
     "engines_tshark_check",
+    "packets_fields_search",
     "plugins_list",
     "plugins_refresh",
     "plugins_add",

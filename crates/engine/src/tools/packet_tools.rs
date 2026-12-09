@@ -620,7 +620,8 @@ fn packets_fields_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     ctx.report(None, "Reading tshark's field registry");
     let out = run_tshark_checked(ctx, &exe, &["-G", "fields"], 128 << 20)?;
     let text = out.stdout_text();
-    let mut hits: Vec<(u8, Value)> = Vec::new();
+    let dotted = words.join(".");
+    let mut hits: Vec<(u8, usize, Value)> = Vec::new();
     let mut scanned = 0u64;
     for line in text.lines() {
         let Some((name, abbrev, ty, parent, blurb)) = parse_registry_row(line) else { continue };
@@ -633,7 +634,8 @@ fn packets_fields_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         if !words.iter().all(|w| all.contains(w.as_str())) {
             continue;
         }
-        let rank = if words.iter().any(|w| &ab == w) {
+        // "http host" names http.host exactly: that, or a word equal to the abbreviation, comes first.
+        let rank = if ab == dotted || words.iter().any(|w| &ab == w) {
             0
         } else if words.iter().all(|w| ab.contains(w.as_str())) {
             1
@@ -642,11 +644,12 @@ fn packets_fields_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         } else {
             3
         };
-        hits.push((rank, json!({"field": abbrev, "name": name, "type": ty, "protocol": parent, "description": blurb})));
+        hits.push((rank, ab.len(), json!({"field": abbrev, "name": name, "type": ty, "protocol": parent, "description": blurb})));
     }
-    hits.sort_by_key(|h| h.0);
+    // Within a rank, shorter abbreviations are the more general fields.
+    hits.sort_by_key(|h| (h.0, h.1));
     let total = hits.len() as u64;
-    let rows: Vec<Value> = hits.into_iter().take(limit).map(|h| h.1).collect();
+    let rows: Vec<Value> = hits.into_iter().take(limit).map(|h| h.2).collect();
     let shown = rows.len() as u64;
     let summary = format!("{total} tshark field(s) match {:?}; showing {shown}.", p.query);
     let mut lims =

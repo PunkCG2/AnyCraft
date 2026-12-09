@@ -1,0 +1,13 @@
+# Everything build-unblob.ps1 and the pyperscan stage create
+/src/
+/venv/
+/venv-build/
+/venv-pyperscan-test/
+/vcpkg/
+/pyperscan-build/
+/wheels/
+/samples/
+/build/
+/dist/
+/extractors/bin/
+*.log

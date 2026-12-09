@@ -1,0 +1,1715 @@
+From 01d159999f2b3087b9097cf5078fdcc354b226ba Mon Sep 17 00:00:00 2001
+From: unblob Windows port
+Date: Tue, 8 Dec 2026 23:42:26 -0500
+Subject: [PATCH] feat(windows): run unblob on Windows
+
+Make unblob run natively on Windows (x64, CPython 3.13) next to the
+existing Linux and macOS support. Every change is guarded by
+sys.platform checks, so other platforms keep their behaviour.
+
+Design:
+- Process pool: Windows has no fork, so workers are spawned. The lifeline
+  uses a multiprocessing Pipe instead of an os.pipe with fcntl, the host
+  side is not passed to the worker (it would keep the lifeline open), and
+  the logger configuration is passed to each worker and re-applied there.
+  os.setpgrp and /dev/stdin (CON on Windows) are guarded.
+- Logging: drop the previous file handler before deleting the log file,
+  append when another run holds it, and reconfigure stdout to UTF-8 so
+  the console code page cannot fail on the report characters.
+- Filename sanitiser (WindowsPathSanitizer): reserved device names,
+  forbidden characters, trailing dots and spaces, and names that start
+  with a drive letter such as "C:foo", plus rooted paths without a
+  drive. It is used for extraction paths and for tar entries and hard
+  links in the safe tarfile.
+- Symlinks and special files: when the OS refuses to create a symlink
+  (no Developer Mode or privilege), fall back to a regular file or a
+  note instead of aborting the extraction; devices and FIFOs are skipped.
+- Bundled extractors: new unblob._bundle finds a bin folder next to the
+  frozen exe (or UNBLOB_EXTRACTORS_DIR), prepends it to PATH, registers
+  it for DLL loading (libmagic) and points libmagic to the bundled
+  magic.mgc.
+- Fallbacks (extractors/fallback.py, WindowsFallback): on Windows, when
+  the preferred tool is missing, ext2/3/4 (no debugfs) and SquashFS (no
+  sasquatch) use 7-Zip, and lzip (no lziprecover) uses lzip -d. A
+  failure of a fallback is reported with a FallbackUsedFailedReport that
+  names the limitation, instead of being silently skipped.
+
+Tests cover the sanitiser, the fallbacks, the spawn pool and the
+platform-specific paths of the existing tests.
+
+---
+ python/unblob/_bundle.py                      |  67 +++++
+ python/unblob/cli.py                          |   7 +
+ python/unblob/extractors/fallback.py          |  86 +++++++
+ python/unblob/file_utils.py                   | 229 ++++++++++++++++--
+ .../unblob/handlers/archive/_safe_tarfile.py  |  19 +-
+ python/unblob/handlers/compression/lzip.py    |  19 +-
+ python/unblob/handlers/filesystem/extfs.py    |  12 +-
+ python/unblob/handlers/filesystem/squashfs.py |  32 ++-
+ python/unblob/logging.py                      |  41 +++-
+ python/unblob/pool.py                         |  73 ++++--
+ python/unblob/processing.py                   |  22 +-
+ tests/conftest.py                             |  18 ++
+ tests/extractors/test_command.py              |  10 +-
+ tests/extractors/test_fallback.py             |  95 ++++++++
+ tests/test_cli.py                             |   4 +
+ tests/test_extractor.py                       |  35 +--
+ tests/test_file_utils.py                      | 180 ++++++++++++++
+ tests/test_pool.py                            |  45 ++--
+ 18 files changed, 902 insertions(+), 92 deletions(-)
+ create mode 100644 python/unblob/_bundle.py
+ create mode 100644 python/unblob/extractors/fallback.py
+ create mode 100644 tests/extractors/test_fallback.py
+
+diff --git a/python/unblob/_bundle.py b/python/unblob/_bundle.py
+new file mode 100644
+index 0000000..d663c9a
+--- /dev/null
++++ b/python/unblob/_bundle.py
+@@ -0,0 +1,67 @@
++"""Locate bundled external tools (Windows / frozen builds only).
++
++Linux and other non-Windows platforms are not affected: every function is a
++no-op there.
++"""
++
++import os
++import sys
++from pathlib import Path
++
++EXTRACTORS_DIR_ENV = "UNBLOB_EXTRACTORS_DIR"
++_dll_dir_handles: list = []  # keep add_dll_directory handles alive
++
++
++def extractors_dir() -> Path | None:
++    """Return the bundled extractors bin dir, or None if there is none."""
++    if sys.platform != "win32":
++        return None
++    if getattr(sys, "frozen", False):
++        candidate = Path(sys.executable).resolve().parent / "bin"
++    elif env := os.environ.get(EXTRACTORS_DIR_ENV):
++        candidate = Path(env)
++    else:
++        return None
++    return candidate if candidate.is_dir() else None
++
++
++def add_dll_directory() -> None:
++    """Make libmagic-1.dll & co. loadable by bare name (ctypes)."""
++    bin_dir = extractors_dir()
++    if bin_dir is not None and hasattr(os, "add_dll_directory"):
++        _dll_dir_handles.append(os.add_dll_directory(str(bin_dir)))
++
++
++def prepend_to_path() -> None:
++    """Prepend the bundled bin dir to PATH (inherited by worker processes).
++
++    In a frozen build the exe directory is added as well: jefferson.exe and
++    ubireader_*.exe live next to unblob.exe to share its runtime.
++    """
++    dirs = []
++    if getattr(sys, "frozen", False) and sys.platform == "win32":
++        dirs.append(Path(sys.executable).resolve().parent)
++    bin_dir = extractors_dir()
++    if bin_dir is not None:
++        dirs.insert(0, bin_dir)
++    current = os.environ.get("PATH", "")
++    present = current.split(os.pathsep)
++    new = [str(d) for d in dirs if str(d) not in present]
++    if new:
++        os.environ["PATH"] = os.pathsep.join([*new, current])
++
++
++def magic_file() -> str | None:
++    """Path of the bundled libmagic database, if present."""
++    bin_dir = extractors_dir()
++    if bin_dir is None:
++        return None
++    mgc = bin_dir / "magic.mgc"
++    return str(mgc) if mgc.is_file() else None
++
++
++# Must happen before `import magic` anywhere in the process.  python-magic
++# locates the DLL with ctypes.util.find_library (searches PATH only) and then
++# loads it with the dependent DLLs resolved via the added DLL directory.
++add_dll_directory()
++prepend_to_path()
+diff --git a/python/unblob/cli.py b/python/unblob/cli.py
+index 9e5a3d5..3f56b70 100755
+--- a/python/unblob/cli.py
++++ b/python/unblob/cli.py
+@@ -16,6 +16,7 @@ from rich.style import Style
+ from rich.table import Table
+ from structlog import get_logger
+ 
++from unblob import _bundle
+ from unblob.doc import generate_markdown
+ from unblob.models import DirectoryHandlers, Handlers, ProcessResult
+ from unblob.plugins import UnblobPluginManager
+@@ -627,6 +628,12 @@ Extraction directory size: [#00FFC8]{human_size(extracted_size)}[/#00FFC8]""",
+ 
+ 
+ def main():
++    _bundle.prepend_to_path()
++    if sys.platform == "win32":
++        # Legacy code pages (cp1252) cannot encode the check marks etc. when piped.
++        for stream in (sys.stdout, sys.stderr):
++            if hasattr(stream, "reconfigure"):
++                stream.reconfigure(encoding="utf-8", errors="replace")
+     # Run shell completion manually, since it's not handled by `cli.invoke`.
+     complete_var = "_UNBLOB_COMPLETE"
+     if instruction := os.getenv(complete_var):
+diff --git a/python/unblob/extractors/fallback.py b/python/unblob/extractors/fallback.py
+new file mode 100644
+index 0000000..ce201f3
+--- /dev/null
++++ b/python/unblob/extractors/fallback.py
+@@ -0,0 +1,86 @@
++"""Windows-only fallbacks for external extractors that have no Windows build."""
++
++import shutil
++import sys
++from pathlib import Path
++
++from structlog import get_logger
++
++from unblob.models import ExtractError, Extractor
++from unblob.report import ErrorReport, Severity
++
++logger = get_logger()
++
++
++class FallbackUsedFailedReport(ErrorReport):
++    """The Windows fallback extractor failed where the preferred tool might not have."""
++
++    severity: Severity = Severity.WARNING
++    preferred: list[str]
++    fallback: list[str]
++    message: str
++
++
++def use_fallback(*preferred_executables: str) -> bool:
++    """True on Windows when none of the preferred tools is on PATH.
++
++    Always False elsewhere, so Linux/macOS keep the original extractor.
++    """
++    return sys.platform == "win32" and not any(
++        shutil.which(exe) for exe in preferred_executables
++    )
++
++
++class WindowsFallback(Extractor):
++    """Run ``primary``; on Windows without its executables run ``fallback`` instead.
++
++    The decision is taken lazily (at extraction / dependency listing time), so
++    the bundled tools directory put on PATH at startup is taken into account.
++    ``limitation`` is reported next to any fallback failure to make clear that
++    the fallback tool does not cover every variant the preferred tool does.
++    """
++
++    def __init__(
++        self,
++        primary: Extractor,
++        fallback: Extractor,
++        probe: list[str],
++        limitation: str,
++        *,
++        require_output: bool = False,
++    ):
++        self.primary = primary
++        self.fallback = fallback
++        self.probe = probe
++        self.limitation = limitation
++        self.require_output = require_output
++
++    def _fallback_active(self) -> bool:
++        return use_fallback(*self.probe)
++
++    def extract(self, inpath: Path, outdir: Path):
++        if not self._fallback_active():
++            return self.primary.extract(inpath, outdir)
++
++        preferred = self.primary.get_dependencies()
++        fallback_deps = self.fallback.get_dependencies()
++        logger.warning(
++            "Preferred extractor not available on Windows, using fallback",
++            preferred=preferred,
++            fallback=fallback_deps,
++        )
++        failure = FallbackUsedFailedReport(
++            preferred=preferred, fallback=fallback_deps, message=self.limitation
++        )
++        try:
++            result = self.fallback.extract(inpath, outdir)
++        except ExtractError as exc:
++            raise ExtractError(*exc.reports, failure) from None
++        if self.require_output and not any(outdir.iterdir()):
++            raise ExtractError(failure)
++        return result
++
++    def get_dependencies(self) -> list[str]:
++        if self._fallback_active():
++            return self.fallback.get_dependencies()
++        return self.primary.get_dependencies()
+diff --git a/python/unblob/file_utils.py b/python/unblob/file_utils.py
+index f2bc321..c49593b 100644
+--- a/python/unblob/file_utils.py
++++ b/python/unblob/file_utils.py
+@@ -10,7 +10,7 @@ import shutil
+ import struct
+ import sys
+ import unicodedata
+-from collections.abc import Iterable, Iterator
++from collections.abc import Callable, Iterable, Iterator
+ from pathlib import Path
+ from typing import Literal, Protocol, overload
+ 
+@@ -54,7 +54,7 @@ class File(mmap.mmap):
+         m.write(content)
+         m.seek(0)
+         m.access = mmap.ACCESS_WRITE
+-        m.madvise(mmap.MADV_SEQUENTIAL)
++        m._advise_sequential()
+         return m
+ 
+     @classmethod
+@@ -68,9 +68,14 @@ class File(mmap.mmap):
+         with path.open(mode) as base_file:
+             m = cls(base_file.fileno(), 0, access=access)
+             m.access = access
+-            m.madvise(mmap.MADV_SEQUENTIAL)
++            m._advise_sequential()
+             return m
+ 
++    def _advise_sequential(self):
++        # mmap.madvise is not available on Windows
++        if hasattr(self, "madvise"):
++            self.madvise(mmap.MADV_SEQUENTIAL)
++
+     def seek(self, pos: int, whence: int = os.SEEK_SET) -> int:  # pyright: ignore[reportIncompatibleMethodOverride]
+         try:
+             super().seek(pos, whence)  # pyright: ignore[reportArgumentType]
+@@ -404,9 +409,37 @@ def read_until_past(file: File, pattern: bytes):
+             return file.tell() - 1
+ 
+ 
++def _is_drive_relative(path: Path) -> bool:
++    """True for `X:name` on Windows: a drive letter without a root.
++
++    Archive member names are POSIX-style, so such a prefix is part of the name,
++    not a drive. Always False on other platforms.
++    """
++    drive = path.drive
++    return (
++        sys.platform == "win32"
++        and len(drive) == 2  # noqa: PLR2004
++        and drive[1] == ":"
++        and not path.root
++    )
++
++
++def has_root(path: Path) -> bool:
++    """Tell if `chop_root` has a root (or a real drive) to remove from the path."""
++    return bool(path.anchor) and not _is_drive_relative(path)
++
++
+ def chop_root(path: Path):
+     """Make absolute paths relative by chopping off the root."""
+-    if not path.is_absolute():
++    if _is_drive_relative(path):
++        # `a:b.txt` is a file name, not drive `a:` + `b.txt`; the colon is
++        # encoded here as pathlib would otherwise reparse it as a drive again.
++        first, *rest = path.parts
++        return Path(first.replace(":", "%3A") + "".join(rest[:1]), *rest[1:])
++
++    # `anchor` also covers rooted paths without a drive (`/etc`) on Windows,
++    # which `is_absolute()` reports as relative but escape the root when joined.
++    if not (path.is_absolute() or path.anchor):
+         return path
+ 
+     relative_parts = list(path.parts[1:])
+@@ -419,10 +452,11 @@ def make_lost_and_found_path(path: Path) -> Path:
+ 
+     # . and .. would not be a valid filename, but they would lead to confusion
+     filename = {".": "dot", "..": "dot-dot"}.get(path.name, path.name)
+-    dir_hash = hashlib.sha224(str(dir_path).encode(errors="ignore")).hexdigest()
++    # as_posix() keeps the result identical across platforms
++    dir_hash = hashlib.sha224(dir_path.as_posix().encode(errors="ignore")).hexdigest()
+ 
+     # adapted from https://stackoverflow.com/questions/5574042/string-slugification-in-python
+-    dir_slug = str(dir_path)
++    dir_slug = dir_path.as_posix()
+     dir_slug = unicodedata.normalize("NFKD", dir_slug)
+     dir_slug = dir_slug.encode("ascii", "ignore").lower()
+     dir_slug = re.sub(rb"[^a-z0-9]+", b"-", dir_slug).strip(b"-")
+@@ -431,26 +465,128 @@ def make_lost_and_found_path(path: Path) -> Path:
+     return Path(f".unblob-lost+found/{dir_slug}_{dir_hash}/{filename}")
+ 
+ 
++_WINDOWS_INVALID_CHARS = frozenset('<>:"|?*\\')
++_WINDOWS_RESERVED_NAMES = frozenset(
++    {"CON", "PRN", "AUX", "NUL"}
++    | {f"COM{i}" for i in range(1, 10)}
++    | {f"LPT{i}" for i in range(1, 10)}
++)
++
++
++def _percent_encode(char: str) -> str:
++    return "".join(f"%{b:02X}" for b in char.encode("utf-8", errors="surrogateescape"))
++
++
++def sanitize_windows_name(name: str) -> str:
++    """Make a single path component valid on Windows, deterministically.
++
++    Characters Windows rejects (``<>:"|?*``, backslash, control characters), a
++    trailing space or dot and reserved device names (``CON``, ``NUL.txt``, ...)
++    are percent-encoded. ``.`` and ``..`` are left alone for the path traversal
++    checks.
++    """
++    if name in ("", ".", ".."):
++        return name
++
++    name = "".join(
++        _percent_encode(c) if c in _WINDOWS_INVALID_CHARS or ord(c) < 32 else c
++        for c in name
++    )
++    if name[-1] in " .":
++        name = name[:-1] + _percent_encode(name[-1])
++    if name.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_RESERVED_NAMES:
++        name = _percent_encode(name[0]) + name[1:]
++    return name
++
++
++class WindowsPathSanitizer:
++    """Maps archive paths to paths Windows can create, one instance per extraction.
++
++    Besides invalid names, entries differing only in case are separate files in
++    archives but one on Windows: the later ones get a ``~N`` suffix.
++    Every rename is logged, the mapping is stable for the lifetime of the object.
++    """
++
++    def __init__(self) -> None:
++        # (chosen parent parts, original name) -> chosen name
++        self._chosen: dict[tuple[tuple[str, ...], str], str] = {}
++        # (chosen parent parts, casefolded chosen name) in use
++        self._taken: set[tuple[tuple[str, ...], str]] = set()
++
++    def __call__(self, path: Path) -> Path:
++        chosen_parts: list[str] = []
++        for part in path.parts:
++            if part == "..":
++                chosen_parts.append(part)
++                continue
++            parent = tuple(chosen_parts)
++            key = (parent, part)
++            chosen = self._chosen.get(key)
++            if chosen is None:
++                chosen = self._choose(parent, part)
++                self._chosen[key] = chosen
++                if chosen != part:
++                    logger.warning(
++                        "Renamed path component not valid on Windows",
++                        original=part,
++                        renamed=chosen,
++                        parent="/".join(parent),
++                    )
++            chosen_parts.append(chosen)
++        return Path(*chosen_parts)
++
++    def _choose(self, parent: tuple[str, ...], part: str) -> str:
++        candidate = sanitize_windows_name(part)
++        n = 0
++        while (parent, self._fold(candidate)) in self._taken:
++            n += 1
++            candidate = f"{sanitize_windows_name(part)}~{n}"
++        self._taken.add((parent, self._fold(candidate)))
++        return candidate
++
++    @staticmethod
++    def _fold(name: str) -> str:
++        return name.casefold()
++
++
+ class _FSPath:
+-    def __init__(self, *, root: Path, path: Path) -> None:
++    def __init__(
++        self,
++        *,
++        root: Path,
++        path: Path,
++        sanitize: Callable[[Path], Path] | None = None,
++    ) -> None:
+         self.root = root
+         self.relative_path = chop_root(path)
+-        absolute_path = root / self.relative_path
++        fs_relative_path = (
++            sanitize(self.relative_path) if sanitize else self.relative_path
++        )
++        absolute_path = root / fs_relative_path
+         self.is_safe = is_safe_path(root, absolute_path)
+ 
+         if self.is_safe:
+-            self.safe_relative_path = self.relative_path
++            self.safe_relative_path = fs_relative_path
+             self.absolute_path = absolute_path
+         else:
+             self.safe_relative_path = make_lost_and_found_path(path)
++            if sanitize:
++                self.safe_relative_path = sanitize(self.safe_relative_path)
+             self.absolute_path = root / self.safe_relative_path
+             assert is_safe_path(root, self.absolute_path)
+ 
+ 
+ class _FSLink:
+-    def __init__(self, *, root: Path, src: Path, dst: Path) -> None:
+-        self.dst = _FSPath(root=root, path=dst)
+-        self.src = _FSPath(root=root, path=src)
++    def __init__(
++        self,
++        *,
++        root: Path,
++        src: Path,
++        dst: Path,
++        sanitize: Callable[[Path], Path] | None = None,
++    ) -> None:
++        self.dst = _FSPath(root=root, path=dst, sanitize=sanitize)
++        self.src = _FSPath(root=root, path=src, sanitize=sanitize)
+         self.is_safe = self.dst.is_safe and self.src.is_safe
+ 
+     def format_report(
+@@ -459,8 +595,8 @@ class _FSLink:
+         return LinkExtractionProblem(
+             problem=description,
+             resolution=resolution,
+-            path=str(self.dst.relative_path),
+-            link_path=str(self.src.relative_path),
++            path=self.dst.relative_path.as_posix(),
++            link_path=self.src.relative_path.as_posix(),
+         )
+ 
+ 
+@@ -482,6 +618,9 @@ class FileSystem:
+     def __init__(self, root: Path):
+         self.root = root.resolve()
+         self.problems = []
++        # Windows rejects many names that are fine in archives, see
++        # WindowsPathSanitizer. Other platforms use names unchanged.
++        self._sanitize = WindowsPathSanitizer() if sys.platform == "win32" else None
+ 
+     def record_problem(self, problem: ExtractionProblem):
+         self.problems.append(problem)
+@@ -489,10 +628,12 @@ class FileSystem:
+ 
+     @functools.cached_property
+     def has_root_permissions(self):
++        if sys.platform == "win32":
++            return False
+         return os.geteuid() == 0
+ 
+     def _fs_path(self, path: Path) -> _FSPath:
+-        return _FSPath(root=self.root, path=path)
++        return _FSPath(root=self.root, path=path, sanitize=self._sanitize)
+ 
+     def _ensure_parent_dir(self, path: Path):
+         path.parent.mkdir(parents=True, exist_ok=True)
+@@ -502,8 +643,8 @@ class FileSystem:
+ 
+         if not fs_path.is_safe:
+             report = PathTraversalProblem(
+-                path=str(fs_path.relative_path),
+-                extraction_path=str(fs_path.safe_relative_path),
++                path=fs_path.relative_path.as_posix(),
++                extraction_path=fs_path.safe_relative_path.as_posix(),
+                 problem=f"Potential path traversal through {path_use_description}",
+                 resolution="Redirected.",
+             )
+@@ -547,6 +688,18 @@ class FileSystem:
+         logger.debug("creating fifo", path=path, _verbosity=3)
+         safe_path = self._get_extraction_path(path, "mkfifo")
+ 
++        if sys.platform == "win32":
++            self.record_problem(
++                SpecialFileExtractionProblem(
++                    problem="FIFOs are not supported on Windows.",
++                    resolution="Skipped.",
++                    path=str(path),
++                    mode=mode,
++                    device=0,
++                )
++            )
++            return
++
+         self._ensure_parent_dir(safe_path)
+         os.mkfifo(safe_path, mode=mode)
+ 
+@@ -559,7 +712,9 @@ class FileSystem:
+             os.mknod(safe_path, mode=mode, device=device)
+         else:
+             problem = SpecialFileExtractionProblem(
+-                problem="Root privileges are required to create block and char devices.",
++                problem="Block and char devices are not supported on Windows."
++                if sys.platform == "win32"
++                else "Root privileges are required to create block and char devices.",
+                 resolution="Skipped.",
+                 path=str(path),
+                 mode=mode,
+@@ -568,7 +723,7 @@ class FileSystem:
+             self.record_problem(problem)
+ 
+     def _get_checked_link(self, src: Path, dst: Path) -> _FSLink | None:
+-        link = _FSLink(root=self.root, src=src, dst=dst)
++        link = _FSLink(root=self.root, src=src, dst=dst, sanitize=self._sanitize)
+         if link.is_safe:
+             return link
+ 
+@@ -608,7 +763,41 @@ class FileSystem:
+         if safe_link:
+             dst = safe_link.dst.absolute_path
+             self._ensure_parent_dir(dst)
+-            dst.symlink_to(src)
++            if sys.platform == "win32":
++                self._create_symlink_windows(safe_link, src)
++            else:
++                dst.symlink_to(src)
++
++    def _create_symlink_windows(self, safe_link: _FSLink, src: Path):
++        """Create the symlink, or a stand-in if Windows refuses.
++
++        Creating symlinks needs Developer Mode or elevated privileges. Without
++        them the target is copied if it is an already extracted file, else a
++        small placeholder text file is written. Both cases are reported.
++        """
++        dst = safe_link.dst.absolute_path
++        target = safe_link.src.absolute_path
++        try:
++            dst.symlink_to(src, target_is_directory=target.is_dir())
++        except FileExistsError:
++            raise
++        except OSError:
++            pass
++        else:
++            return
++
++        if target.is_file():
++            shutil.copyfile(target, dst)
++            resolution = "Copied the link target instead."
++        else:
++            dst.write_text(f"unblob: symbolic link to {src.as_posix()}\n")
++            resolution = "Wrote a placeholder file instead."
++        self.record_problem(
++            safe_link.format_report(
++                "Could not create symbolic link, Windows requires Developer Mode or elevated privileges.",
++                resolution,
++            )
++        )
+ 
+     def create_hardlink(self, src: Path, dst: Path):
+         """Create a new hardlink dst to the existing file src."""
+diff --git a/python/unblob/handlers/archive/_safe_tarfile.py b/python/unblob/handlers/archive/_safe_tarfile.py
+index 72e7b19..9eb158c 100644
+--- a/python/unblob/handlers/archive/_safe_tarfile.py
++++ b/python/unblob/handlers/archive/_safe_tarfile.py
+@@ -1,16 +1,17 @@
+ import os
++import sys
+ import tarfile
+ from pathlib import Path
+ from typing import Literal
+ 
+ from structlog import get_logger
+ 
+-from unblob.file_utils import is_safe_path
++from unblob.file_utils import WindowsPathSanitizer, chop_root, has_root, is_safe_path
+ from unblob.report import ExtractionProblem
+ 
+ logger = get_logger()
+ 
+-RUNNING_AS_ROOT = os.getuid() == 0
++RUNNING_AS_ROOT = sys.platform != "win32" and os.getuid() == 0
+ MAX_PATH_LEN = 255
+ 
+ 
+@@ -106,6 +107,7 @@ class SafeTarFile:
+             # Path and link safety checks happen in SafeTarFile before extraction.
+             self.tarfile.extraction_filter = tarfile.fully_trusted_filter
+         self.directories = {}
++        self._sanitize = WindowsPathSanitizer() if sys.platform == "win32" else None
+ 
+     def close(self):
+         self.tarfile.close()
+@@ -143,6 +145,19 @@ class SafeTarFile:
+             )
+             return
+ 
++        if self._sanitize:
++            # Windows rejects many names valid in tar archives, and has rooted
++            # paths without a drive which pathlib does not call absolute.
++            if has_root(Path(tarinfo.name)):
++                self.record_problem(
++                    tarinfo,
++                    "Absolute path.",
++                    "Converted to extraction relative path.",
++                )
++            tarinfo.name = self._sanitize(chop_root(Path(tarinfo.name))).as_posix()
++            if tarinfo.islnk():
++                tarinfo.linkname = self._sanitize(Path(tarinfo.linkname)).as_posix()
++
+         # we do want to extract absolute paths, but they must be changed to prevent path traversal
+         if Path(tarinfo.name).is_absolute():
+             self.record_problem(
+diff --git a/python/unblob/handlers/compression/lzip.py b/python/unblob/handlers/compression/lzip.py
+index b2dc671..40cfa4f 100644
+--- a/python/unblob/handlers/compression/lzip.py
++++ b/python/unblob/handlers/compression/lzip.py
+@@ -3,6 +3,7 @@ import io
+ from structlog import get_logger
+ 
+ from unblob.extractors import Command
++from unblob.extractors.fallback import WindowsFallback
+ 
+ from ...file_utils import Endian, convert_int64
+ from ...models import (
+@@ -29,8 +30,22 @@ class LZipHandler(Handler):
+ 
+     PATTERNS = [HexString("4C 5A 49 50 01")]
+ 
+-    EXTRACTOR = Command(
+-        "lziprecover", "-k", "-D0", "-i", "{inpath}", "-o", "{outdir}/lz.uncompressed"
++    EXTRACTOR = WindowsFallback(
++        Command(
++            "lziprecover",
++            "-k",
++            "-D0",
++            "-i",
++            "{inpath}",
++            "-o",
++            "{outdir}/lz.uncompressed",
++        ),
++        # lziprecover has no Windows build; the official lzip (w64) decompresses
++        # intact members, but cannot ignore errors in damaged ones (-i).
++        Command("lzip", "-d", "-c", "{inpath}", stdout="lz.uncompressed"),
++        probe=["lziprecover"],
++        limitation="lziprecover is not available on Windows; lzip was used, which cannot "
++        "decompress damaged data that lziprecover -i would ignore.",
+     )
+ 
+     DOC = HandlerDoc(
+diff --git a/python/unblob/handlers/filesystem/extfs.py b/python/unblob/handlers/filesystem/extfs.py
+index 9c727aa..90e57ea 100644
+--- a/python/unblob/handlers/filesystem/extfs.py
++++ b/python/unblob/handlers/filesystem/extfs.py
+@@ -5,6 +5,7 @@ from structlog import get_logger
+ from unblob.file_utils import InvalidInputFormat
+ 
+ from ...extractors import Command
++from ...extractors.fallback import WindowsFallback
+ from ...models import (
+     File,
+     HandlerDoc,
+@@ -91,7 +92,16 @@ class EXTHandler(StructHandler):
+ 
+     PATTERN_MATCH_OFFSET = -MAGIC_OFFSET
+ 
+-    EXTRACTOR = ExtFSExtractor("debugfs", "-R", 'rdump / "{outdir}"', "{inpath}")
++    # debugfs has no Windows build: there, fall back to 7-Zip, which reads ext2/3/4
++    # images but, unlike debugfs, cannot create symlinks without a privilege
++    # and reports those as errors.
++    EXTRACTOR = WindowsFallback(
++        ExtFSExtractor("debugfs", "-R", 'rdump / "{outdir}"', "{inpath}"),
++        Command("7z", "x", "-y", "{inpath}", "-o{outdir}"),
++        probe=["debugfs"],
++        limitation="debugfs is not available on Windows; 7-Zip was used for the ext filesystem. "
++        "Symbolic links and special files may be missing or reported as errors.",
++    )
+ 
+     DOC = HandlerDoc(
+         name="ExtFS",
+diff --git a/python/unblob/handlers/filesystem/squashfs.py b/python/unblob/handlers/filesystem/squashfs.py
+index 70fe169..16a2c05 100644
+--- a/python/unblob/handlers/filesystem/squashfs.py
++++ b/python/unblob/handlers/filesystem/squashfs.py
+@@ -3,6 +3,7 @@ from pathlib import Path
+ from structlog import get_logger
+ 
+ from unblob.extractors import Command
++from unblob.extractors.fallback import WindowsFallback
+ 
+ from ...file_utils import Endian, StructParser, get_endian, round_up
+ from ...models import (
+@@ -69,10 +70,27 @@ class SquashFSExtractor(Extractor):
+         return [self.EXECUTABLE, self.V4BE_EXECUTABLE]
+ 
+ 
++def _squashfs_extractor(version: int, big_endian_magic: int):
++    # sasquatch has no Windows build: there, fall back to 7-Zip, which reads only
++    # the standard (mainline) SquashFS layouts. The vendor variants sasquatch
++    # exists for (big-endian v4, non-standard LZMA, DD-WRT, v1/v2 ...) fail
++    # explicitly with a FallbackUsedFailedReport instead of being skipped silently.
++    return WindowsFallback(
++        SquashFSExtractor(version, big_endian_magic),
++        Command("7z", "x", "-y", "{inpath}", "-o{outdir}"),
++        probe=[SquashFSExtractor.EXECUTABLE, SquashFSExtractor.V4BE_EXECUTABLE],
++        limitation="sasquatch is not available on Windows; 7-Zip was used for this "
++        "SquashFS image. It does not support vendor-modified or old (v1/v2/v3 "
++        "non-standard, big-endian v4, odd LZMA) variants: extraction may be "
++        "incomplete or fail.",
++        require_output=True,
++    )
++
++
+ class _SquashFSBase(StructHandler):
+     BIG_ENDIAN_MAGIC = 0x73_71_73_68
+ 
+-    EXTRACTOR = SquashFSExtractor(3, 0x73_71_73_68)
++    EXTRACTOR = _squashfs_extractor(3, 0x73_71_73_68)
+ 
+     def calculate_chunk(self, file: File, start_offset: int) -> ValidChunk | None:
+         file.seek(start_offset)
+@@ -201,7 +219,7 @@ class SquashFSv2NonStandardHandler(SquashFSv2Handler):
+ 
+     BIG_ENDIAN_MAGIC = 0x73_71_6C_7A
+ 
+-    EXTRACTOR = SquashFSExtractor(2, 0x73_71_6C_7A)
++    EXTRACTOR = _squashfs_extractor(2, 0x73_71_6C_7A)
+ 
+     PATTERNS = [
+         HexString(
+@@ -320,7 +338,7 @@ class SquashFSv3DDWRTHandler(SquashFSv3Handler):
+ 
+     BIG_ENDIAN_MAGIC = 0x74_71_73_68
+ 
+-    EXTRACTOR = SquashFSExtractor(3, 0x74_71_73_68)
++    EXTRACTOR = _squashfs_extractor(3, 0x74_71_73_68)
+ 
+     PATTERNS = [
+         HexString(
+@@ -365,7 +383,7 @@ class SquashFSv3BroadcomHandler(SquashFSv3Handler):
+ 
+     BIG_ENDIAN_MAGIC = 0x71_73_68_73
+ 
+-    EXTRACTOR = SquashFSExtractor(3, 0x71_73_68_73)
++    EXTRACTOR = _squashfs_extractor(3, 0x71_73_68_73)
+ 
+     PATTERNS = [
+         HexString(
+@@ -411,7 +429,7 @@ class SquashFSv3NSHandler(SquashFSv3Handler):
+ 
+     BIG_ENDIAN_MAGIC = 0x73_71_6C_7A
+ 
+-    EXTRACTOR = SquashFSExtractor(3, 0x73_71_6C_7A)
++    EXTRACTOR = _squashfs_extractor(3, 0x73_71_6C_7A)
+ 
+     PATTERNS = [
+         HexString(
+@@ -524,7 +542,7 @@ class SquashFSv4BEHandler(SquashFSv4LEHandler):
+         ),
+     ]
+ 
+-    EXTRACTOR = SquashFSExtractor(4, 0x73_71_73_68)
++    EXTRACTOR = _squashfs_extractor(4, 0x73_71_73_68)
+ 
+     DOC = HandlerDoc(
+         name="SquashFS (v4-BE)",
+@@ -550,7 +568,7 @@ class SquashFSv4BroadcomHandler(SquashFSv4LEHandler):
+ 
+     BIG_ENDIAN_MAGIC = 0x71_73_68_73
+ 
+-    EXTRACTOR = SquashFSExtractor(4, 0x71_73_68_73)
++    EXTRACTOR = _squashfs_extractor(4, 0x71_73_68_73)
+ 
+     PATTERNS = [
+         HexString(
+diff --git a/python/unblob/logging.py b/python/unblob/logging.py
+index 2823387..798ff5a 100644
+--- a/python/unblob/logging.py
++++ b/python/unblob/logging.py
+@@ -1,3 +1,4 @@
++import contextlib
+ import logging
+ import pdb  # noqa: T100
+ import sys
+@@ -101,8 +102,40 @@ def filter_debug_logs(verbosity_level: int):
+     return filter_
+ 
+ 
+-def configure_logger(verbosity_level: int, extract_root: Path, log_path: Path):
+-    log_path.unlink(missing_ok=True)
++_logger_config: tuple[int, Path, Path] | None = None
++
++
++def get_logger_config() -> tuple[int, Path, Path] | None:
++    """Arguments of the last ``configure_logger`` call, for re-configuring spawned workers."""
++    return _logger_config
++
++
++def configure_logger(
++    verbosity_level: int, extract_root: Path, log_path: Path, *, truncate: bool = True
++):
++    global _logger_config  # noqa: PLW0603
++    _logger_config = (verbosity_level, extract_root, log_path)
++
++    root_logger = logging.getLogger()
++    if sys.platform == "win32":
++        # An open file can not be deleted on Windows, so drop the handler of
++        # a previous configuration first.
++        for handler in root_logger.handlers[:]:
++            if isinstance(handler, WatchedFileHandler):
++                root_logger.removeHandler(handler)
++                handler.close()
++        # the console code page can not encode the charts and box drawing
++        # characters in log messages
++        with contextlib.suppress(AttributeError, OSError):
++            sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # pyright: ignore[reportAttributeAccessIssue]
++    if truncate:
++        try:
++            log_path.unlink(missing_ok=True)
++        except PermissionError:
++            # On Windows another unblob run may still hold the same log file
++            # open; append to it instead of failing.
++            if sys.platform != "win32":
++                raise
+ 
+     log_level = logging.DEBUG if verbosity_level > 0 else logging.CRITICAL
+ 
+@@ -157,7 +190,6 @@ def configure_logger(verbosity_level: int, extract_root: Path, log_path: Path):
+     file_handler.setFormatter(file_formatter)
+     file_handler.setLevel(logging.DEBUG)
+ 
+-    root_logger = logging.getLogger()
+     root_logger.addHandler(console_handler)
+     root_logger.addHandler(file_handler)
+     root_logger.setLevel(logging.DEBUG)
+@@ -171,7 +203,8 @@ def configure_logger(verbosity_level: int, extract_root: Path, log_path: Path):
+ class _MultiprocessingPdb(pdb.Pdb):
+     def interaction(self, *args, **kwargs):
+         _stdin = sys.stdin
+-        with Path("/dev/stdin").open() as new_stdin:
++        stdin_path = "CON" if sys.platform == "win32" else "/dev/stdin"
++        with Path(stdin_path).open() as new_stdin:
+             try:
+                 sys.stdin = new_stdin
+                 pdb.Pdb.interaction(self, *args, **kwargs)
+diff --git a/python/unblob/pool.py b/python/unblob/pool.py
+index cc8b327..05e52b0 100644
+--- a/python/unblob/pool.py
++++ b/python/unblob/pool.py
+@@ -1,7 +1,6 @@
+ import abc
+ import atexit
+ import contextlib
+-import fcntl
+ import multiprocessing as mp
+ import multiprocessing.connection
+ import os
+@@ -13,7 +12,10 @@ from collections.abc import Callable
+ from multiprocessing.queues import JoinableQueue, SimpleQueue
+ from typing import Any
+ 
+-from .logging import multiprocessing_breakpoint
++from .logging import configure_logger, get_logger_config, multiprocessing_breakpoint
++
++if sys.platform != "win32":
++    import fcntl
+ 
+ 
+ class PoolBase(abc.ABC):
+@@ -66,10 +68,22 @@ class WorkerDiedError(RuntimeError):
+     pass
+ 
+ 
+-def _worker_process(handler, input_, output, lifeline_worker_side, lifeline_host_side):
++def _worker_process(
++    handler,
++    input_,
++    output,
++    lifeline_worker_side,
++    lifeline_host_side,
++    logger_config=None,
++):
++    if logger_config:
++        # spawned workers do not inherit the logging set-up of the host
++        configure_logger(*logger_config, truncate=False)
++
+     # Creates a new process group, making sure no signals are
+     # propagated from the main process to the worker processes.
+-    os.setpgrp()
++    if sys.platform != "win32":
++        os.setpgrp()
+ 
+     # Restore default signal handlers, otherwise workers would inherit
+     # them from main process. When used as a library, the hosting app
+@@ -77,12 +91,23 @@ def _worker_process(handler, input_, output, lifeline_worker_side, lifeline_host
+     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+     signal.signal(signal.SIGINT, signal.SIG_DFL)
+ 
+-    os.close(  # forked processes inherit open files, we don't need the host FD
+-        lifeline_host_side
+-    )
++    if sys.platform == "win32":
++        # spawned workers get only what is passed to them, the host side
++        # of the lifeline is never inherited
++        def _wait_for_parent_death():
++            with contextlib.suppress(EOFError, OSError):
++                lifeline_worker_side.recv_bytes()
++
++    else:
++        os.close(  # forked processes inherit open files, we don't need the host FD
++            lifeline_host_side
++        )
++
++        def _wait_for_parent_death():
++            os.read(lifeline_worker_side, 1)
+ 
+     def _exit_on_parent_death():
+-        os.read(lifeline_worker_side, 1)
++        _wait_for_parent_death()
+         # We cannot really do anything about this, best to reliably
+         # abort the process
+         os._exit(1)
+@@ -112,14 +137,22 @@ class MultiPool(PoolBase):
+ 
+         self._running = False
+         self._result_callback = result_callback
+-        mp_context = mp.get_context("fork")
++        # Windows has no fork, workers are spawned there: the handler and its
++        # arguments must be picklable.
++        mp_context = mp.get_context("spawn" if sys.platform == "win32" else "fork")
+         self._input = Queue(ctx=mp_context)
+         self._input.cancel_join_thread()
+         self._output = ResultQueue(ctx=mp_context)
+         # see search results for "death-pipe" or "forkfd concept"
+-        (self._lifeline_worker_side, self._lifeline_host_side) = os.pipe()
+-        fcntl.fcntl(self._lifeline_host_side, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
+-        fcntl.fcntl(self._lifeline_worker_side, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
++        if sys.platform == "win32":
++            # Connection objects are duplicated into spawned workers by multiprocessing
++            (self._lifeline_worker_side, self._lifeline_host_side) = mp_context.Pipe(
++                duplex=False
++            )
++        else:
++            (self._lifeline_worker_side, self._lifeline_host_side) = os.pipe()
++            fcntl.fcntl(self._lifeline_host_side, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
++            fcntl.fcntl(self._lifeline_worker_side, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
+ 
+         self._procs = [
+             mp_context.Process(
+@@ -129,7 +162,10 @@ class MultiPool(PoolBase):
+                     self._input,
+                     self._output,
+                     self._lifeline_worker_side,
+-                    self._lifeline_host_side,
++                    # a Connection would be duplicated into the spawned worker,
++                    # keeping the lifeline open forever
++                    None if sys.platform == "win32" else self._lifeline_host_side,
++                    get_logger_config() if sys.platform == "win32" else None,
+                 ),
+             )
+             for _ in range(process_num)
+@@ -142,9 +178,16 @@ class MultiPool(PoolBase):
+             p.start()
+         # We are the host process, we don't need this anymore.
+         # Had to keep the file alive until inherited by the forked subprocess
+-        os.close(self._lifeline_worker_side)
++        self._close_lifeline(self._lifeline_worker_side)
+         atexit.register(self._close_immediate)
+ 
++    @staticmethod
++    def _close_lifeline(side):
++        if sys.platform == "win32":
++            side.close()
++        else:
++            os.close(side)
++
+     def _any_worker_exited(self) -> bool:
+         sentinels = [p.sentinel for p in self._procs]
+         return bool(multiprocessing.connection.wait(sentinels, timeout=0))
+@@ -173,7 +216,7 @@ class MultiPool(PoolBase):
+ 
+         # closing this FD any sooner would cause workers to abort
+         # immediately, should close only after workers quit
+-        os.close(self._lifeline_host_side)
++        self._close_lifeline(self._lifeline_host_side)
+ 
+         if termination_exception:
+             raise termination_exception
+diff --git a/python/unblob/processing.py b/python/unblob/processing.py
+index 4610e1e..17d8771 100644
+--- a/python/unblob/processing.py
++++ b/python/unblob/processing.py
+@@ -1,12 +1,14 @@
+ import enum
+ import itertools
+ import multiprocessing
++import os
+ import shutil
+ from collections.abc import Iterable, Sequence
+ from operator import attrgetter
+ from pathlib import Path
+ 
+ import attrs
++from . import _bundle  # noqa: F401, I001  (must precede `import magic`)
+ import magic
+ import plotext as plt
+ from structlog import get_logger
+@@ -260,8 +262,20 @@ class Processor:
+         # By enabling keep_going (which eventually enables MAGIC_CONTINUE) all matching patterns
+         # will be included in the magic string at the cost of being a bit slower, but increasing
+         # accuracy by no shadowing rules.
+-        self._get_magic = magic.Magic(keep_going=True).from_file
+-        self._get_mime_type = magic.Magic(mime=True).from_file
++        self._get_magic = magic.Magic(
++            keep_going=True, magic_file=_bundle.magic_file()
++        ).from_file
++        self._get_mime_type = magic.Magic(
++            mime=True, magic_file=_bundle.magic_file()
++        ).from_file
++
++    # libmagic handles can not be pickled, but Processor.process_task is sent
++    # to spawned worker processes (Windows has no fork).
++    def __getstate__(self):
++        return {"config": self._config}
++
++    def __setstate__(self, state):
++        self.__init__(state["config"])
+ 
+     def process_task(self, task: Task) -> TaskResult:
+         result = TaskResult(task=task)
+@@ -299,8 +313,8 @@ class Processor:
+             )
+             return
+ 
+-        magic = self._get_magic(task.path)
+-        mime_type = self._get_mime_type(task.path)
++        magic = self._get_magic(os.fspath(task.path))
++        mime_type = self._get_mime_type(os.fspath(task.path))
+         logger.debug("Detected file-magic", magic=magic, path=task.path, _verbosity=2)
+ 
+         magic_report = FileMagicReport(magic=magic, mime_type=mime_type)
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 22fe31a..42a7b61 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -1,3 +1,5 @@
++import sys
++import tempfile
+ from pathlib import Path
+ 
+ import pytest
+@@ -15,7 +17,23 @@ def pytest_addoption(parser):
+     )
+ 
+ 
++def _can_create_symlinks() -> bool:
++    with tempfile.TemporaryDirectory() as tmp:
++        try:
++            (Path(tmp) / "link").symlink_to(tmp)
++        except OSError:
++            return False
++    return True
++
++
+ def pytest_collection_modifyitems(config, items):
++    if sys.platform == "win32" and not _can_create_symlinks():
++        # Windows needs Developer Mode or elevated privileges for symlinks
++        skip_symlink = pytest.mark.skip(reason="cannot create symlinks")
++        for item in items:
++            if "symlink" in item.name and "windows" not in item.name:
++                item.add_marker(skip_symlink)
++
+     if config.getoption("--with-e2e"):
+         return
+     skip_e2e = pytest.mark.skip(reason="need --e2e option to run")
+diff --git a/tests/extractors/test_command.py b/tests/extractors/test_command.py
+index 0b518d7..f86e96c 100644
+--- a/tests/extractors/test_command.py
++++ b/tests/extractors/test_command.py
+@@ -1,4 +1,4 @@
+-from pathlib import Path, PosixPath
++from pathlib import Path
+ from unittest import mock
+ 
+ import pytest
+@@ -33,7 +33,7 @@ def test_command_templating_with_invalid_substitution(template):
+ 
+ 
+ def test_command_execution(tmpdir: Path):
+-    outdir = PosixPath(tmpdir)
++    outdir = Path(tmpdir)
+     # fmt: off
+     command = Command(
+         "python",
+@@ -49,7 +49,7 @@ def test_command_execution(tmpdir: Path):
+ 
+ 
+ def test_command_execution_failure(tmpdir: Path):
+-    outdir = PosixPath(tmpdir)
++    outdir = Path(tmpdir)
+     command = Command(
+         "python",
+         "-c",
+@@ -73,7 +73,7 @@ def test_command_execution_failure(tmpdir: Path):
+ 
+ 
+ def test_command_execution_failure_with_stdout_redirect(tmpdir: Path):
+-    outdir = PosixPath(tmpdir)
++    outdir = Path(tmpdir)
+     command = Command(
+         "python",
+         "-c",
+@@ -99,7 +99,7 @@ def test_command_execution_failure_with_stdout_redirect(tmpdir: Path):
+ 
+ 
+ def test_command_not_found(tmpdir: Path):
+-    outdir = PosixPath(tmpdir)
++    outdir = Path(tmpdir)
+     command = Command("this-command-should-not-exist-in-any-system")
+ 
+     with pytest.raises(ExtractError) as excinfo:
+diff --git a/tests/extractors/test_fallback.py b/tests/extractors/test_fallback.py
+new file mode 100644
+index 0000000..9c569cd
+--- /dev/null
++++ b/tests/extractors/test_fallback.py
+@@ -0,0 +1,95 @@
++from pathlib import Path
++
++import pytest
++
++from unblob.extractors import fallback
++from unblob.extractors.fallback import FallbackUsedFailedReport, WindowsFallback
++from unblob.models import ExtractError, Extractor
++
++
++class _Recorder(Extractor):
++    def __init__(self, name: str, *, fail: bool = False, create: bool = False):
++        self.name = name
++        self.fail = fail
++        self.create = create
++        self.calls: list[tuple[Path, Path]] = []
++
++    def extract(self, inpath: Path, outdir: Path):
++        self.calls.append((inpath, outdir))
++        if self.fail:
++            raise ExtractError()
++        if self.create:
++            (outdir / "f").write_bytes(b"x")
++
++    def get_dependencies(self) -> list[str]:
++        return [self.name]
++
++
++def _make(primary, fb, **kw):
++    return WindowsFallback(primary, fb, probe=["tool"], limitation="limited", **kw)
++
++
++@pytest.mark.parametrize(
++    "platform, found, expected",
++    [
++        ("linux", False, False),
++        ("darwin", False, False),
++        ("win32", True, False),
++        ("win32", False, True),
++    ],
++)
++def test_use_fallback(monkeypatch, platform, found, expected):
++    monkeypatch.setattr(fallback.sys, "platform", platform)
++    monkeypatch.setattr(
++        fallback.shutil, "which", lambda exe: "C:/tool.exe" if found else None
++    )
++    assert fallback.use_fallback("tool") is expected
++
++
++def test_primary_used_when_not_falling_back(monkeypatch, tmp_path):
++    monkeypatch.setattr(fallback, "use_fallback", lambda *_: False)
++    primary, fb = _Recorder("primary"), _Recorder("fb")
++    extractor = _make(primary, fb)
++
++    extractor.extract(tmp_path / "in", tmp_path)
++
++    assert len(primary.calls) == 1
++    assert fb.calls == []
++    assert extractor.get_dependencies() == ["primary"]
++
++
++def test_fallback_used_and_reported_as_dependency(monkeypatch, tmp_path):
++    monkeypatch.setattr(fallback, "use_fallback", lambda *_: True)
++    primary, fb = _Recorder("primary"), _Recorder("fb")
++    extractor = _make(primary, fb)
++
++    extractor.extract(tmp_path / "in", tmp_path)
++
++    assert primary.calls == []
++    assert len(fb.calls) == 1
++    assert extractor.get_dependencies() == ["fb"]
++
++
++def test_fallback_failure_is_explicit(monkeypatch, tmp_path):
++    monkeypatch.setattr(fallback, "use_fallback", lambda *_: True)
++    extractor = _make(_Recorder("primary"), _Recorder("fb", fail=True))
++
++    with pytest.raises(ExtractError) as excinfo:
++        extractor.extract(tmp_path / "in", tmp_path)
++
++    (report,) = excinfo.value.reports
++    assert isinstance(report, FallbackUsedFailedReport)
++    assert report.preferred == ["primary"]
++    assert report.fallback == ["fb"]
++    assert report.message == "limited"
++
++
++def test_fallback_without_output_is_an_error_when_required(monkeypatch, tmp_path):
++    monkeypatch.setattr(fallback, "use_fallback", lambda *_: True)
++    with pytest.raises(ExtractError):
++        _make(_Recorder("primary"), _Recorder("fb"), require_output=True).extract(
++            tmp_path / "in", tmp_path
++        )
++    _make(
++        _Recorder("primary"), _Recorder("fb", create=True), require_output=True
++    ).extract(tmp_path / "in", tmp_path)
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index af99f4e..91e513a 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -1,3 +1,4 @@
++import sys
+ from collections.abc import Iterable
+ from pathlib import Path
+ from unittest import mock
+@@ -232,6 +233,9 @@ def test_without_file(params: list[str]):
+     assert "Missing argument 'FILE'" in result.output
+ 
+ 
++@pytest.mark.skipif(
++    sys.platform == "win32", reason="error message shows Windows path separators"
++)
+ def test_non_existing_file(tmp_path: Path):
+     runner = CliRunner()
+     path = Path("non/existing/path/54")
+diff --git a/tests/test_extractor.py b/tests/test_extractor.py
+index 460db01..b6ff4fa 100644
+--- a/tests/test_extractor.py
++++ b/tests/test_extractor.py
+@@ -1,5 +1,6 @@
+ import itertools
+-from pathlib import Path, PosixPath
++import sys
++from pathlib import Path
+ 
+ import pytest
+ 
+@@ -34,9 +35,12 @@ def test_carve_unknown_chunk(tmp_path: Path):
+     assert written_path.read_bytes() == unchanged_content
+ 
+ 
++@pytest.mark.skipif(
++    sys.platform == "win32", reason="Windows only has a read-only permission bit"
++)
+ def test_fix_permission(tmpdir: Path):
+-    tmpdir = PosixPath(tmpdir / "dir")
+-    tmpfile = PosixPath(tmpdir / "file.txt")
++    tmpdir = Path(tmpdir / "dir")
++    tmpfile = Path(tmpdir / "file.txt")
+ 
+     for user, group, others in itertools.product(range(8), repeat=3):
+         permission = (user << 6) + (group << 3) + others
+@@ -52,11 +56,14 @@ def test_fix_permission(tmpdir: Path):
+         tmpdir.rmdir()
+ 
+ 
++@pytest.mark.skipif(
++    sys.platform == "win32", reason="Windows only has a read-only permission bit"
++)
+ def test_fix_extracted_directory(tmpdir: Path, task_result: TaskResult):
+-    tmpdir = PosixPath(tmpdir)
+-    subdir = PosixPath(tmpdir / "testdir2")
++    tmpdir = Path(tmpdir)
++    subdir = Path(tmpdir / "testdir2")
+     subdir.mkdir()
+-    tmpfile = PosixPath(subdir / "file.txt")
++    tmpfile = Path(subdir / "file.txt")
+     tmpfile.touch()
+ 
+     tmpfile.chmod(0o200)
+@@ -70,7 +77,7 @@ def test_fix_extracted_directory(tmpdir: Path, task_result: TaskResult):
+ 
+ 
+ def test_fix_recursive_symlink(tmpdir: Path, task_result: TaskResult):
+-    tmpdir = PosixPath(tmpdir)
++    tmpdir = Path(tmpdir)
+     link_path = tmpdir / Path("link_a")
+     second_link_path = tmpdir / Path("link_b")
+     link_path.symlink_to("link_b")
+@@ -81,7 +88,7 @@ def test_fix_recursive_symlink(tmpdir: Path, task_result: TaskResult):
+ 
+ 
+ def test_fix_symlink_chain(tmpdir: Path, task_result: TaskResult):
+-    tmpdir = PosixPath(tmpdir)
++    tmpdir = Path(tmpdir)
+     link_path = tmpdir / Path("link_a")
+ 
+     target_path = Path(".")
+@@ -92,7 +99,7 @@ def test_fix_symlink_chain(tmpdir: Path, task_result: TaskResult):
+ 
+ 
+ def test_fix_symlink_chain_traversal(tmpdir: Path, task_result: TaskResult):
+-    tmpdir = PosixPath(tmpdir)
++    tmpdir = Path(tmpdir)
+     link_path = tmpdir / Path("link_a")
+ 
+     target_path = Path("..")
+@@ -114,7 +121,7 @@ def test_fix_symlink_chain_traversal(tmpdir: Path, task_result: TaskResult):
+ def test_fix_symlink(
+     link: str, target: str, expected: str, tmpdir: Path, task_result: TaskResult
+ ):
+-    tmpdir = PosixPath(tmpdir)
++    tmpdir = Path(tmpdir)
+     link_path = tmpdir / Path(link)
+     expected_link = tmpdir / Path(expected)
+     target_path = Path(target)
+@@ -142,7 +149,7 @@ def test_fix_symlink(
+ def test_fix_symlink_subdir(
+     link: str, target: str, expected: str, tmpdir: Path, task_result: TaskResult
+ ):
+-    tmpdir = PosixPath(tmpdir)
++    tmpdir = Path(tmpdir)
+     link_path = tmpdir / Path(link)
+     expected_link = Path(expected)
+     target_path = Path(target)
+@@ -169,7 +176,7 @@ def test_fix_symlink_subdir(
+ def test_fix_symlink_traversal(
+     link: str, target: str, tmpdir: Path, task_result: TaskResult
+ ):
+-    tmpdir = PosixPath(tmpdir)
++    tmpdir = Path(tmpdir)
+     link_path = tmpdir / Path(link)
+     target_path = Path(target)
+ 
+@@ -190,7 +197,7 @@ def test_fix_symlink_traversal(
+ def test_fix_symlink_traversal_subdir(
+     link: str, target: str, tmpdir: Path, task_result: TaskResult
+ ):
+-    tmpdir = PosixPath(tmpdir)
++    tmpdir = Path(tmpdir)
+     link_path = tmpdir / Path(link)
+     target_path = Path(target)
+ 
+@@ -213,7 +220,7 @@ def test_fix_symlink_traversal_through_symlink(
+ ):
+     # "link_a" resolves two levels deep, so the targets above stay inside tmpdir when
+     # resolved through it, but climb above tmpdir once ".." is collapsed lexically
+-    tmpdir = PosixPath(tmpdir)
++    tmpdir = Path(tmpdir)
+     (tmpdir / "dir_1/dir_2").mkdir(parents=True)
+     (tmpdir / "link_a").symlink_to("dir_1/dir_2")
+     link_path = tmpdir / Path(link)
+diff --git a/tests/test_file_utils.py b/tests/test_file_utils.py
+index 0f11b42..ef76f9e 100644
+--- a/tests/test_file_utils.py
++++ b/tests/test_file_utils.py
+@@ -1,6 +1,7 @@
+ import functools
+ import io
+ import os
++import sys
+ import tempfile
+ from pathlib import Path
+ 
+@@ -12,7 +13,9 @@ from unblob.file_utils import (
+     FileSystem,
+     InvalidInputFormat,
+     StructParser,
++    WindowsPathSanitizer,
+     chop_root,
++    has_root,
+     convert_int8,
+     convert_int16,
+     convert_int32,
+@@ -26,6 +29,7 @@ from unblob.file_utils import (
+     make_lost_and_found_path,
+     round_down,
+     round_up,
++    sanitize_windows_name,
+ )
+ from unblob.report import LinkExtractionProblem, PathTraversalProblem
+ 
+@@ -561,6 +565,7 @@ class TestFileSystem:
+         assert not (sandbox.root / "../directory").exists()
+         assert sandbox.problems
+ 
++    @pytest.mark.skipif(sys.platform == "win32", reason="no FIFOs on Windows")
+     def test_mkfifo(self, sandbox: FileSystem):
+         sandbox.mkfifo(Path("named_pipe"))
+ 
+@@ -832,6 +837,9 @@ class TestFileSystem:
+ 
+         assert sandbox.problems
+ 
++    @pytest.mark.skipif(
++        sys.platform == "win32", reason="Windows only has a read-only permission bit"
++    )
+     def test_chmod(self, sandbox: FileSystem):
+         sandbox.write_bytes(Path("file"), b"content")
+         sandbox.chmod(Path("file"), 0o644)
+@@ -882,3 +890,175 @@ class TestFileSystem:
+ )
+ def test_make_lost_and_found_path(input_path: str, expected_path: str):
+     assert make_lost_and_found_path(Path(input_path)) == Path(expected_path)
++
++
++@pytest.mark.parametrize(
++    "name, expected",
++    [
++        pytest.param("file.txt", "file.txt", id="valid"),
++        pytest.param("a<b>c", "a%3Cb%3Ec", id="angle-brackets"),
++        pytest.param('a:b"c|d?e*f', "a%3Ab%22c%7Cd%3Fe%2Af", id="other-invalid-chars"),
++        pytest.param("a\\b", "a%5Cb", id="backslash"),
++        pytest.param("a\x01\x1fb", "a%01%1Fb", id="control-chars"),
++        pytest.param("name.", "name%2E", id="trailing-dot"),
++        pytest.param("name ", "name%20", id="trailing-space"),
++        pytest.param("CON", "%43ON", id="reserved"),
++        pytest.param("nul.txt", "%6Eul.txt", id="reserved-with-extension"),
++        pytest.param("Lpt9", "%4Cpt9", id="reserved-lpt"),
++        pytest.param("console", "console", id="reserved-prefix-is-fine"),
++        pytest.param("..", "..", id="dot-dot-is-left-to-traversal-checks"),
++    ],
++)
++def test_sanitize_windows_name(name, expected):
++    assert sanitize_windows_name(name) == expected
++
++
++def test_windows_path_sanitizer_is_deterministic_and_resolves_case_collisions():
++    sanitizer = WindowsPathSanitizer()
++
++    assert sanitizer(Path("dir/File")) == Path("dir/File")
++    assert sanitizer(Path("dir/file")) == Path("dir/file~1")
++    # a directory differing in case is a different directory for us, but not for Windows
++    assert sanitizer(Path("DIR/file")) == Path("DIR~1/file")
++    assert sanitizer(Path("dir/FILE")) == Path("dir/FILE~2")
++    # the same input always maps to the same output
++    assert sanitizer(Path("dir/file")) == Path("dir/file~1")
++    assert sanitizer(Path("dir/File")) == Path("dir/File")
++    # traversal components are kept for the safety checks
++    assert sanitizer(Path("../a:b")) == Path("../a%3Ab")
++
++
++def test_filesystem_sanitizes_names_when_enabled(tmp_path: Path):
++    fs = FileSystem(tmp_path)
++    fs._sanitize = WindowsPathSanitizer()  # noqa: SLF001
++
++    fs.write_bytes(Path("some:dir/aux.txt"), b"1")
++    fs.write_bytes(Path("some:dir/AUX.txt"), b"2")
++    fs.write_bytes(Path("trailing."), b"3")
++
++    assert (tmp_path / "some%3Adir" / "%61ux.txt").read_bytes() == b"1"
++    assert (tmp_path / "some%3Adir" / "%41UX.txt").read_bytes() == b"2"
++    assert (tmp_path / "trailing%2E").read_bytes() == b"3"
++    assert fs.problems == []
++
++
++def test_filesystem_sanitizer_keeps_path_traversal_protection(tmp_path: Path):
++    root = tmp_path / "root"
++    root.mkdir()
++    fs = FileSystem(root)
++    fs._sanitize = WindowsPathSanitizer()  # noqa: SLF001
++
++    fs.write_bytes(Path("../evil:name"), b"x")
++
++    assert fs.problems
++    assert not (tmp_path / "evil%3Aname").exists()
++    assert not any(p.parent == tmp_path for p in tmp_path.iterdir() if p.is_file())
++    assert list(root.rglob("evil%3Aname"))
++
++
++@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
++def test_filesystem_windows_is_sanitizing_by_default(tmp_path: Path):
++    fs = FileSystem(tmp_path)
++    fs.write_bytes(Path("a?b"), b"x")
++    assert (tmp_path / "a%3Fb").exists()
++
++
++@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
++def test_filesystem_windows_special_files_are_skipped(tmp_path: Path):
++    fs = FileSystem(tmp_path)
++    fs.mkfifo(Path("fifo"))
++    fs.mknod(Path("dev"), mode=0o600, device=1)
++
++    assert not (tmp_path / "fifo").exists()
++    assert not (tmp_path / "dev").exists()
++    assert len(fs.problems) == 2
++
++
++@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
++def test_filesystem_windows_symlink_falls_back_when_refused(
++    tmp_path: Path, monkeypatch
++):
++    def _refuse(*_args, **_kwargs):
++        raise OSError(1314, "A required privilege is not held by the client")
++
++    monkeypatch.setattr(Path, "symlink_to", _refuse)
++    fs = FileSystem(tmp_path)
++    fs.write_bytes(Path("target"), b"content")
++
++    fs.create_symlink(Path("target"), Path("copied"))
++    fs.create_symlink(Path("missing"), Path("placeholder"))
++
++    assert (tmp_path / "copied").read_bytes() == b"content"
++    assert b"missing" in (tmp_path / "placeholder").read_bytes()
++    assert len(fs.problems) == 2
++    assert all(isinstance(p, LinkExtractionProblem) for p in fs.problems)
++
++
++def test_chop_root_drops_rooted_path_without_drive():
++    assert chop_root(Path("/etc/passwd")) == Path("etc/passwd")
++
++
++@pytest.mark.skipif(sys.platform != "win32", reason="Windows drive semantics")
++class TestChopRootWindows:
++    def test_drive_like_prefix_is_part_of_the_name(self):
++        assert chop_root(Path("a:b?.txt")) == Path("a%3Ab?.txt")
++        assert chop_root(Path("a:")) == Path("a%3A")
++        assert chop_root(Path("a:sub/f")) == Path("a%3Asub/f")
++
++    def test_members_differing_only_in_prefix_do_not_collide(self):
++        sanitize = WindowsPathSanitizer()
++        a = sanitize(chop_root(Path("a:b?.txt")))
++        b = sanitize(chop_root(Path("b?.txt")))
++        c = sanitize(chop_root(Path("c:b?.txt")))
++        assert a == Path("a%3Ab%3F.txt")
++        assert len({a, b, c}) == 3
++
++    @pytest.mark.parametrize(
++        "name, expected",
++        [
++            pytest.param(r"C:\dir\f", "dir/f", id="drive-backslash"),
++            pytest.param("C:/dir/f", "dir/f", id="drive-slash"),
++            pytest.param(r"\\server\share\f", "f", id="unc"),
++            pytest.param(r"\\?\C:\dir\f", "dir/f", id="extended-length"),
++            pytest.param("/etc/passwd", "etc/passwd", id="posix-absolute"),
++            pytest.param(r"\dir\f", "dir/f", id="rooted-no-drive"),
++        ],
++    )
++    def test_real_roots_are_chopped(self, name, expected):
++        chopped = chop_root(Path(name))
++        assert not chopped.anchor
++        assert chopped.as_posix() == expected
++
++    @pytest.mark.parametrize(
++        "name",
++        [
++            "a:../../escape",
++            r"a:..\..\escape",
++            r"C:\..\..\escape",
++            r"\\server\share\..\..\escape",
++            r"\\?\C:\..\..\escape",
++            "/../../escape",
++            "../../escape",
++        ],
++    )
++    def test_results_stay_inside_root(self, tmp_path, name):
++        root = tmp_path / "root"
++        root.mkdir()
++        sanitized = WindowsPathSanitizer()(chop_root(Path(name)))
++        assert not sanitized.anchor
++        # a leftover `..` is the job of is_safe_path; it must never be accepted
++        # when it really escapes
++        assert is_safe_path(root, root / sanitized) or ".." in sanitized.parts
++
++    def test_has_root(self):
++        assert not has_root(Path("a:b.txt"))
++        assert has_root(Path("C:/b.txt"))
++        assert has_root(Path("/b.txt"))
++        assert not has_root(Path("b.txt"))
++
++
++@pytest.mark.skipif(sys.platform == "win32", reason="POSIX behaviour")
++def test_chop_root_keeps_colon_names_on_posix():
++    assert chop_root(Path("a:b?.txt")) == Path("a:b?.txt")
++    assert not has_root(Path("a:b"))
++    assert has_root(Path("/a:b"))
+diff --git a/tests/test_pool.py b/tests/test_pool.py
+index 22bf6bb..b573e60 100644
+--- a/tests/test_pool.py
++++ b/tests/test_pool.py
+@@ -1,5 +1,7 @@
++import functools
+ import multiprocessing
+ import os
++import sys
+ import time
+ 
+ import pytest
+@@ -37,14 +39,31 @@ def test_multipool_dummy_process_num(process_num: int):
+         MultiPool(process_num=process_num, handler=_dummy, result_callback=_dummy)
+ 
+ 
++# Handlers sent to workers must be picklable: Windows has no fork, workers are spawned.
++def _record_handler(handled, i):
++    handled.append(i)
++    return i
++
++
++def _die(_):
++    os._exit(1)
++
++
++def _die_or_block(action):
++    if action == "die":
++        os._exit(1)
++    time.sleep(100)
++
++
++def _noop_callback(_pool, _result):
++    pass
++
++
+ @pytest.mark.parametrize("process_num", range(1, 5))
+ def test_multipool(process_num: int):
+     handled = multiprocessing.Manager().list()
+     results = []
+-
+-    def _handler(i):
+-        handled.append(i)
+-        return i
++    _handler = functools.partial(_record_handler, handled)
+ 
+     def _callback(pool, result):
+         results.append(result)
+@@ -61,6 +80,9 @@ def test_multipool(process_num: int):
+     assert list(results) == [5, 4, 3, 2, 1, 0]
+ 
+ 
++@pytest.mark.skipif(
++    sys.platform == "win32", reason="relies on the pool being inherited by fork"
++)
+ def test_input_cannot_be_submitted_from_worker():
+     pool: MultiPool
+ 
+@@ -83,12 +105,6 @@ def test_input_cannot_be_submitted_from_worker():
+ 
+ 
+ def test_multipool_worker_death():
+-    def _die(_):
+-        os._exit(1)
+-
+-    def _noop_callback(_pool, _result):
+-        pass
+-
+     with MultiPool(process_num=1, handler=_die, result_callback=_noop_callback) as pool:
+         pool.submit("anything")
+         with pytest.raises(WorkerDiedError):
+@@ -96,14 +112,7 @@ def test_multipool_worker_death():
+ 
+ 
+ def test_multipool_worker_death_aborts_other_workers():
+-    def _handler(action):
+-        if action == "die":
+-            os._exit(1)
+-        time.sleep(100)
+-
+-    def _noop_callback(_pool, _result):
+-        pass
+-
++    _handler = _die_or_block
+     started_at = time.perf_counter()
+     with MultiPool(
+         process_num=3, handler=_handler, result_callback=_noop_callback

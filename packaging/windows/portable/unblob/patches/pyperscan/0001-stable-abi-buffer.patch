@@ -1,0 +1,55 @@
+diff --git a/src/python/wrapper.rs b/src/python/wrapper.rs
+index 0a25390..a92d637 100644
+--- a/src/python/wrapper.rs
++++ b/src/python/wrapper.rs
+@@ -1,6 +1,4 @@
+-use std::ffi::{c_int, c_void};
+ use std::ops::Deref;
+-use std::ptr;
+ use std::slice;
+ 
+ use pyo3::{ffi, prelude::*};
+@@ -19,18 +17,23 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Buffer<'a> {
+     type Error = PyErr;
+ 
+     fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+-        let mut buf = ptr::null::<u8>();
+-        let mut len = 0usize;
++        // PyObject_AsReadBuffer is not part of the stable ABI (python3.dll on Windows
++        // does not export it): use the buffer protocol and release the view right
++        // away, which mirrors what PyObject_AsReadBuffer did.
+         let buf = unsafe {
++            let mut view: ffi::Py_buffer = std::mem::zeroed();
+             error_on_minus_one(
+                 ob.py(),
+-                PyObject_AsReadBuffer(
+-                    ob.as_ptr(),
+-                    &mut buf as *mut *const _ as *mut *const c_void,
+-                    &mut len as *mut _ as *mut isize,
+-                ),
++                ffi::PyObject_GetBuffer(ob.as_ptr(), &mut view, ffi::PyBUF_SIMPLE),
+             )?;
+-            slice::from_raw_parts(buf, len)
++            let ptr = view.buf as *const u8;
++            let len = view.len as usize;
++            ffi::PyBuffer_Release(&mut view);
++            if len == 0 {
++                &[][..]
++            } else {
++                slice::from_raw_parts(ptr, len)
++            }
+         };
+         Ok(Buffer(buf))
+     }
+@@ -44,11 +47,3 @@ fn error_on_minus_one(py: Python, result: i32) -> PyResult<()> {
+         Ok(())
+     }
+ }
+-
+-extern "C" {
+-    fn PyObject_AsReadBuffer(
+-        obj: *mut ffi::PyObject,
+-        buffer: *mut *const c_void,
+-        buffer_len: *mut ffi::Py_ssize_t,
+-    ) -> c_int;
+-}

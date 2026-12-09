@@ -1,0 +1,2 @@
+# cmd.exe wants CRLF in batch files.
+*.bat text eol=crlf

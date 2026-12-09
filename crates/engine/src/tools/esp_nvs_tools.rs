@@ -16,7 +16,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "firmware_esp_nvs_show",
         "ESP32 stored settings (NVS)",
-        "Decode the non-volatile storage (NVS) partition of an ESP32 device (ESP-IDF format versions 1 and 2): an NVS partition file, or a 4096-byte aligned slice of a raw flash dump (partition_offset, partition_bytes). Without partition_offset, a full flash dump with a partition table at 0x8000 gets that table's NVS partitions listed to choose from. Page-header, entry-header and variable-data checksums (CRC-32) are verified; the namespace table is rebuilt; u8 to u64, i8 to i64, strings, single-entry blobs and multi-chunk blobs are decoded; damaged entries are reported and skipped, the slots after them are still read; corrupt pages and pages that look XTS-AES encrypted are flagged (nothing is decrypted). Entries are paged (offset/limit) and can be narrowed to one namespace. Strings and numbers whose key looks like a secret (password, key, token, PIN), and all blob contents, show only type, size and a SHA-256 prefix unless include_values is true.",
+        "Decode the non-volatile storage (NVS) partition of an ESP32 device (ESP-IDF format versions 1 and 2): an NVS partition file, or a 4096-byte aligned slice of a raw flash dump (partition_offset, partition_bytes). Without partition_offset, a full flash dump with a partition table at 0x8000 gets that table's NVS partitions listed to choose from. Page-header, entry-header and variable-data checksums (CRC-32) are verified; the namespace table is rebuilt; u8 to u64, i8 to i64, strings, single-entry blobs and multi-chunk blobs are decoded; damaged entries are reported and skipped, the slots after them are still read; corrupt pages and pages that look XTS-AES encrypted are flagged (nothing is decrypted). Entries are paged (offset/limit) and can be narrowed to one namespace. Strings and numbers whose key looks like a secret (password, key, token, PIN), and all blob contents, show only type and size (blobs also a SHA-256 prefix; secrets get no digest) unless include_values is true.",
         "Read the settings stored in an ESP32's flash (Wi-Fi name, saved values, calibration), with secrets hidden unless you ask.",
         Toolset::Formats,
         Effects::EVIDENCE,
@@ -106,9 +106,13 @@ fn item_json(it: &nvs::Item, include_values: bool) -> Value {
         m.insert("complete".into(), json!(it.complete));
     }
     if hidden {
-        let digest = sha256_hex(&value_bytes(&it.value));
         m.insert("value_hidden".into(), json!(true));
-        m.insert("sha256_prefix".into(), json!(digest.get(..16)));
+        // A blob's digest helps match it across dumps. A secret's would let a short password or
+        // PIN be found by trying candidates, so a secret gets none.
+        if !secret {
+            let digest = sha256_hex(&value_bytes(&it.value));
+            m.insert("sha256_prefix".into(), json!(digest.get(..16)));
+        }
         return v;
     }
     match &it.value {
@@ -438,7 +442,9 @@ mod tests {
             let x = entry(&v, k);
             assert_eq!(x["value_hidden"], true, "{k}");
             assert!(x.get("value").is_none() && x.get("value_hex").is_none(), "{k}: {x}");
-            assert!(x["size"].as_u64().unwrap() > 0 && x["sha256_prefix"].as_str().unwrap().len() == 16);
+            assert!(x["size"].as_u64().unwrap() > 0, "{k}");
+            // A secret's digest would let a short value be guessed; only non-secret blobs get one.
+            assert_eq!(x.get("sha256_prefix").is_some(), !x["looks_secret"].as_bool().unwrap(), "{k}: {x}");
         }
         assert!(!v.to_string().contains("correct horse"), "the hidden password must not appear anywhere in the evidence");
         let shown = call(&e, "firmware_esp_nvs_show", json!({"path": p, "include_values": true}));

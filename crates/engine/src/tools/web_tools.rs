@@ -319,7 +319,7 @@ fn without_hidden_values(e: ToolError, hidden: &[String]) -> ToolError {
     safe
 }
 
-fn read_har_file(path_text: &str, format: CaptureFormat, hidden: &[String]) -> Result<(PathBuf, Vec<u8>), ToolError> {
+pub(crate) fn read_har_file(path_text: &str, format: CaptureFormat, hidden: &[String]) -> Result<(PathBuf, Vec<u8>), ToolError> {
     let (path, bytes) = abs_path(path_text, "path")
         .and_then(|path| read_capped(&path, 512 * 1024 * 1024).map(|bytes| (path, bytes)))
         .map_err(|e| without_hidden_values(e, hidden))?;

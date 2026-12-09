@@ -66,7 +66,9 @@ pub mod apple_tools;
 pub mod artifact_tools;
 pub mod js_tools;
 // .NET assemblies (built-in ECMA-335 reader).
+pub mod exposure_tools;
 pub mod managed_tools;
+pub mod web_endpoint_tools;
 pub mod web_tools;
 // Browser via the Chrome DevTools Protocol (loopback CDP): transport and shared helpers.
 pub mod web_common;
@@ -141,6 +143,8 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(artifact_tools::specs());
     v.extend(js_tools::specs());
     v.extend(web_tools::specs());
+    v.extend(web_endpoint_tools::specs());
+    v.extend(exposure_tools::specs());
     v.extend(browser_tools::specs());
     v.extend(website_tools::specs());
     v.extend(site_sign_in::specs());

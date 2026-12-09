@@ -30,7 +30,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "runtime_captures_compare",
             title: "Compare two runs",
-            summary: "Compare two runtime_walkthrough_record evidence records dimension by dimension (terminal, exit, filesystem, events) and report what changed. Pure; no program is run.",
+            summary: "Compare two runtime_walkthrough_record evidence records dimension by dimension (terminal, exit, filesystem, events) and report what changed. Optionally add the web_recording_show evidence of a network recording made alongside each run to compare HTTP and WebSocket traffic too, and trace assertions (something is seen or not seen in each run; one thing comes after another in the terminal or event order). Pure; no program is run.",
             beginner: "See what differs between two runs of a program.",
             toolset: Toolset::Runtime,
             effects: Effects::EVIDENCE,
@@ -459,6 +459,91 @@ pub struct CompareParams {
     /// The second run, in the same forms.
     #[schemars(schema_with = "evidence_input_schema")]
     pub right: Value,
+    /// web_recording_show evidence of a network recording made while the first run happened. The
+    /// run's own capture holds no network data, so HTTP and WebSocket traffic is compared from
+    /// these recordings, and only when both are given.
+    #[serde(default)]
+    #[schemars(schema_with = "evidence_input_schema")]
+    pub left_network: Option<Value>,
+    /// The same for the second run.
+    #[serde(default)]
+    #[schemars(schema_with = "evidence_input_schema")]
+    pub right_network: Option<Value>,
+    /// Checks on what each run did (at most 200). Each is judged per run: pass, fail, or unknown
+    /// when the run did not observe that dimension.
+    #[serde(default)]
+    pub assertions: Vec<TraceAssertion>,
+}
+
+/// One check on a run.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TraceAssertion {
+    /// A name other assertions can point at with `after`, and that the result repeats.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Which run the check applies to.
+    #[serde(default)]
+    pub run: AssertionRun,
+    /// Whether the observation must be there or must not be.
+    #[serde(default)]
+    pub expect: Expectation,
+    /// What to look for.
+    pub observe: Observation,
+    /// The id of another assertion whose first match must come earlier in the same run. Order is
+    /// only known inside the terminal lines and inside the events, so both observations must be
+    /// terminal_text, or both event_outcome; otherwise the result is unknown. Only with `present`.
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssertionRun {
+    Left,
+    Right,
+    #[default]
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Expectation {
+    #[default]
+    Present,
+    Absent,
+}
+
+/// What an assertion looks for in one run.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Observation {
+    /// A terminal line contains this text.
+    TerminalText { text: String },
+    /// The program exited with this code.
+    ExitCode { code: i64 },
+    /// The exit reason (for example `exited`, `timeout`) equals this.
+    ExitReason { reason: String },
+    /// A watched file whose path contains this text changed (optionally: `created`, `modified` or `deleted`).
+    FileChange {
+        path_contains: String,
+        #[serde(default)]
+        change: Option<String>,
+    },
+    /// A scripted event had this outcome (for example `dispatched`).
+    EventOutcome { outcome: String },
+    /// An HTTP request (needs that run's network recording) whose operation contains this text.
+    HttpRequest {
+        #[serde(default)]
+        method: Option<String>,
+        path_contains: String,
+        /// A status the operation answered with.
+        #[serde(default)]
+        status: Option<u16>,
+    },
+    /// A WebSocket connection (needs that run's network recording) whose URL contains this text.
+    #[serde(rename = "websocket")]
+    WebSocket { url_contains: String },
 }
 
 /// A bare evidence id or the inline evidence object, as `resolve_evidence_input` reads it.
@@ -483,15 +568,26 @@ struct Dimension {
 
 fn runtime_captures_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CompareParams = parse_params(params)?;
+    validate_assertions(&p.assertions)?;
     let l = resolve_evidence_input(ctx, &p.left, &["runtime_walkthrough_record"])?;
     let r = resolve_evidence_input(ctx, &p.right, &["runtime_walkthrough_record"])?;
+    let ln = p.left_network.as_ref().map(|v| resolve_evidence_input(ctx, v, &["web_recording_show"])).transpose()?;
+    let rn = p.right_network.as_ref().map(|v| resolve_evidence_input(ctx, v, &["web_recording_show"])).transpose()?;
+    let lnet = ln.as_ref().map(|e| NetOps::from_recording(&e.result));
+    let rnet = rn.as_ref().map(|e| NetOps::from_recording(&e.result));
 
-    let dims = vec![
+    let mut dims = vec![
         compare_terminal(&l.result, &r.result),
         compare_exit(&l.result, &r.result),
         compare_events(&l.result, &r.result),
         compare_filesystem(&l.result, &r.result),
     ];
+    // The network dimensions appear only when the caller supplied a recording, so a comparison
+    // without one reads exactly as it always did.
+    if p.left_network.is_some() || p.right_network.is_some() {
+        dims.push(compare_net("http", lnet.as_ref(), rnet.as_ref(), false));
+        dims.push(compare_net("websocket", lnet.as_ref(), rnet.as_ref(), true));
+    }
 
     // Overall precedence: changed/added/removed, then unknown, then unchanged.
     let overall = if dims.iter().any(|d| matches!(d.status, "changed" | "added" | "removed")) {
@@ -502,25 +598,316 @@ fn runtime_captures_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
         "unchanged"
     };
     let changed: Vec<&str> = dims.iter().filter(|d| d.status != "unchanged").map(|d| d.dimension).collect();
+    let names: Vec<&str> = dims.iter().map(|d| d.dimension).collect();
 
-    let summary = if overall == "unchanged" {
-        "The two runs match across terminal, exit, events and filesystem.".to_string()
+    let mut summary = if overall == "unchanged" {
+        format!("The two runs match across {}.", join_names(&names))
     } else {
         format!("Runs differ ({overall}): {}.", changed.join(", "))
     };
 
-    let b = EvidenceBuilder::new(
+    let mut result = json!({"overall": overall, "dimensions": dims, "changed_dimensions": changed});
+    if !p.assertions.is_empty() {
+        let a = evaluate_assertions(&p.assertions, &l.result, &r.result, lnet.as_ref(), rnet.as_ref());
+        summary.push_str(&format!(
+            " Assertions: {} passed, {} failed, {} unknown.",
+            a["passed"].as_u64().unwrap_or(0),
+            a["failed"].as_u64().unwrap_or(0),
+            a["unknown"].as_u64().unwrap_or(0)
+        ));
+        result["assertions"] = a;
+    }
+
+    let mut b = EvidenceBuilder::new(
         "runtime_captures_compare",
         Subject { kind: "capture-pair".into(), sha256: None, name: Some("two captures".into()) },
         Environment::builtin(ctx.session.clean_room()),
     )
-    .params(json!({"left": l.id, "right": r.id}))
-    .result(json!({"overall": overall, "dimensions": dims, "changed_dimensions": changed}))
+    .params(json!({
+        "left": l.id, "right": r.id,
+        "left_network": ln.as_ref().map(|e| e.id.clone()), "right_network": rn.as_ref().map(|e| e.id.clone()),
+        "assertion_count": p.assertions.len(),
+    }))
+    .result(result)
     .summary(summary)
     .confidence(Confidence::Derived)
     .link(l.id.clone())
     .link(r.id.clone());
+    for e in [&ln, &rn].into_iter().flatten() {
+        b = b.link(e.id.clone());
+    }
+    if !p.assertions.is_empty() {
+        b = b.limitation(Limitation::new(
+            "no_timing_assertions",
+            "Assertions say what was seen and, inside the terminal lines or the events, what came before what. They cannot say how long anything took.",
+        ));
+    }
+    if p.left_network.is_some() || p.right_network.is_some() {
+        b = b.limitation(Limitation::new(
+            "network_from_recordings",
+            "A run's capture holds no network data. HTTP and WebSocket traffic comes from the recordings you pass, so it is only as complete as they are; a recording shows what happened once.",
+        ));
+    }
     Ok(ToolOutput::evidence(b.build()?))
+}
+
+fn join_names(names: &[&str]) -> String {
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((last, _)) => (*last).to_string(),
+        None => String::new(),
+    }
+}
+
+// ---- network dimensions
+
+/// One operation of a network recording: `METHOD scheme://host/template`, its statuses and count.
+#[derive(Debug, Clone)]
+struct NetOp {
+    method: String,
+    url: String,
+    websocket: bool,
+    statuses: std::collections::BTreeSet<u64>,
+    count: u64,
+}
+
+impl NetOp {
+    fn key(&self) -> String {
+        format!("{} {}", self.method, self.url)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct NetOps(Vec<NetOp>);
+
+impl NetOps {
+    /// The operations of a web_recording_show result (its `api_surface`, which covers every entry
+    /// whatever page of entries was asked for).
+    fn from_recording(result: &Value) -> NetOps {
+        let ops = result.get("api_surface").and_then(Value::as_array).into_iter().flatten().filter_map(|o| {
+            let operation = o.get("operation")?.as_str()?;
+            let (method, url) = operation.split_once(' ')?;
+            let scheme = url.split("://").next().unwrap_or("").to_ascii_lowercase();
+            Some(NetOp {
+                method: method.to_ascii_uppercase(),
+                url: url.to_string(),
+                websocket: scheme == "ws" || scheme == "wss",
+                statuses: o.get("statuses").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default(),
+                count: o.get("count").and_then(Value::as_u64).unwrap_or(0),
+            })
+        });
+        NetOps(ops.collect())
+    }
+
+    fn of(&self, websocket: bool) -> impl Iterator<Item = &NetOp> {
+        self.0.iter().filter(move |o| o.websocket == websocket)
+    }
+}
+
+fn compare_net(dimension: &'static str, l: Option<&NetOps>, r: Option<&NetOps>, websocket: bool) -> Dimension {
+    let (Some(l), Some(r)) = (l, r) else {
+        return Dimension { dimension, status: "unknown", detail: json!({"reason": "both runs need a network recording to compare traffic"}) };
+    };
+    const MAX: usize = 200;
+    let index = |n: &NetOps| -> std::collections::BTreeMap<String, NetOp> { n.of(websocket).map(|o| (o.key(), o.clone())).collect() };
+    let (li, ri) = (index(l), index(r));
+    let only_left: Vec<&String> = li.keys().filter(|k| !ri.contains_key(*k)).collect();
+    let only_right: Vec<&String> = ri.keys().filter(|k| !li.contains_key(*k)).collect();
+    let mut status_changes = Vec::new();
+    let mut count_differs = 0usize;
+    for (k, a) in &li {
+        let Some(b) = ri.get(k) else { continue };
+        // A WebSocket always answers 101, so its statuses say nothing worth comparing.
+        if !websocket && a.statuses != b.statuses {
+            status_changes.push(json!({"operation": k, "left": a.statuses, "right": b.statuses}));
+        }
+        if a.count != b.count {
+            count_differs += 1;
+        }
+    }
+    // Different request counts alone are normal between two runs; they are reported, not judged.
+    let status = if only_left.is_empty() && only_right.is_empty() && status_changes.is_empty() { "unchanged" } else { "changed" };
+    Dimension {
+        dimension,
+        status,
+        detail: json!({
+            "left_operations": li.len(), "right_operations": ri.len(),
+            "only_left": only_left.iter().take(MAX).collect::<Vec<_>>(),
+            "only_right": only_right.iter().take(MAX).collect::<Vec<_>>(),
+            "status_changes": status_changes.iter().take(MAX).collect::<Vec<_>>(),
+            "operations_with_different_counts": count_differs,
+            "complete": only_left.len() <= MAX && only_right.len() <= MAX && status_changes.len() <= MAX,
+        }),
+    }
+}
+
+// ---- trace assertions
+
+const MAX_ASSERTIONS: usize = 200;
+
+fn validate_assertions(list: &[TraceAssertion]) -> Result<(), ToolError> {
+    if list.len() > MAX_ASSERTIONS {
+        return Err(ToolError::invalid(format!("assertions: at most {MAX_ASSERTIONS}, got {}", list.len())));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for (i, a) in list.iter().enumerate() {
+        if let Some(id) = &a.id
+            && (id.is_empty() || !ids.insert(id.as_str()))
+        {
+            return Err(ToolError::invalid(format!("assertions[{i}]: ids must be non-empty and unique")));
+        }
+        let empty = match &a.observe {
+            Observation::TerminalText { text } => text.is_empty(),
+            Observation::FileChange { path_contains, .. } | Observation::HttpRequest { path_contains, .. } => path_contains.is_empty(),
+            Observation::EventOutcome { outcome } => outcome.is_empty(),
+            Observation::ExitReason { reason } => reason.is_empty(),
+            Observation::WebSocket { url_contains } => url_contains.is_empty(),
+            Observation::ExitCode { .. } => false,
+        };
+        if empty {
+            return Err(ToolError::invalid(format!("assertions[{i}]: the text to look for is empty")));
+        }
+        if let Some(after) = &a.after {
+            if a.expect == Expectation::Absent {
+                return Err(ToolError::invalid(format!("assertions[{i}]: `after` only makes sense with expect=present")));
+            }
+            if a.id.as_deref() == Some(after.as_str()) {
+                return Err(ToolError::invalid(format!("assertions[{i}]: `after` names the assertion itself")));
+            }
+            if !list.iter().any(|o| o.id.as_deref() == Some(after.as_str())) {
+                return Err(ToolError::invalid(format!("assertions[{i}]: `after` names {after:?}, which no assertion has as its id")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where an observation was seen in one run: `None` when the run did not observe that dimension at
+/// all, otherwise the positions of every match (a line, event or entry index; empty when not seen).
+fn positions(result: &Value, net: Option<&NetOps>, o: &Observation) -> Option<Vec<usize>> {
+    fn hits(v: Option<&Vec<Value>>, f: &dyn Fn(&Value) -> bool) -> Option<Vec<usize>> {
+        v.map(|a| a.iter().enumerate().filter(|(_, x)| f(x)).map(|(i, _)| i).collect())
+    }
+    let once = |seen: bool| if seen { vec![0] } else { Vec::new() };
+    match o {
+        Observation::TerminalText { text } => {
+            hits(result.pointer("/terminal/lines").and_then(Value::as_array), &|l| l.as_str().is_some_and(|l| l.contains(text.as_str())))
+        }
+        Observation::ExitCode { code } => result.pointer("/exit").filter(|e| e.is_object()).map(|e| once(e.get("code").and_then(Value::as_i64) == Some(*code))),
+        Observation::ExitReason { reason } => {
+            result.pointer("/exit").filter(|e| e.is_object()).map(|e| once(e.get("reason").and_then(Value::as_str) == Some(reason.as_str())))
+        }
+        Observation::FileChange { path_contains, change } => {
+            let fs = result.pointer("/filesystem").filter(|f| f.is_object())?;
+            hits(fs.get("effects").and_then(Value::as_array).or(Some(&Vec::new())), &|e| {
+                e.get("path").and_then(Value::as_str).is_some_and(|p| p.contains(path_contains.as_str()))
+                    && change.as_deref().is_none_or(|c| e.get("change").and_then(Value::as_str) == Some(c))
+            })
+        }
+        Observation::EventOutcome { outcome } => {
+            hits(result.pointer("/events").and_then(Value::as_array), &|e| e.get("outcome").and_then(Value::as_str) == Some(outcome.as_str()))
+        }
+        Observation::HttpRequest { method, path_contains, status } => net.map(|n| {
+            n.of(false)
+                .enumerate()
+                .filter(|(_, o)| {
+                    method.as_deref().is_none_or(|m| o.method.eq_ignore_ascii_case(m))
+                        && o.url.contains(path_contains.as_str())
+                        && status.is_none_or(|s| o.statuses.contains(&u64::from(s)))
+                })
+                .map(|(i, _)| i)
+                .collect()
+        }),
+        Observation::WebSocket { url_contains } => {
+            net.map(|n| n.of(true).enumerate().filter(|(_, o)| o.url.contains(url_contains.as_str())).map(|(i, _)| i).collect())
+        }
+    }
+}
+
+/// Only these observations have an order inside a run.
+fn stream(o: &Observation) -> Option<&'static str> {
+    match o {
+        Observation::TerminalText { .. } => Some("terminal"),
+        Observation::EventOutcome { .. } => Some("events"),
+        _ => None,
+    }
+}
+
+fn kind_name(o: &Observation) -> &'static str {
+    match o {
+        Observation::TerminalText { .. } => "terminal_text",
+        Observation::ExitCode { .. } => "exit_code",
+        Observation::ExitReason { .. } => "exit_reason",
+        Observation::FileChange { .. } => "file_change",
+        Observation::EventOutcome { .. } => "event_outcome",
+        Observation::HttpRequest { .. } => "http_request",
+        Observation::WebSocket { .. } => "websocket",
+    }
+}
+
+/// Judge every assertion against the run(s) it names. The result repeats ids and kinds, never the
+/// text a terminal line held.
+fn evaluate_assertions(list: &[TraceAssertion], left: &Value, right: &Value, lnet: Option<&NetOps>, rnet: Option<&NetOps>) -> Value {
+    let mut results = Vec::new();
+    for (i, a) in list.iter().enumerate() {
+        let sides: Vec<(&str, &Value, Option<&NetOps>)> = match a.run {
+            AssertionRun::Left => vec![("left", left, lnet)],
+            AssertionRun::Right => vec![("right", right, rnet)],
+            AssertionRun::Both => vec![("left", left, lnet), ("right", right, rnet)],
+        };
+        for (run, result, net) in sides {
+            let (status, reason, matches) = judge(a, list, result, net);
+            results.push(json!({
+                "assertion": a.id.clone().unwrap_or_else(|| format!("#{}", i + 1)),
+                "run": run,
+                "observe": kind_name(&a.observe),
+                "expect": if a.expect == Expectation::Present { "present" } else { "absent" },
+                "after": a.after,
+                "status": status,
+                "reason": reason,
+                "matches": matches,
+            }));
+        }
+    }
+    let count = |s: &str| results.iter().filter(|r| r["status"] == s).count();
+    let (passed, failed, unknown) = (count("pass"), count("fail"), count("unknown"));
+    let overall = if failed > 0 {
+        "failed"
+    } else if unknown > 0 {
+        "unknown"
+    } else {
+        "passed"
+    };
+    json!({"overall": overall, "total": results.len(), "passed": passed, "failed": failed, "unknown": unknown, "results": results})
+}
+
+fn judge(a: &TraceAssertion, all: &[TraceAssertion], result: &Value, net: Option<&NetOps>) -> (&'static str, Option<String>, usize) {
+    let Some(found) = positions(result, net, &a.observe) else {
+        return ("unknown", Some("this run did not observe that dimension".into()), 0);
+    };
+    let present = !found.is_empty();
+    if a.expect == Expectation::Absent {
+        return if present { ("fail", Some("it was seen".into()), found.len()) } else { ("pass", None, 0) };
+    }
+    if !present {
+        return ("fail", Some("it was not seen".into()), 0);
+    }
+    let Some(after) = &a.after else { return ("pass", None, found.len()) };
+    let Some(reference) = all.iter().find(|o| o.id.as_deref() == Some(after.as_str())) else {
+        return ("unknown", Some("the assertion it should follow was not found".into()), found.len());
+    };
+    match (stream(&a.observe), stream(&reference.observe)) {
+        (Some(x), Some(y)) if x == y => {}
+        _ => return ("unknown", Some("order is only known between two terminal_text observations or two event_outcome observations".into()), found.len()),
+    }
+    match positions(result, net, &reference.observe) {
+        None => ("unknown", Some("this run did not observe the earlier thing's dimension".into()), found.len()),
+        Some(first) => match first.iter().min() {
+            None => ("fail", Some("the earlier thing was not seen".into()), found.len()),
+            Some(start) if found.iter().any(|p| p > start) => ("pass", None, found.len()),
+            Some(_) => ("fail", Some("it was seen, but not after the earlier thing".into()), found.len()),
+        },
+    }
 }
 
 fn compare_terminal(l: &Value, r: &Value) -> Dimension {
@@ -627,6 +1014,170 @@ mod tests {
         assert_eq!(status(fx("deleted", "/w/a"), fx("deleted", "/w/a")), "unchanged");
         assert_eq!(status(fx("deleted", "/w/a"), fx("deleted", "/w/b")), "changed");
         assert_eq!(status(fx("unchanged", "/w/a"), json!([])), "unchanged");
+    }
+
+    fn recording(ops: &[(&str, &[u64], u64)]) -> super::NetOps {
+        let surface: Vec<Value> = ops.iter().map(|(op, st, n)| json!({"operation": op, "statuses": st, "count": n})).collect();
+        super::NetOps::from_recording(&json!({"api_surface": surface}))
+    }
+
+    fn assertions(v: Value) -> Vec<super::TraceAssertion> {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn statuses(a: &Value) -> Vec<(String, String, String)> {
+        a["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["assertion"].as_str().unwrap().to_string(), r["run"].as_str().unwrap().to_string(), r["status"].as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn http_and_websocket_differences_are_found_from_recordings() {
+        let left =
+            recording(&[("GET https://a.test/api/items/{n}", &[200], 3), ("POST https://a.test/api/login", &[200], 1), ("GET wss://a.test/live", &[101], 1)]);
+        let right = recording(&[
+            ("GET https://a.test/api/items/{n}", &[200], 9),
+            ("POST https://a.test/api/login", &[401], 1),
+            ("GET https://a.test/api/new", &[200], 1),
+        ]);
+        let http = super::compare_net("http", Some(&left), Some(&right), false);
+        assert_eq!(http.status, "changed");
+        assert_eq!(http.detail["only_right"], json!(["GET https://a.test/api/new"]));
+        assert_eq!(http.detail["only_left"], json!([]));
+        assert_eq!(http.detail["status_changes"][0]["operation"], "POST https://a.test/api/login");
+        // A different count alone is reported but is not a change.
+        let counts_only = recording(&[("GET https://a.test/api/items/{n}", &[200], 30)]);
+        let same = super::compare_net("http", Some(&left_http_only(&left)), Some(&counts_only), false);
+        assert_eq!(same.status, "unchanged");
+        assert_eq!(same.detail["operations_with_different_counts"], 1);
+        // The socket that only the first run opened.
+        let ws = super::compare_net("websocket", Some(&left), Some(&right), true);
+        assert_eq!(ws.status, "changed");
+        assert_eq!(ws.detail["only_left"], json!(["GET wss://a.test/live"]));
+        // Without a recording for each run the traffic is unknown, never "unchanged".
+        assert_eq!(super::compare_net("http", Some(&left), None, false).status, "unknown");
+    }
+
+    fn left_http_only(n: &super::NetOps) -> super::NetOps {
+        super::NetOps(n.0.iter().filter(|o| o.url.contains("items")).cloned().collect())
+    }
+
+    #[test]
+    fn assertions_pass_fail_or_stay_unknown_per_run() {
+        let left = json!({"terminal": {"lines": ["booting", "ready", "saved game"]}, "exit": {"code": 0, "reason": "exited"}});
+        let right = json!({"terminal": {"lines": ["booting", "error: no disk"]}, "exit": {"code": 3, "reason": "exited"}});
+        let list = assertions(json!([
+            {"id": "ready", "observe": {"kind": "terminal_text", "text": "ready"}},
+            {"id": "clean", "observe": {"kind": "exit_code", "code": 0}},
+            {"id": "noerr", "expect": "absent", "observe": {"kind": "terminal_text", "text": "error"}},
+            {"id": "files", "observe": {"kind": "file_change", "path_contains": "save"}}
+        ]));
+        let a = super::evaluate_assertions(&list, &left, &right, None, None);
+        let got = statuses(&a);
+        let status = |id: &str, run: &str| got.iter().find(|(i, r, _)| i == id && r == run).unwrap().2.clone();
+        assert_eq!((status("ready", "left"), status("ready", "right")), ("pass".into(), "fail".into()));
+        assert_eq!((status("clean", "left"), status("clean", "right")), ("pass".into(), "fail".into()));
+        assert_eq!((status("noerr", "left"), status("noerr", "right")), ("pass".into(), "fail".into()));
+        // Neither run watched files: that is not a failure.
+        assert_eq!((status("files", "left"), status("files", "right")), ("unknown".into(), "unknown".into()));
+        assert_eq!(a["overall"], "failed");
+        assert_eq!(a["passed"].as_u64().unwrap() + a["failed"].as_u64().unwrap() + a["unknown"].as_u64().unwrap(), a["total"].as_u64().unwrap());
+        // A check on one run leaves the other out.
+        let one = assertions(json!([{"run": "right", "observe": {"kind": "exit_code", "code": 3}}]));
+        let r = super::evaluate_assertions(&one, &left, &right, None, None);
+        assert_eq!(r["total"], 1);
+        assert_eq!(r["overall"], "passed");
+        // The assertion text never comes back in the result.
+        assert!(!a.to_string().contains("no disk") && !a.to_string().contains("saved game"));
+    }
+
+    #[test]
+    fn assertions_can_require_one_thing_after_another() {
+        let ordered = json!({"terminal": {"lines": ["login ok", "load level", "level done"]}, "events": [{"outcome": "dispatched"}]});
+        let swapped = json!({"terminal": {"lines": ["level done", "login ok"]}});
+        let list = assertions(json!([
+            {"id": "login", "observe": {"kind": "terminal_text", "text": "login ok"}},
+            {"id": "done", "after": "login", "observe": {"kind": "terminal_text", "text": "level done"}},
+            {"id": "mixed", "after": "login", "observe": {"kind": "event_outcome", "outcome": "dispatched"}}
+        ]));
+        let a = super::evaluate_assertions(&list, &ordered, &swapped, None, None);
+        let got = statuses(&a);
+        let status = |id: &str, run: &str| got.iter().find(|(i, r, _)| i == id && r == run).unwrap().2.clone();
+        assert_eq!(status("done", "left"), "pass");
+        assert_eq!(status("done", "right"), "fail");
+        // Order between a terminal line and an event is not known.
+        assert_eq!(status("mixed", "left"), "unknown");
+    }
+
+    #[test]
+    fn http_assertions_use_the_runs_recordings() {
+        let net = recording(&[("POST https://a.test/api/login", &[200], 1), ("GET wss://a.test/live", &[101], 1)]);
+        let list = assertions(json!([
+            {"run": "left", "observe": {"kind": "http_request", "method": "post", "path_contains": "/api/login", "status": 200}},
+            {"run": "left", "observe": {"kind": "http_request", "path_contains": "/api/login", "status": 500}},
+            {"run": "left", "observe": {"kind": "websocket", "url_contains": "/live"}},
+            {"run": "right", "observe": {"kind": "websocket", "url_contains": "/live"}}
+        ]));
+        let a = super::evaluate_assertions(&list, &json!({}), &json!({}), Some(&net), None);
+        let s: Vec<String> = statuses(&a).into_iter().map(|t| t.2).collect();
+        assert_eq!(s, ["pass", "fail", "pass", "unknown"]);
+    }
+
+    #[test]
+    fn bad_assertions_are_refused() {
+        let bad = |v: Value| super::validate_assertions(&assertions(v)).unwrap_err().code;
+        use craft_anything_evidence::ErrorCode::BadInput;
+        let t = json!({"kind": "terminal_text", "text": "x"});
+        assert_eq!(bad(json!([{"id": "a", "after": "nope", "observe": t}])), BadInput);
+        assert_eq!(bad(json!([{"id": "a", "observe": t}, {"id": "a", "observe": t}])), BadInput);
+        assert_eq!(bad(json!([{"id": "a", "after": "a", "observe": t}])), BadInput);
+        assert_eq!(bad(json!([{"id": "a", "observe": t}, {"after": "a", "expect": "absent", "observe": t}])), BadInput);
+        assert_eq!(bad(json!([{"observe": {"kind": "terminal_text", "text": ""}}])), BadInput);
+        assert!(serde_json::from_value::<Vec<super::TraceAssertion>>(json!([{"observe": {"kind": "nonsense"}}])).is_err());
+    }
+
+    #[test]
+    fn compare_through_the_engine_adds_network_and_assertions_only_when_asked() {
+        use craft_anything_evidence::{Environment, EvidenceBuilder, Subject};
+        let e = Engine::new(crate::testing::session());
+        let ev = |op: &str, result: Value| {
+            let b = EvidenceBuilder::new(op, Subject { kind: "capture".into(), sha256: None, name: None }, Environment::builtin(false)).result(result);
+            serde_json::to_value(b.build().unwrap()).unwrap()
+        };
+        let run = |lines: &[&str]| {
+            ev(
+                "runtime_walkthrough_record",
+                json!({"terminal": {"lines": lines}, "exit": {"code": 0, "reason": "exited"}, "events": [], "filesystem": {"effects": []}}),
+            )
+        };
+        let rec = |ops: Value| ev("web_recording_show", json!({"api_surface": ops}));
+        let (a, b) = (run(&["hi"]), run(&["hi"]));
+        let plain = e.call("runtime_captures_compare", json!({"left": a, "right": b}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        assert_eq!(plain["result"]["overall"], "unchanged");
+        assert!(plain["result"].get("assertions").is_none());
+        assert_eq!(plain["result"]["dimensions"].as_array().unwrap().len(), 4);
+        let full = e
+            .call(
+                "runtime_captures_compare",
+                json!({
+                    "left": a, "right": b,
+                    "left_network": rec(json!([{"operation": "GET https://a.test/x", "statuses": [200], "count": 1}])),
+                    "right_network": rec(json!([])),
+                    "assertions": [{"observe": {"kind": "terminal_text", "text": "hi"}}]
+                }),
+                CallOptions::new(Caller::Cli),
+            )
+            .unwrap()
+            .to_json();
+        assert_eq!(full["result"]["overall"], "changed");
+        assert!(full["result"]["changed_dimensions"].as_array().unwrap().iter().any(|d| d == "http"));
+        assert_eq!(full["result"]["assertions"]["overall"], "passed");
+        // A recording that is not a web_recording_show record is refused.
+        let wrong = e.call("runtime_captures_compare", json!({"left": a, "right": b, "left_network": a, "right_network": a}), CallOptions::new(Caller::Cli));
+        assert!(wrong.is_err());
     }
 
     #[test]

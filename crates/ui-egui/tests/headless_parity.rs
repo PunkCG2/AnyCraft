@@ -175,6 +175,8 @@ const ACTIONS: &[Action] = &[
     a("Palette › Extract UEFI files", "write a BIOS image's files and sections to a folder", Tool(&["firmware_uefi_files_extract"])),
     a("Palette › UEFI variables", "list the variables stored in a BIOS image", Tool(&["firmware_uefi_variables_list"])),
     a("Palette › NTFS change journal", "list the records of a saved change journal", Tool(&["formats_ntfs_journal_list"])),
+    a("Palette › Release exposure audit", "check a shipped app for source maps, secrets, build paths and debug switches", Tool(&["app_release_exposure_audit"])),
+    a("Palette › Coded and observed endpoints", "match the endpoints an app's code names with the requests a recording saw", Tool(&["web_endpoints_compare"])),
     a("stop",                "stop answering and cancel running work",         UiOnly("cancelling belongs to the caller: Ctrl-C in the CLI, notifications/cancelled over MCP")),
     a("load_rail",           "fill a workbench list",                          UiOnly("a view; each list is a tool call by id")),
     a("load_view",           "fill a workbench view",                          UiOnly("a view; each view is a tool call by id")),

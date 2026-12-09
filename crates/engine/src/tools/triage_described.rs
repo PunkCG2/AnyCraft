@@ -8,7 +8,7 @@
 //! know them).
 
 use crate::target::{Target, TargetKind};
-use craft_anything_formats::{beam, catalog, devicetree, firmware, ips, labview, lnk, media, packed, usn, v8cache, zip};
+use craft_anything_formats::{beam, catalog, devicetree, esp_nvs, firmware, ips, labview, lnk, media, packed, usn, v8cache, zip};
 use serde_json::{Value, json};
 
 /// A finished description of one file.
@@ -34,7 +34,7 @@ pub fn described(t: &Target) -> Option<Described> {
         TargetKind::Image => Some(image(t)),
         TargetKind::ColorProfile => color_profile(t),
         TargetKind::Catalog => catalog_file(t),
-        TargetKind::Firmware => firmware_image(t),
+        TargetKind::Firmware => firmware_image(t).or_else(|| esp32_flash(t)),
         TargetKind::Directory => oci_layout_dir(t),
         _ => None,
     }
@@ -165,6 +165,46 @@ fn firmware_image(t: &Target) -> Option<Described> {
             step("native_bytes_show", "look at the raw bytes of one region"),
         ],
         facts: json!({"format": if amd { "amd-uefi-bios" } else { "uefi-bios" }, "platform_firmware": f}),
+    })
+}
+
+/// An ESP32 NVS partition, or a flash dump whose partition table (at 0x8000) lists one.
+fn esp32_flash(t: &Target) -> Option<Described> {
+    let (n, b) = (&t.name, &t.bytes[..]);
+    let path = t.path.display().to_string();
+    if esp_nvs::looks_like_partition(b) {
+        let pages = b.len() / esp_nvs::PAGE_SIZE;
+        return Some(one(
+            format!(
+                "{n} is an ESP32 NVS partition (non-volatile storage): the key-value settings an ESP-IDF device keeps in flash, {pages} pages of 4096 bytes."
+            ),
+            vec!["core", "formats"],
+            "firmware_esp_nvs_show",
+            &path,
+            "list its namespaces and values (secrets hidden unless asked)",
+            json!({"format": "esp32-nvs", "pages": pages}),
+        ));
+    }
+    let table = esp_nvs::partition_table(b);
+    let nvs: Vec<&esp_nvs::PartitionEntry> = table.iter().filter(|e| e.is_nvs()).collect();
+    if table.is_empty() || !table.iter().any(|e| e.kind <= 1) {
+        return None;
+    }
+    let mut plain = format!("{n} looks like an ESP32 flash dump: it has a partition table at 0x8000 listing {} partition(s)", table.len());
+    if nvs.is_empty() {
+        plain.push_str(", none of them NVS storage.");
+    } else {
+        let at = nvs.iter().map(|e| format!("{:#x}", e.offset)).collect::<Vec<_>>().join(", ");
+        plain.push_str(&format!(", including {} NVS partition(s) (the device's stored settings) at {at}.", nvs.len()));
+    }
+    let mut steps =
+        vec![json!({"tool": "firmware_esp_nvs_show", "args": {"path": path}, "why": "list the NVS partitions, then decode one with partition_offset"})];
+    steps.push(step("firmware_regions_list", "find the bootloader, app image and filesystems in the dump"));
+    Some(Described {
+        plain,
+        toolsets: vec!["core", "formats"],
+        steps,
+        facts: json!({"format": "esp32-flash", "partitions": table.iter().map(|e| json!({"label": e.label, "type": e.kind_name(), "subtype": e.subtype_name(), "offset": e.offset, "bytes": e.size})).collect::<Vec<_>>()}),
     })
 }
 
@@ -300,6 +340,11 @@ fn by_content(t: &Target) -> Option<Described> {
             json!({"format": "beam", "module": module}),
         ));
     }
+    if matches!(t.kind, TargetKind::Text | TargetKind::Unknown)
+        && let Some(d) = esp32_flash(t)
+    {
+        return Some(d);
+    }
     if let Some(reader) = packed::detect(b) {
         return Some(one(
             format!("{n} is {} with files packed inside.", with_article(reader.title())),
@@ -399,6 +444,18 @@ mod tests {
         std::fs::write(dir.path().join("index.json"), b"{}").unwrap();
         let t = Target::load(dir.path()).unwrap();
         assert_eq!(described(&t).map(|d| d.facts["format"].as_str().unwrap_or_default().to_string()).as_deref(), Some("oci-image-layout"));
+    }
+
+    #[test]
+    fn esp32_nvs_partitions_and_flash_dumps_are_named() {
+        let mut b = tk::esp_nvs::Builder::new(2);
+        b.namespace("app", 1);
+        b.int(1, "boots", 0x04, 3);
+        let nvs = b.finish();
+        assert_eq!(kind_of("nvs.bin", nvs.clone()).as_deref(), Some("esp32-nvs"));
+        let dump = tk::esp_nvs::flash_dump(&nvs);
+        assert_eq!(kind_of("flash.bin", dump).as_deref(), Some("esp32-flash"));
+        assert!(kind_of("blank.bin", vec![0xFF; 3 * 4096]).is_none());
     }
 
     #[test]

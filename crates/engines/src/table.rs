@@ -558,6 +558,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         install: Install::Guided { pins: JAVA_PINS, how: GHIDRA_SETUP, folder: crate::ghidra::get::JAVA_FOLDER },
     },
     manual("tshark", "Wireshark (tshark)", "Reading packet captures (a second opinion)", &["tshark"], &["tshark.exe"]),
+    manual("yara", "YARA", "Scanning files with rules you supply", &["yara"], &["yara64.exe", "yara.exe"]),
     manual("objdump", "objdump (GNU binutils or LLVM)", "Disassembly (a second opinion)", &["objdump", "llvm-objdump"], &["objdump.exe", "llvm-objdump.exe"]),
     ExternalEngine {
         id: "rizin",

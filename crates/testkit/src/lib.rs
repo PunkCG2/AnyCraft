@@ -16,6 +16,7 @@ pub mod apple;
 pub mod crypto;
 pub mod electron;
 pub mod elf_static;
+pub mod esp_nvs;
 pub mod firmware;
 pub mod flutter;
 pub mod formats;

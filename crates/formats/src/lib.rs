@@ -36,6 +36,7 @@ pub mod elf_static;
 #[cfg(test)]
 mod elf_static_tests;
 pub mod entropy_runs;
+pub mod esp_nvs;
 pub mod evm;
 pub mod firmware;
 pub mod fsread;

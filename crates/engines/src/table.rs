@@ -543,7 +543,7 @@ pub const ENGINES: &[ExternalEngine] = &[
     manual("lldb", "LLDB", "Debugging Apple apps", &["lldb"], &["lldb.exe"]),
     manual("mitmdump", "mitmproxy (mitmdump)", "Recording an app's network traffic", &["mitmdump"], &["mitmdump.exe"]),
     manual("binwalk", "Binwalk", "Firmware carving (a second opinion)", &["binwalk"], &["binwalk.exe"]),
-    manual("unblob", "Unblob", "Firmware unpacking (a second opinion)", &["unblob"], &[]),
+    manual("unblob", "Unblob", "Firmware unpacking (a second opinion)", &["unblob"], &["unblob.exe"]),
     manual("ilspy", "ILSpy command line (ilspycmd)", ".NET decompiling (a second opinion)", &["ilspycmd"], &["ilspycmd.exe"]),
     ExternalEngine {
         id: "java",

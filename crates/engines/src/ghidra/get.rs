@@ -191,14 +191,22 @@ pub fn locate_install(install_dir: Option<&Path>, store: &Path) -> Option<Ghidra
 /// [`locate_install`], but `look_around = false` keeps to what the settings and the managed
 /// store say: a test session doesn't look around the computer.
 pub fn locate_install_limited(install_dir: Option<&Path>, store: &Path, look_around: bool) -> Option<GhidraInstall> {
-    if let Some(dir) = install_dir {
+    locate_install_with(install_dir, store, look_around, crate::bundled_first(store))
+}
+
+/// [`locate_install_limited`] with `bundled` (see [`crate::bundled_first`]) given: when set, the
+/// Ghidra in the store wins over the folder set in Settings, which then only serves a store
+/// without one.
+fn locate_install_with(install_dir: Option<&Path>, store: &Path, look_around: bool, bundled: bool) -> Option<GhidraInstall> {
+    let in_store = || crate::in_managed(&store.join(ID), host_exes()).map(|l| install_of(l, GhidraSource::EngineStore));
+    let in_setting = || {
+        let dir = install_dir?;
         let found = if dir.is_file() { launcher_from_file(dir) } else { in_root_or_child(dir, launcher) };
-        if let Some(launcher) = found {
-            return Some(install_of(launcher, GhidraSource::UserFolder));
-        }
-    }
-    if let Some(launcher) = crate::in_managed(&store.join(ID), host_exes()) {
-        return Some(install_of(launcher, GhidraSource::EngineStore));
+        found.map(|l| install_of(l, GhidraSource::UserFolder))
+    };
+    let first = if bundled { in_store().or_else(in_setting) } else { in_setting().or_else(in_store) };
+    if first.is_some() {
+        return first;
     }
     if !look_around {
         return None;
@@ -277,13 +285,16 @@ pub fn headless(install_dir: Option<&Path>, store: &Path) -> Option<PathBuf> {
 /// Ghidra's headless launcher in the folder the person picked or the managed install only: what
 /// [`headless`] finds before it looks around the computer.
 pub fn headless_configured(install_dir: Option<&Path>, store: &Path) -> Option<PathBuf> {
-    if let Some(dir) = install_dir {
-        let found = if dir.is_file() { launcher_from_file(dir) } else { in_root_or_child(dir, launcher) };
-        if found.is_some() {
-            return found;
-        }
-    }
-    crate::in_managed(&store.join(ID), host_exes())
+    headless_configured_with(install_dir, store, crate::bundled_first(store))
+}
+
+fn headless_configured_with(install_dir: Option<&Path>, store: &Path, bundled: bool) -> Option<PathBuf> {
+    let in_store = || crate::in_managed(&store.join(ID), host_exes());
+    let in_setting = || {
+        let dir = install_dir?;
+        if dir.is_file() { launcher_from_file(dir) } else { in_root_or_child(dir, launcher) }
+    };
+    if bundled { in_store().or_else(in_setting) } else { in_setting().or_else(in_store) }
 }
 
 /// Longest start script read when following one to its Ghidra folder.
@@ -359,8 +370,16 @@ fn named_in_script(file: &Path) -> Option<Vec<PathBuf>> {
 /// legacy install, so a 12.1.4 beside a 12.2 keeps the managed Java it needs. `None` lets Ghidra
 /// look for its own.
 pub fn java_home(launcher: Option<&Path>, java_home: Option<&Path>, store: &Path) -> Option<PathBuf> {
+    java_home_with(launcher, java_home, store, crate::bundled_first(store))
+}
+
+/// [`java_home`] with `bundled` (see [`crate::bundled_first`]) given: when set, the managed Java
+/// wins over the one set in Settings, which then only serves a store without a fitting one.
+fn java_home_with(launcher: Option<&Path>, java_home: Option<&Path>, store: &Path, bundled: bool) -> Option<PathBuf> {
     let floor = java_floor(launcher.and_then(version_hint_of).as_ref());
-    java_home.filter(|p| p.is_dir()).map(Path::to_path_buf).or_else(|| managed_java(store, floor))
+    let set = || java_home.filter(|p| p.is_dir()).map(Path::to_path_buf);
+    let managed = || managed_java(store, floor);
+    if bundled { managed().or_else(set) } else { set().or_else(managed) }
 }
 
 /// The managed Java with the highest version that is at least `min`: the guided install
@@ -810,6 +829,35 @@ mod tests {
 
     fn same(a: Option<PathBuf>, b: &Path) -> bool {
         a.and_then(|a| std::fs::canonicalize(a).ok()) == std::fs::canonicalize(b).ok()
+    }
+
+    /// In a portable install the Ghidra and the Java in the store win over a folder and a Java set
+    /// outside it (a stale config.toml); anywhere else the setting wins; a store without them
+    /// still falls back to the setting.
+    #[test]
+    fn a_portable_stores_ghidra_and_java_beat_the_settings_but_only_when_they_exist() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("store");
+        let outside = ghidra_folder(&d.path().join("elsewhere/ghidra_12.2_PUBLIC"));
+        let outside_java = jdk(&d.path().join("elsewhere/jdk"), "25.0.1");
+        let none = d.path().join("empty-store");
+        for bundled in [false, true] {
+            let found = locate_install_with(Some(&d.path().join("elsewhere")), &none, false, bundled);
+            assert!(same(found.map(|i| i.launcher), &outside), "nothing in the store: the setting is used (bundled {bundled})");
+            assert!(same(headless_configured_with(Some(&d.path().join("elsewhere")), &none, bundled), &outside));
+            assert_eq!(java_home_with(None, Some(&outside_java), &none, bundled), Some(outside_java.clone()));
+        }
+        let inside = ghidra_folder(&store.join("ghidra/ghidra_12.2_PUBLIC"));
+        let inside_java = jdk(&store.join("jdk/jdk-25.0.5"), "25.0.5");
+        let set = Some(d.path().join("elsewhere"));
+        assert!(same(locate_install_with(set.as_deref(), &store, false, false).map(|i| i.launcher), &outside), "not portable: the person's folder wins");
+        assert!(same(headless_configured_with(set.as_deref(), &store, false), &outside));
+        assert_eq!(java_home_with(None, Some(&outside_java), &store, false), Some(outside_java.clone()));
+        let install = locate_install_with(set.as_deref(), &store, false, true).unwrap();
+        assert!(same(Some(install.launcher), &inside), "portable: the bundled Ghidra wins");
+        assert_eq!(install.source, GhidraSource::EngineStore);
+        assert!(same(headless_configured_with(set.as_deref(), &store, true), &inside));
+        assert_eq!(java_home_with(None, Some(&outside_java), &store, true), Some(inside_java), "portable: the bundled Java wins");
     }
 
     /// A Ghidra setting that names a file is run as Ghidra's headless launcher, so it has to be one.

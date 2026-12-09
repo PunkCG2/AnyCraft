@@ -96,7 +96,8 @@ pub fn not_found_help(id: &str, set: Option<&Path>, flatpak: bool) -> (String, S
     (reason, remediation)
 }
 
-/// Find an engine: user override, then the managed store (its [`ExternalEngine::store_folder`],
+/// Find an engine: user override (after the store in a portable install that bundles it, see
+/// [`bundled_first`]), then the managed store (its [`ExternalEngine::store_folder`],
 /// `<store>/<id>` unless a guided setup puts it elsewhere), then PATH,
 /// then its standard install folders, then a package manager's copy (Homebrew's Ghidra),
 /// then the folders where an unpacked copy is usually kept.
@@ -113,7 +114,49 @@ pub fn locate(id: &str, overrides: &dyn ToolPathLookup, store: &Path) -> Option<
 /// Find an engine where the settings or the managed store say only: what [`locate`] finds before
 /// it looks around the computer (PATH and standard install folders).
 pub fn locate_configured(id: &str, overrides: &dyn ToolPathLookup, store: &Path) -> Option<PathBuf> {
-    if let Some(p) = overrides.override_for(id).and_then(|p| in_path_setting(id, &p)) {
+    locate_configured_with(id, overrides, store, bundled_first(store))
+}
+
+/// Whether the engines bundled with a portable install must win over anything set or installed
+/// elsewhere: this program's folder holds `portable.txt` and `store` is that folder's
+/// `CraftAnythingData/engines`, the store a portable install ships its engines in. A store
+/// somewhere else (a setting, a test, a normal install) is `false`, so a path the person chose
+/// keeps winning there.
+pub fn bundled_first(store: &Path) -> bool {
+    bundled_first_in(std::env::current_exe().ok().as_deref().and_then(Path::parent), store)
+}
+
+/// [`bundled_first`] for the program folder `exe_dir`, so a test can name it.
+pub fn bundled_first_in(exe_dir: Option<&Path>, store: &Path) -> bool {
+    let Some(dir) = exe_dir else { return false };
+    if !dir.join("portable.txt").exists() {
+        return false;
+    }
+    let bundle = dir.join("CraftAnythingData").join("engines");
+    match (std::fs::canonicalize(&bundle), std::fs::canonicalize(store)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => bundle == store,
+    }
+}
+
+/// An engine's copy in the managed store only (no setting, no PATH).
+pub fn in_store(id: &str, store: &Path) -> Option<PathBuf> {
+    locate_configured_with(id, &Unset, store, false)
+}
+
+struct Unset;
+
+impl ToolPathLookup for Unset {
+    fn override_for(&self, _id: &str) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// [`locate_configured`] with `bundled` (see [`bundled_first`]) given: when set, the store is
+/// looked in before the path set in Settings, which then only serves an engine the store lacks.
+fn locate_configured_with(id: &str, overrides: &dyn ToolPathLookup, store: &Path, bundled: bool) -> Option<PathBuf> {
+    let set = || overrides.override_for(id).and_then(|p| in_path_setting(id, &p));
+    if !bundled && let Some(p) = set() {
         return Some(p);
     }
     let e = engine(id)?;
@@ -130,7 +173,7 @@ pub fn locate_configured(id: &str, overrides: &dyn ToolPathLookup, store: &Path)
             return Some(managed.join(name));
         }
     }
-    None
+    if bundled { set() } else { None }
 }
 
 /// The program a path set in Settings → Engines names: the file itself, or, for a folder (a
@@ -243,6 +286,51 @@ mod tests {
         fn override_for(&self, _: &str) -> Option<PathBuf> {
             None
         }
+    }
+
+    struct Override(PathBuf);
+    impl ToolPathLookup for Override {
+        fn override_for(&self, _: &str) -> Option<PathBuf> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn touch(p: &Path) -> PathBuf {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+        p.to_path_buf()
+    }
+
+    /// A portable install is a folder with `portable.txt` whose `CraftAnythingData/engines` is the
+    /// store; nothing else (another store, no marker) is bundled.
+    #[test]
+    fn only_the_store_of_a_portable_install_is_bundled() {
+        let d = tempfile::tempdir().unwrap();
+        let exe_dir = d.path().join("app");
+        let store = exe_dir.join("CraftAnythingData").join("engines");
+        std::fs::create_dir_all(&store).unwrap();
+        assert!(!bundled_first_in(Some(&exe_dir), &store), "no portable.txt");
+        touch(&exe_dir.join("portable.txt"));
+        assert!(bundled_first_in(Some(&exe_dir), &store));
+        assert!(!bundled_first_in(Some(&exe_dir), &d.path().join("other-store")), "a store somewhere else");
+        assert!(!bundled_first_in(None, &store));
+    }
+
+    /// The path set for an engine wins, except where the bundle holds the engine: then the bundle
+    /// does, and an engine the bundle lacks still comes from the setting.
+    #[test]
+    fn a_bundled_engine_beats_a_path_set_for_it_and_a_missing_one_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("store");
+        let java = if cfg!(windows) { "java.exe" } else { "java" };
+        let outside = touch(&d.path().join("tools/jdk/bin").join(java));
+        let overrides = Override(d.path().join("tools/jdk"));
+        let set = locate_configured_with("java", &overrides, &store, true);
+        assert_eq!(set, Some(outside.clone()), "the bundle has no Java: the setting serves");
+        let inside = touch(&store.join("jdk/jdk-25/bin").join(java));
+        assert_eq!(locate_configured_with("java", &overrides, &store, false), Some(outside), "not portable: the setting wins");
+        assert_eq!(locate_configured_with("java", &overrides, &store, true), Some(inside.clone()), "portable: the bundle wins");
+        assert_eq!(in_store("java", &store), Some(inside));
     }
 
     #[test]

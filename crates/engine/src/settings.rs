@@ -670,10 +670,16 @@ impl Settings {
     }
 
     /// The `java` in the Java folder set for Ghidra, unless a path is set for the Java runtime
-    /// itself: the other Java tools (Vineflower, JADX…) run on it too.
+    /// itself: the other Java tools (Vineflower, JADX…) run on it too. Not in a portable install
+    /// that bundles a Java: that one is used (see `craft_anything_engines::bundled_first`).
     pub fn java_set_for_ghidra(&self) -> Option<PathBuf> {
         use craft_anything_engines::ToolPathLookup;
         if self.engines.tools.override_for("java").is_some() {
+            return None;
+        }
+        // A portable install's own Java wins over one set outside it (`locate` finds it first).
+        let store = self.engine_store_dir();
+        if craft_anything_engines::bundled_first(&store) && craft_anything_engines::in_store("java", &store).is_some() {
             return None;
         }
         let home = self.engines.ghidra.java_home.as_deref()?;

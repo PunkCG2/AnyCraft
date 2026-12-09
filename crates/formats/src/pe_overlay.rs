@@ -83,6 +83,9 @@ pub fn guess_format(b: &[u8]) -> &'static str {
         "bzip2"
     } else if at(4, b"\xef\xbe\xad\xdeNullsoftInst") {
         "nsis"
+    } else if at(4, b"\x00\x02\x02\x00") {
+        // A signature table entry: length, revision 0x0200, type 2 (PKCS#7 signed data).
+        "win-certificate-table"
     } else if at(0, b"rDlPtS") {
         "inno-setup"
     } else if at(0, b"MZ") {

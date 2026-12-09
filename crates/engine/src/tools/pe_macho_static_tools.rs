@@ -82,6 +82,7 @@ fn native_pe_overlay_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let input = static_input::load(ctx, p.path.as_deref(), p.max_file_bytes)?;
     let r = pe_overlay::pe_overlay(&input.bytes).map_err(|e| refuse(e, "a PE file"))?;
     let summary = match (&r.overlay, &r.certificate_table) {
+        (Some(o), Some(c)) if o.size == c.size => format!("{} byte(s) after the image at {:#x}, all of them the signature table.", o.size, o.offset),
         (Some(o), Some(c)) => {
             format!("{} byte(s) after the image at {:#x}, starting like {}; {} of them are the signature table.", o.size, o.offset, o.format_guess, c.size)
         }

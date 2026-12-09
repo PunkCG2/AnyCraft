@@ -14,6 +14,7 @@
       gdb\               GDB with its Python                         copied from -MingwPath
       rtl433\            rtl_433                                     downloaded from GitHub (SHA-256 pinned)
       mitmdump\          mitmdump                                    downloaded from mitmproxy.org (SHA-256 pinned)
+      tshark\            tshark (no GUI)                             unpacked from wireshark.org's MSI (SHA-256 pinned)
       binwalk\           Binwalk 3                                   built with cargo from crates.io
       ilspy\             ilspycmd (needs a .NET runtime on the PC)   dotnet tool install
 
@@ -23,7 +24,7 @@
   folder can be moved or copied to another PC.
 
   Left out on purpose: browsers, Unity, Unreal, Godot (too big); Frida (Python package, needs Python);
-  Wireshark/tshark (no portable zip); LLDB (macOS only).
+  LLDB (macOS only).
 
 .EXAMPLE
   pwsh packaging\windows\portable\build-portable.ps1
@@ -181,6 +182,29 @@ try {
   finally { $za.Dispose() }
   Remove-Item $tmp -Force
 
+  # ---- tshark (official Wireshark MSI, unpacked with an administrative install: msiexec /a only
+  # copies files, it installs nothing and needs no admin rights; the MSI is Authenticode-signed by the
+  # Wireshark Foundation; pinned on first download, 2026-12-09). The GUI (Wireshark.exe, Qt and the
+  # media libraries only it loads) is left out. -----------------------------------------------------
+  Write-Host '==> tshark 5.0.0'
+  $msi = Join-Path ([IO.Path]::GetTempPath()) 'Wireshark-5.0.0-x64.msi'
+  Get-Pinned 'https://www.wireshark.org/download/win64/Wireshark-5.0.0-x64.msi' `
+    '5902804c0ef0e2333546456e16390e5af2611783789148fc2b5d29136b1419c3' $msi
+  $wsx = Join-Path ([IO.Path]::GetTempPath()) 'wireshark-msi-x'
+  if (Test-Path $wsx) { Remove-Item -Recurse -Force $wsx }
+  $p = Start-Process msiexec.exe -ArgumentList @('/a', "`"$msi`"", '/qn', "TARGETDIR=`"$wsx`"") -Wait -PassThru
+  if ($p.ExitCode -ne 0) { throw "msiexec /a failed with exit code $($p.ExitCode)" }
+  $ts = Join-Path $Engines 'tshark'
+  if (Test-Path $ts) { Remove-Item -Recurse -Force $ts }
+  Copy-Item -Recurse (Join-Path $wsx 'PFiles64\Wireshark') $ts
+  $gui = @('Wireshark.exe', 'Qt6*.dll', 'libuiqt_plugin.dll', 'd3dcompiler_47.dll', 'dxcompiler.dll', 'dxil.dll',
+    'opengl32sw.dll', 'WinSparkle.dll', 'avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll', 'swresample-*.dll',
+    'swscale-*.dll', '*.html', 'iconengines', 'imageformats', 'platforms', 'styles', 'translations',
+    'multimedia', 'networkinformation', 'tls', 'generic', "Wireshark User's Guide")
+  foreach ($g in $gui) { Get-ChildItem -Path $ts -Filter $g -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force }
+  Remove-Item -Recurse -Force $wsx, $msi
+  Invoke-Native 'tshark --version' { & (Join-Path $ts 'tshark.exe') --version | Select-Object -First 1 }
+
   # ---- binwalk 3 (Rust; no Windows release, built from crates.io) -------------------------------
   $bw = Join-Path $BinwalkRoot 'bin\binwalk.exe'
   if (-not (Test-Path $bw)) {
@@ -237,13 +261,14 @@ Engines bundled in CraftAnythingData\engines (each keeps its own licence inside 
   gdb         GDB (GPL-3.0) with Python, from MinGW-w64
   rtl433      rtl_433 (GPL-2.0)
   mitmdump    mitmproxy's mitmdump (MIT)
+  tshark      Wireshark's tshark and its command-line tools (GPL-2.0), without the GUI
   binwalk     Binwalk 3 (MIT); extraction of some formats still calls external unpackers (7z, unsquashfs...)
   ilspy       ilspycmd (MIT); needs a .NET 8+ runtime installed on the PC
   unblob      unblob Windows port (MIT) with 7-Zip, unar, lz4, zstd, lzop, upx, xz, simg2img, lzip and libmagic;
               ext2/3/4 and standard SquashFS go through 7-Zip; vendor SquashFS, partclone, EROFS and
               lzip recovery are not available on Windows
 
-Not bundled: a Chromium browser, Unity, Unreal, Godot, Frida, Wireshark (tshark) and LLDB (macOS only).
+Not bundled: a Chromium browser, Unity, Unreal, Godot, Frida, the Wireshark GUI and LLDB (macOS only).
 "@ | Set-Content (Join-Path $Out 'ENGINES.txt')
 
 # ---- check: the staged CLI, with no JAVA_HOME and no MinGW on PATH -------------------------------

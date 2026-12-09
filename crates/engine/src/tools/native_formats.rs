@@ -964,10 +964,12 @@ fn bun_runtime_version(bin: &craft_anything_formats::Binary, data: &[u8]) -> Opt
     if !bin.sections.iter().any(|s| s.name == ".bun" || s.name == "__bun") {
         return None;
     }
-    let at = craft_anything_formats::find_bytes(data, b"Bun v", usize::MAX)?;
-    let tail = data.get(at + 5..(at + 25).min(data.len()))?;
-    let n = tail.iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count();
-    (n >= 3).then(|| format!("Bun v{}", String::from_utf8_lossy(&tail[..n]).trim_end_matches('.')))
+    // "Bun v" also starts other text ("Bun versions"), so the first one followed by a version wins.
+    data.windows(5).enumerate().filter(|(_, w)| *w == b"Bun v").find_map(|(at, _)| {
+        let tail = data.get(at + 5..(at + 25).min(data.len()))?;
+        let n = tail.iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count();
+        (n >= 3 && tail[0].is_ascii_digit()).then(|| format!("Bun v{}", String::from_utf8_lossy(&tail[..n]).trim_end_matches('.')))
+    })
 }
 
 #[cfg(test)]

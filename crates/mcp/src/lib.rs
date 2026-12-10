@@ -10,6 +10,9 @@
 //! - Progress notifications are sent when the request has `_meta.progressToken`;
 //!   `notifications/cancelled` cancels a running call.
 //! - Resources: `evidence://<id>` and the investigation files (`investigation://brief`, …).
+//! - A call that fails with `engine_missing` for an engine Craft Anything can install asks the person
+//!   (elicitation) to install it, then retries once; `engines_install` always asks, and terms (adb) are
+//!   accepted only from that answer, never from the `accept_terms` argument.
 //! - Six guided prompts with argument completion.
 //! - Tools that run code or change a device ask the person through the client (`elicitation/create`)
 //!   when it offers that, else return `consent_required` (with the ways to approve) so the client's own
@@ -52,6 +55,7 @@ Only the Essentials toolset is listed at first: call list_toolsets and enable_to
 Keep the investigation memory current (core_brief_write, core_plan_update, core_hypothesis_record, core_finding_record with evidence ids, core_handoff_write at the end of each turn). \
 Cite evidence ids, separate observations from inferences, and record open questions as unknowns. \
 Tools that run code or change a device need the user's approval. \
+A tool that fails with engine_missing needs a helper program that can be installed: the person is asked and the call is retried, or install it yourself with engines_install (an engine id, or a profile from engines_profiles_list); the person always confirms an install, and only they can accept the terms of adb. \
 In Clean room (Deep mode off) only the tools that work from outside are listed: nothing inside a target is read, and a refused tool says how to turn Deep mode on.";
 
 /// Server options.
@@ -134,6 +138,22 @@ impl ServerOptions {
     }
 }
 
+/// Runs `engines_install` for the server. The default calls the engine's own tool; a test brings
+/// one that does not download.
+pub trait Installer: Send + Sync {
+    fn install(&self, engine: &Engine, args: Value, opts: CallOptions<'_>) -> Result<ToolOutput, ToolError>;
+}
+
+struct EngineInstaller;
+
+impl Installer for EngineInstaller {
+    fn install(&self, engine: &Engine, args: Value, opts: CallOptions<'_>) -> Result<ToolOutput, ToolError> {
+        engine.call(INSTALL_TOOL, args, opts)
+    }
+}
+
+const INSTALL_TOOL: &str = "engines_install";
+
 type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
 
 /// One server instance (one client connection).
@@ -152,6 +172,7 @@ pub struct Server {
     next_request: AtomicU64,
     /// Names on the tool list the client last saw, to tell it when the list changes.
     listing: Mutex<Option<Vec<String>>>,
+    installer: Arc<dyn Installer>,
 }
 
 /// How long the person has to answer an approval question put through the client.
@@ -181,8 +202,21 @@ pub fn serve_stdio(engine: Arc<Engine>, opts: ServerOptions) -> std::io::Result<
 
 /// Serve on any line reader / writer pair until the reader ends. In-flight calls are finished
 /// before this returns.
-pub fn serve<R: BufRead>(engine: Arc<Engine>, opts: ServerOptions, mut reader: R, writer: Box<dyn Write + Send>) -> std::io::Result<()> {
-    let server = Arc::new(Server::new(engine, opts, writer));
+pub fn serve<R: BufRead>(engine: Arc<Engine>, opts: ServerOptions, reader: R, writer: Box<dyn Write + Send>) -> std::io::Result<()> {
+    serve_with_installer(engine, opts, Arc::new(EngineInstaller), reader, writer)
+}
+
+/// [`serve`] with another way to run `engines_install`.
+pub fn serve_with_installer<R: BufRead>(
+    engine: Arc<Engine>,
+    opts: ServerOptions,
+    installer: Arc<dyn Installer>,
+    mut reader: R,
+    writer: Box<dyn Write + Send>,
+) -> std::io::Result<()> {
+    let mut server = Server::new(engine, opts, writer);
+    server.installer = installer;
+    let server = Arc::new(server);
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while let Some(incoming) = craft_mcp_server::read_message(&mut reader, MAX_REQUEST_BYTES)? {
         match incoming {
@@ -233,6 +267,7 @@ impl Server {
             pending: Mutex::new(HashMap::new()),
             next_request: AtomicU64::new(0),
             listing: Mutex::new(None),
+            installer: Arc::new(EngineInstaller),
         };
         server.sync_listing();
         server
@@ -262,10 +297,17 @@ impl Server {
     /// may run. `None` when the client did not offer elicitation. The answer is the person's:
     /// anything but an explicit accept is a no.
     fn elicit_consent(&self, name: &str, why: &str, token: &CancelToken) -> Result<Option<bool>, ToolError> {
-        if !self.elicitation.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
         let title = self.engine.registry().get(name).map(|s| s.title).unwrap_or(name);
+        Ok(self.elicit(&format!("Allow \"{title}\" ({name})? {why}"), token))
+    }
+
+    /// Put `message` to the person through the client. `None` when the client did not offer
+    /// elicitation; else whether they explicitly accepted (a decline, a cancel, a timeout and a
+    /// cancelled call are all no).
+    fn elicit(&self, message: &str, token: &CancelToken) -> Option<bool> {
+        if !self.elicitation.load(Ordering::SeqCst) {
+            return None;
+        }
         let key = format!("craft-anything-elicit-{}", self.next_request.fetch_add(1, Ordering::SeqCst));
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone(), tx);
@@ -274,7 +316,7 @@ impl Server {
             "id": key,
             "method": "elicitation/create",
             "params": {
-                "message": format!("Allow \"{title}\" ({name})? {why}"),
+                "message": message,
                 "requestedSchema": {"type": "object", "properties": {}},
             },
         }));
@@ -291,7 +333,7 @@ impl Server {
             }
         };
         self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
-        Ok(Some(answer.is_some_and(|v| v.pointer("/result/action").and_then(Value::as_str) == Some("accept"))))
+        Some(answer.is_some_and(|v| v.pointer("/result/action").and_then(Value::as_str) == Some("accept")))
     }
 
     /// The error for a consent-gated call that nobody can approve on this connection: names what
@@ -683,21 +725,138 @@ impl Server {
             send_to(&out, &json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params}));
         };
         let opts = |c: Consent| CallOptions::new(Caller::Mcp).with_consent(c).with_cancel(token.clone()).with_progress(&progress);
-        match self.engine.call(name, args.clone(), opts(consent)) {
+        if self.engine.registry().canonical(name) == Some(INSTALL_TOOL) {
+            return self.call_install(args, token, &opts);
+        }
+        let attempt = || match self.engine.call(name, args.clone(), opts(consent)) {
             // With an inbox, the person approves in the app instead of the call failing.
-            Err(e) if e.code == craft_anything_evidence::ErrorCode::ConsentRequired => match self.ask_consent(name, &e.message, token)? {
-                Some(true) => self.engine.call(name, args, opts(Consent::Granted)),
-                Some(false) => Err(ToolError::new(craft_anything_evidence::ErrorCode::ConsentRequired, "the person declined this action")
-                    .with_remediation("Continue without it, or explain why it's needed and ask again.")),
+            Err(e) if e.code == ErrorCode::ConsentRequired => match self.ask_consent(name, &e.message, token)? {
+                Some(true) => self.engine.call(name, args.clone(), opts(Consent::Granted)),
+                Some(false) => Err(declined()),
                 None => match self.elicit_consent(name, &e.message, token)? {
-                    Some(true) => self.engine.call(name, args, opts(Consent::Granted)),
-                    Some(false) => Err(ToolError::new(craft_anything_evidence::ErrorCode::ConsentRequired, "the person declined this action")
-                        .with_remediation("Continue without it, or explain why it's needed and ask again.")),
+                    Some(true) => self.engine.call(name, args.clone(), opts(Consent::Granted)),
+                    Some(false) => Err(declined()),
                     None => Err(Self::no_way_to_ask(e)),
                 },
             },
             r => r,
+        };
+        match attempt() {
+            // A helper program that Craft Anything can install is missing: offer it, then try once more.
+            Err(e) if e.code == ErrorCode::EngineMissing => match self.offer_install(&e, token, &opts)? {
+                Offer::Installed => attempt(),
+                Offer::Declined => Err(e),
+                Offer::Unavailable => Err(self.with_install_hint(e)),
+            },
+            r => r,
         }
+    }
+
+    /// The engine id a `engine_missing` error names, when Craft Anything can install it here.
+    fn installable_engine(&self, e: &ToolError) -> Option<craft_anything_engines::installer::EngineInfo> {
+        let id = e.details.as_ref()?.get("engine")?.as_str()?;
+        if self.restricted_refusal(INSTALL_TOOL).is_some() {
+            return None;
+        }
+        let store = self.engine.session().settings.engine_store_dir();
+        craft_anything_engines::installer::catalog(&store).engines.into_iter().find(|i| i.id == id && i.installable)
+    }
+
+    /// `e` with the ways to install the missing engine added to its remediation (a client that
+    /// cannot ask the person, or an engine that is not installable here, gets the plain error).
+    fn with_install_hint(&self, mut e: ToolError) -> ToolError {
+        let Some(info) = self.installable_engine(&e) else { return e };
+        let hint = format!(
+            "{} can be installed: call engines_install with engine \"{id}\" (the person is asked first), or run `craft-anything-cli engines install --engine {id}`. engines_profiles_list shows the groups (profiles) of engines.",
+            info.name,
+            id = info.id
+        );
+        e.remediation = Some(match e.remediation.take() {
+            Some(r) if !r.is_empty() => format!("{r} {hint}"),
+            _ => hint,
+        });
+        e
+    }
+
+    /// Ask the person to install the engine `e` names, and do it when they accept. Without
+    /// elicitation nothing is asked (`Unavailable`: the error gets the install hint).
+    fn offer_install<'p>(&self, e: &ToolError, token: &CancelToken, opts: &impl Fn(Consent) -> CallOptions<'p>) -> Result<Offer, ToolError> {
+        let Some(info) = self.installable_engine(e) else { return Ok(Offer::Declined) };
+        if !self.elicitation.load(Ordering::SeqCst) {
+            return Ok(Offer::Unavailable);
+        }
+        let message = format!("This tool needs {}. Install it now?{}", engine_text(&info), terms_text(info.terms.into_iter()));
+        if self.elicit(&message, token) != Some(true) {
+            return Ok(Offer::Declined);
+        }
+        // The accept covers the terms the message named, and only those.
+        self.installer.install(&self.engine, json!({"engine": info.id, "accept_terms": info.terms.is_some()}), opts(Consent::Granted))?;
+        Ok(Offer::Installed)
+    }
+
+    /// `engines_install` from the client: always confirmed with the person here, whatever the
+    /// arguments say. An engine's terms (adb) count as accepted only when the person accepts the
+    /// question that names them: a model cannot accept them for the person, so `accept_terms` in
+    /// the arguments is replaced by that answer.
+    fn call_install<'p>(&self, args: Value, token: &CancelToken, opts: &impl Fn(Consent) -> CallOptions<'p>) -> Result<ToolOutput, ToolError> {
+        use craft_anything_engines::installer::{self, Selection};
+        let strings = |k: &str| -> Vec<String> {
+            match args.get(k) {
+                Some(Value::String(s)) => vec![s.clone()],
+                Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let selection = Selection {
+            engines: strings("engine").into_iter().chain(strings("engines")).collect(),
+            profiles: strings("profile"),
+            all: args.get("all").and_then(Value::as_bool).unwrap_or(false),
+        };
+        // A selection that can't be read goes to the tool, which says why.
+        let (ids, terms) = match (installer::expand(&selection), installer::terms_needed(&selection)) {
+            (Ok(ids), Ok(terms)) => (ids, terms),
+            _ => (Vec::new(), Vec::new()),
+        };
+        let mut args = args;
+        let accept = |args: &mut Value, yes: bool| {
+            if let Some(m) = args.as_object_mut() {
+                m.insert("accept_terms".into(), json!(yes));
+            }
+        };
+        if terms.is_empty() && self.opts.allow_run {
+            accept(&mut args, false);
+            return self.installer.install(&self.engine, args, opts(Consent::Granted));
+        }
+        let store = self.engine.session().settings.engine_store_dir();
+        let catalog = installer::catalog(&store);
+        let infos: Vec<&installer::EngineInfo> = ids.iter().filter_map(|id| catalog.engines.iter().find(|i| i.id == *id)).filter(|i| !i.installed).collect();
+        let what = if infos.is_empty() { "the engines you asked for".to_string() } else { infos.iter().map(|i| engine_text(i)).collect::<Vec<_>>().join(", ") };
+        let question = format!("Download and install {what} into Craft Anything's engine folder?{}", terms_text(terms.iter().map(|(_, t)| *t)));
+        let refused = |why: &str| {
+            ToolError::new(ErrorCode::ConsentRequired, why.to_string()).with_remediation(
+                "Ask the person to install it themselves: `craft-anything-cli engines install --engine <id>` (add --accept-terms once they have read the terms), or in the Craft Anything app under Settings, Engines.",
+            )
+        };
+        if terms.is_empty() {
+            // Downloading software changes this computer: the same approval as other such tools.
+            match self.ask_consent(INSTALL_TOOL, &question, token)? {
+                Some(true) => {}
+                Some(false) => return Err(declined()),
+                None => match self.elicit(&format!("Allow \"Install an engine\" ({INSTALL_TOOL})? {question}"), token) {
+                    Some(true) => {}
+                    Some(false) => return Err(declined()),
+                    None => return Err(Self::no_way_to_ask(refused("Installing engines needs the person's OK, and this MCP client cannot ask them."))),
+                },
+            }
+            accept(&mut args, false);
+        } else {
+            match self.elicit(&question, token) {
+                Some(true) => accept(&mut args, true),
+                Some(false) => return Err(declined()),
+                None => return Err(refused("This install is under terms that only the person can accept, and this MCP client cannot ask them.")),
+            }
+        }
+        self.installer.install(&self.engine, args, opts(Consent::Granted))
     }
 
     /// Ask the person (through the session's inbox) to allow one consent-gated call. `None` when
@@ -938,6 +1097,35 @@ impl Server {
 
 const INVESTIGATION_FILES: &[(&str, &str)] =
     &[("brief", "Investigation brief"), ("plan", "Investigation plan"), ("hypotheses", "Hypotheses"), ("findings", "Findings"), ("handoff", "Handoff note")];
+
+/// What came of offering to install a missing engine.
+enum Offer {
+    Installed,
+    Declined,
+    /// The client cannot be asked.
+    Unavailable,
+}
+
+fn declined() -> ToolError {
+    ToolError::new(ErrorCode::ConsentRequired, "the person declined this action")
+        .with_remediation("Continue without it, or explain why it's needed and ask again.")
+}
+
+fn size_text(bytes: u64) -> String {
+    let mb = bytes.div_ceil(1024 * 1024);
+    if mb >= 1024 { format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0)) } else { format!("{mb} MB") }
+}
+
+fn engine_text(i: &craft_anything_engines::installer::EngineInfo) -> String {
+    format!("{} ({}, {})", i.name, size_text(i.download_bytes), i.licence.as_deref().unwrap_or("licence not stated"))
+}
+
+/// The sentence that names the terms engines are used under, and says that accepting installs under them.
+fn terms_text(terms: impl Iterator<Item = craft_anything_engines::recipes::Terms>) -> String {
+    let mut seen = BTreeSet::new();
+    let names: Vec<String> = terms.filter(|t| seen.insert(t.id)).map(|t| format!("{} ({})", t.name, t.url)).collect();
+    if names.is_empty() { String::new() } else { format!(" It is used under {}: accepting installs it under those terms.", names.join(" and ")) }
+}
 
 fn send_raw_to(out: &Writer, line: &str) {
     let mut w = out.lock().unwrap_or_else(PoisonError::into_inner);

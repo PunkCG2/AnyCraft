@@ -1575,6 +1575,7 @@ name = "craft-anything-mcp"
 version = "0.7.0"
 dependencies = [
  "craft-anything-engine",
+ "craft-anything-engines",
  "craft-anything-evidence",
  "craft-anything-platform",
  "craft-jsonrpc",

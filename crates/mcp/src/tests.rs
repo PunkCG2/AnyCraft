@@ -873,3 +873,4 @@ fn stdio_cancel_running_job_transcript() {
 }
 
 mod consent;
+mod install;

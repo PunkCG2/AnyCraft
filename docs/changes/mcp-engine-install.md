@@ -1,0 +1,5 @@
+# The MCP server offers to install a missing engine, and engines_install always asks
+
+What changed: when a tool over MCP fails because a helper program (YARA, tshark, GDB, adb...) is missing, a client that can ask questions now shows "Install it now?" with the download size and licence, installs it on a yes and runs the tool again. A client that cannot ask gets the error with the `engines_install` call and the `craft-anything-cli engines install --engine <id>` command that fix it. `engines_install` over MCP now needs the person's OK like other tools that change the computer (`--allow-run` still counts as that OK), and the terms of adb (Google's Android SDK terms) are only accepted by the person's own yes to the question that names them, never by `accept_terms` in the call. Progress of an install is sent to clients that ask for it, and cancelling the request stops the install.
+Why: an agent could not get a missing engine installed without the person leaving the chat, and a model must not accept terms for the person.
+How to change it back: nothing to change; install engines with the app or `craft-anything-cli engines install` as before.

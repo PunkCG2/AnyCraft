@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 craft-anything-evidence = { workspace = true }
 craft-anything-engine = { workspace = true }
+craft-anything-engines = { workspace = true }
 craft-anything-platform = { workspace = true }
 craft-jsonrpc = { workspace = true }
 craft-mcp-server = { workspace = true }

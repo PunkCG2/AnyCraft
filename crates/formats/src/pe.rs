@@ -614,6 +614,20 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
         }
     };
     b.image_base = h.image_base;
+    // The loader maps the headers (file start up to SizeOfHeaders) at the image base.
+    let header_len = u64::from(h.size_of_headers).min(data.len() as u64);
+    if header_len > 0 {
+        b.header_window = Some(crate::binary::Segment {
+            name: "headers".into(),
+            addr: h.image_base,
+            size: header_len,
+            file_offset: b.slice_offset,
+            file_size: header_len,
+            read: true,
+            write: false,
+            exec: false,
+        });
+    }
     b.entry = if h.entry_rva != 0 { h.image_va(u64::from(h.entry_rva)) } else { None };
     if h.entry_rva != 0 && b.entry.is_none() {
         b.warnings.push("the PE entry point exceeds the image address space".into());

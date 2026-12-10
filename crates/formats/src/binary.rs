@@ -247,6 +247,11 @@ pub struct Binary {
     pub slice_offset: u64,
     pub sections: Vec<Section>,
     pub segments: Vec<Segment>,
+    /// The file's own headers as mapped at the image base (PE: file offset 0 up to
+    /// `SizeOfHeaders`). Data reads (`read`, `va_to_offset`, `backed_len`) see it; it is not a
+    /// section or segment, so it is never code, never listed, and never counted by `is_mapped`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header_window: Option<Segment>,
     pub symbols: Vec<Symbol>,
     pub symbols_truncated: bool,
     pub imports: Vec<Import>,
@@ -300,6 +305,7 @@ impl Binary {
                 alloc: true,
             }],
             segments: Vec::new(),
+            header_window: None,
             symbols: Vec::new(),
             symbols_truncated: false,
             imports: Vec::new(),
@@ -342,9 +348,16 @@ impl Binary {
                 return off.checked_add(delta);
             }
         }
-        let seg = self.segment_at(va)?;
+        let Some(seg) = self.segment_at(va) else { return self.header_offset(va) };
         let delta = va - seg.addr;
         if delta < seg.file_size { seg.file_offset.checked_add(delta) } else { None }
+    }
+
+    /// File offset of `va` inside the header window, when it has one and `va` is in it.
+    fn header_offset(&self, va: u64) -> Option<u64> {
+        let w = self.header_window.as_ref()?;
+        let delta = va.checked_sub(w.addr).filter(|d| *d < w.file_size)?;
+        w.file_offset.checked_add(delta)
     }
 
     /// Absolute file offset → virtual address.
@@ -361,6 +374,11 @@ impl Binary {
             .iter()
             .find(|s| off >= s.file_offset && off - s.file_offset < s.file_size.min(s.size))
             .and_then(|s| s.addr.checked_add(off - s.file_offset))
+            .or_else(|| {
+                let w = self.header_window.as_ref()?;
+                let delta = off.checked_sub(w.file_offset).filter(|d| *d < w.file_size)?;
+                w.addr.checked_add(delta)
+            })
     }
 
     /// Up to `len` file-backed bytes at `va`, never crossing the end of its section or segment.
@@ -382,7 +400,11 @@ impl Binary {
                 return Some(s.file_size.min(s.size) - delta);
             }
         }
-        let seg = self.segment_at(va)?;
+        let Some(seg) = self.segment_at(va) else {
+            let w = self.header_window.as_ref()?;
+            let delta = va.checked_sub(w.addr).filter(|d| *d < w.file_size)?;
+            return Some(w.file_size - delta);
+        };
         let delta = va - seg.addr;
         if delta < seg.file_size { Some(seg.file_size.min(seg.size) - delta) } else { None }
     }

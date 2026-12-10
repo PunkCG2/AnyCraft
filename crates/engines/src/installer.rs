@@ -1188,7 +1188,9 @@ fn extract_msi(file: &Path, dest: &Path, cancel: Option<&Cancel>) -> Result<(), 
         ToolError::new(ErrorCode::NotSupported, "msiexec.exe is needed to unpack this installer package and is only on Windows.")
             .with_remediation("Install this engine by hand.")
     })?;
-    let mut p = Process::new(msiexec).arg("/a").arg(file).arg("/qn").arg(format!("TARGETDIR={}", dest.display())).timeout(Duration::from_secs(15 * 60));
+    // msiexec reads `TARGETDIR="C:\a b"` itself: the usual quoting of the whole argument
+    // ("TARGETDIR=C:\a b") makes it show its usage dialog and wait, so the value is quoted by hand.
+    let mut p = Process::new(msiexec).arg("/a").arg(file).arg("/qn").raw_arg(format!("TARGETDIR=\"{}\"", dest.display())).timeout(Duration::from_secs(15 * 60));
     if let Some(c) = cancel {
         p = p.cancel(c.clone());
     }

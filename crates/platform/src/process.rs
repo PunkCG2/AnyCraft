@@ -73,6 +73,8 @@ const MAX_LINE: usize = 16 * 1024 * 1024;
 pub struct Process {
     program: OsString,
     args: Vec<OsString>,
+    /// Windows only: text added to the command line exactly as given, after `args`.
+    raw_args: Vec<OsString>,
     env: Vec<(OsString, Option<OsString>)>,
     env_clear: bool,
     cwd: Option<PathBuf>,
@@ -146,6 +148,7 @@ impl Process {
         Process {
             program: program.as_ref().to_owned(),
             args: Vec::new(),
+            raw_args: Vec::new(),
             env: Vec::new(),
             env_clear: false,
             cwd: None,
@@ -175,6 +178,15 @@ impl Process {
         S: AsRef<OsStr>,
     {
         self.args.extend(args.into_iter().map(|a| a.as_ref().to_owned()));
+        self
+    }
+
+    /// Windows: add `a` to the command line exactly as written, with no quoting, after the
+    /// other arguments. For programs that parse their own command line, such as msiexec's
+    /// `PROPERTY="value with spaces"`, which the usual quoting of the whole argument breaks.
+    /// Ignored elsewhere, where there is no single command line.
+    pub fn raw_arg(mut self, a: impl AsRef<OsStr>) -> Self {
+        self.raw_args.push(a.as_ref().to_owned());
         self
     }
 
@@ -329,6 +341,13 @@ impl Process {
         let (program, lead) = crate::which::launch_target(&self.program);
         let mut wrap = CommandWrap::with_new(&program, |cmd| {
             cmd.args(&lead).args(&self.args);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                for a in &self.raw_args {
+                    cmd.raw_arg(a);
+                }
+            }
             if self.env_clear {
                 cmd.env_clear();
             } else {

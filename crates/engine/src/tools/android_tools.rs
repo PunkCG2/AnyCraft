@@ -1228,6 +1228,30 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         slice.len(),
         if slice.len() == 1 { "y" } else { "ies" }
     );
+    // The type and locale lists of a big app run to hundreds of rows each: they follow the same
+    // offset/limit as the entries, with totals beside them.
+    let list_limit = p.limit.clamp(1, 5000);
+    let locales_page: Vec<&String> = locales.iter().skip(p.offset).take(list_limit).collect();
+    let mut packages = serde_json::to_value(&table.packages).unwrap_or(Value::Null);
+    let mut lists_paged = locales.len() > locales_page.len();
+    for pkg_json in packages.as_array_mut().into_iter().flatten() {
+        let Some(fields) = pkg_json.as_object_mut() else { continue };
+        let keys: Vec<String> = fields.iter().filter(|(_, v)| v.as_array().is_some_and(|a| a.len() > list_limit)).map(|(k, _)| k.clone()).collect();
+        for k in keys {
+            if let Some(Value::Array(a)) = fields.get_mut(&k) {
+                let total = a.len();
+                *a = a.iter().skip(p.offset).take(list_limit).cloned().collect();
+                fields.insert(format!("{k}_total"), json!(total));
+                lists_paged = true;
+            }
+        }
+    }
+    if lists_paged {
+        lims.push(Limitation::new(
+            "lists_paged",
+            "Locale and per-package lists are listed one page at a time (offset, limit); locales_total and the *_total fields give the full counts.",
+        ));
+    }
     let b = ev(
         ctx,
         "android_resources_read",
@@ -1235,7 +1259,7 @@ fn android_resources_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         json!({"path": p.path, "with_strings": p.with_strings, "locale": p.locale, "only_locales": p.only_locales, "type_name": p.type_name, "xml_files": p.xml_files, "offset": p.offset, "limit": p.limit}),
     )
     .result(json!({
-            "packages": table.packages, "global_strings": table.global_strings, "locales": locales, "locales_not_found": not_found, "locales_unconfirmed": unconfirmed,
+            "packages": packages, "global_strings": table.global_strings, "locales_total": locales.len(), "locales": locales_page, "locales_not_found": not_found, "locales_unconfirmed": unconfirmed,
             "entries_total": table.entries.len(), "entries_matching": filtered.len(), "entries": slice,
             "strings": strings, "xml": xml,
         }))
@@ -1661,6 +1685,11 @@ mod tests {
         assert_eq!(some["result"]["strings"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["fr"]);
         assert_eq!(some["result"]["locales_not_found"], json!(["de"]));
         assert!(some["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "locales_not_found"));
+        // The locale list follows limit/offset, with its total beside it.
+        let paged = call(&e, "android_resources_read", json!({"path": path, "limit": 1}));
+        assert_eq!(paged["result"]["locales"].as_array().unwrap().len(), 1);
+        assert_eq!(paged["result"]["locales_total"], 2);
+        assert!(paged["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "lists_paged"));
         let arsc = craft_anything_testkit::temp_file("resources.arsc", &fx::resources_arsc());
         let a = call(&e, "android_resources_read", json!({"path": arsc, "type_name": "style"}));
         assert_eq!(a["result"]["entries"][0]["bag"][0]["value"], "#ff336699");

@@ -80,9 +80,13 @@ pub struct RegionsParams {
     /// First region of the page.
     #[serde(default)]
     pub offset: usize,
-    /// Regions per page (1..=5000, default 200).
+    /// Regions per page (1..=5000, default 200). Also the most entropy blocks, gaps and unexplained
+    /// high-entropy spans returned, so a small limit gives a small answer.
     #[serde(default = "d_limit")]
     pub limit: usize,
+    /// First entropy block of the page (the map has up to 4096 blocks; counts are in `entropy.blocks_total`).
+    #[serde(default)]
+    pub entropy_offset: usize,
 }
 
 fn d_depth() -> u32 {
@@ -198,7 +202,14 @@ fn firmware_regions_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     for b in &entropy {
         *classes.entry(b.class).or_default() += 1;
     }
-    let blocks: Vec<Value> = entropy.iter().map(|b| json!({"offset": b.offset.saturating_add(base), "entropy": b.entropy, "class": b.class})).collect();
+    let limit = p.limit.clamp(1, 5000);
+    let blocks: Vec<Value> = entropy
+        .iter()
+        .skip(p.entropy_offset)
+        .take(limit)
+        .map(|b| json!({"offset": b.offset.saturating_add(base), "entropy": b.entropy, "class": b.class}))
+        .collect();
+    let blocks_next = p.entropy_offset.saturating_add(blocks.len());
     let summary = format!(
         "{}: {} region(s) ({}); {:.1}% of {} bytes recognised; {} unexplained high-entropy span(s).",
         input.name,
@@ -215,6 +226,18 @@ fn firmware_regions_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     for w in &scan.warnings {
         lims.push(Limitation::new("probe_budget", w.clone()));
     }
+    if blocks_next < entropy.len() {
+        lims.push(Limitation::new(
+            "entropy_blocks_paged",
+            format!("{} of {} entropy blocks are listed; ask for more with entropy_offset={blocks_next} and limit.", blocks.len(), entropy.len()),
+        ));
+    }
+    if lay.gaps.len() > limit || lay.high_entropy_unrecognised.len() > limit {
+        lims.push(Limitation::new(
+            "layout_spans_capped",
+            format!("Only the first {limit} gaps and unexplained high-entropy spans are listed (limit); layout.gaps_total and layout.high_entropy_total give the counts."),
+        ));
+    }
     if block != p.entropy_block {
         lims.push(Limitation::new("entropy_block_grown", format!("entropy block grown to {block} bytes to keep the map at 4096 blocks or fewer")));
     }
@@ -229,7 +252,7 @@ fn firmware_regions_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         ctx,
         "firmware_regions_list",
         input.subject.clone(),
-        json!({"path": p.path, "range": p.range, "max_regions": p.max_regions, "entropy_block": p.entropy_block, "offset": p.offset, "limit": p.limit}),
+        json!({"path": p.path, "range": p.range, "max_regions": p.max_regions, "entropy_block": p.entropy_block, "offset": p.offset, "limit": p.limit, "entropy_offset": p.entropy_offset}),
     )
     .result(json!({
         "path": input.path,
@@ -244,11 +267,13 @@ fn firmware_regions_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
             "recognised_bytes": lay.recognised_bytes,
             "recognised_percent": lay.recognised_percent,
             "unknown_length_regions": lay.unknown_length_regions,
-            "gaps": lay.gaps.iter().map(shift).collect::<Vec<_>>(),
-            "high_entropy_unrecognised": lay.high_entropy_unrecognised.iter().map(shift).collect::<Vec<_>>(),
+            "gaps_total": lay.gaps.len(),
+            "gaps": lay.gaps.iter().take(limit).map(shift).collect::<Vec<_>>(),
+            "high_entropy_total": lay.high_entropy_unrecognised.len(),
+            "high_entropy_unrecognised": lay.high_entropy_unrecognised.iter().take(limit).map(shift).collect::<Vec<_>>(),
             "spans_truncated": lay.spans_truncated,
         },
-        "entropy": {"block_size": block, "mean": (mean * 1000.0).round() / 1000.0, "classes": classes, "blocks": blocks},
+        "entropy": {"block_size": block, "mean": (mean * 1000.0).round() / 1000.0, "classes": classes, "blocks_total": entropy.len(), "blocks": blocks, "blocks_next_offset": blocks_next},
         "truncated": scan.truncated,
         "probes_exhausted": scan.probes_exhausted,
     }))
@@ -744,6 +769,15 @@ mod tests {
         let page = call(&e, "firmware_regions_list", json!({"path": p, "offset": 1, "limit": 2}));
         assert_eq!(page["coverage"]["next_offset"], 3);
         assert_eq!(page["result"]["regions"].as_array().unwrap().len(), 2);
+        // A small limit keeps the entropy map small too, and entropy_offset walks the rest.
+        let small = call(&e, "firmware_regions_list", json!({"path": p, "limit": 2, "entropy_block": 256}));
+        let blocks = small["result"]["entropy"]["blocks"].as_array().unwrap();
+        let total = small["result"]["entropy"]["blocks_total"].as_u64().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert!(total > 2, "the map is longer than the page");
+        assert!(small["result"]["layout"]["gaps"].as_array().unwrap().len() <= 2);
+        let next = call(&e, "firmware_regions_list", json!({"path": p, "limit": 2, "entropy_block": 256, "entropy_offset": 2}));
+        assert_ne!(next["result"]["entropy"]["blocks"][0]["offset"], blocks[0]["offset"]);
         let ranged = call(&e, "firmware_regions_list", json!({"path": p, "range": {"offset": l.tar.0, "length": l.tar.1 + l.cpio.1 + 0x200}}));
         let kinds: Vec<_> =
             ranged["result"]["regions"].as_array().unwrap().iter().map(|r| (r["kind"].as_str().unwrap().to_string(), r["offset"].as_u64().unwrap())).collect();

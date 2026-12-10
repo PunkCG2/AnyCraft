@@ -871,3 +871,5 @@ fn stdio_cancel_running_job_transcript() {
     assert!(out.iter().all(|m| m["id"] != json!(1)), "cancelled running call must not emit a response: {out:?}");
     assert_eq!(out, vec![craft_mcp_server::response(json!(2), json!({}))]);
 }
+
+mod consent;

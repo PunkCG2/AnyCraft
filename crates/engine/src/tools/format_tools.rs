@@ -212,6 +212,28 @@ fn native_go_binary_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     if let Some(s) = &r.slice {
         lims.push(Limitation::new("one_slice", format!("Universal binary: only the {s} slice was read (available: {}).", r.slices_available.join(", "))));
     }
+    // The build settings, dependencies and packages of a big program run to thousands of lines:
+    // they page with the same offset/limit as the functions, with totals beside the page.
+    let mut buildinfo = serde_json::to_value(&r.buildinfo).unwrap_or(Value::Null);
+    if let Some(m) = buildinfo.as_object_mut() {
+        for (key, total) in [
+            ("deps", b.map_or(0, |b| b.deps.len())),
+            ("settings", b.map_or(0, |b| b.settings.len())),
+            ("unparsed_lines", b.map_or(0, |b| b.unparsed_lines.len())),
+        ] {
+            if let Some(Value::Array(a)) = m.get_mut(key) {
+                *a = a.iter().skip(p.offset).take(limit).cloned().collect();
+            }
+            m.insert(format!("{key}_total"), json!(total));
+        }
+    }
+    let packages_page: Vec<&go::GoPackage> = r.packages.iter().skip(p.offset).take(limit.min(500)).collect();
+    if b.is_some_and(|b| b.deps.len().max(b.settings.len()) > limit) || r.packages.len() > limit.min(500) {
+        lims.push(Limitation::new(
+            "lists_paged",
+            "Dependencies, build settings and packages are listed one page at a time (offset, limit); deps_total, settings_total and package_count give the full counts.",
+        ));
+    }
     let pcl = r.pclntab.as_ref().map(|t| {
         json!({"layout": t.layout, "offset": t.offset, "located_by": t.located_by, "section": t.section, "pointer_size": t.pointer_size,
                "quantum": t.quantum, "big_endian": t.big_endian, "declared_functions": t.declared_functions,
@@ -227,8 +249,8 @@ fn native_go_binary_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         "container": r.container, "slice": r.slice, "slices_available": r.slices_available, "architecture": r.architecture,
         "is_64": r.is_64, "big_endian": r.big_endian, "is_go": r.is_go,
         "search_region": r.search_region, "mappings": r.mappings, "zero_fills": r.zero_fills,
-        "buildinfo": r.buildinfo, "pclntab": pcl,
-        "packages": r.packages.iter().take(500).collect::<Vec<_>>(), "package_count": r.packages.len(),
+        "buildinfo": buildinfo, "pclntab": pcl,
+        "packages": packages_page, "package_count": r.packages.len(),
         "functions_matching": all_funcs.len(), "functions": funcs,
         "warnings": r.warnings,
     }))
@@ -465,6 +487,12 @@ mod tests {
         let r = &v["result"];
         assert_eq!(r["buildinfo"]["go_version"], fx::GO_VERSION);
         assert_eq!(r["buildinfo"]["deps"].as_array().unwrap().len(), 2);
+        // Lists that are not functions follow the limit too, with totals beside them.
+        let one = call(&e, "native_go_binary_show", json!({"path": p, "limit": 1}));
+        let b = &one["result"]["buildinfo"];
+        assert_eq!(b["deps"].as_array().unwrap().len(), 1);
+        assert_eq!(b["deps_total"], 2);
+        assert!(one["result"]["packages"].as_array().unwrap().len() <= 1);
         assert_eq!(r["functions"].as_array().unwrap().len(), 2);
         assert_eq!(r["functions"][0]["name"], "main.main");
         assert_eq!(v["coverage"]["next_offset"], 2);

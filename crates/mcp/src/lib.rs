@@ -11,7 +11,8 @@
 //!   `notifications/cancelled` cancels a running call.
 //! - Resources: `evidence://<id>` and the investigation files (`investigation://brief`, …).
 //! - Six guided prompts with argument completion.
-//! - Tools that run code or change a device return `consent_required` so the client's own
+//! - Tools that run code or change a device ask the person through the client (`elicitation/create`)
+//!   when it offers that, else return `consent_required` (with the ways to approve) so the client's own
 //!   approval flow decides, unless the server was started with `--allow-run`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -144,7 +145,17 @@ pub struct Server {
     budget: std::sync::atomic::AtomicUsize,
     inflight: Mutex<HashMap<String, CancelToken>>,
     out: Writer,
+    /// The client said at `initialize` that it can answer `elicitation/create`.
+    elicitation: std::sync::atomic::AtomicBool,
+    /// Requests we sent to the client (elicitation) that wait for its answer, by request id.
+    pending: Mutex<HashMap<String, std::sync::mpsc::Sender<Value>>>,
+    next_request: AtomicU64,
+    /// Names on the tool list the client last saw, to tell it when the list changes.
+    listing: Mutex<Option<Vec<String>>>,
 }
+
+/// How long the person has to answer an approval question put through the client.
+const ELICITATION_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// A line for the log when the server's consent boundary is off: a client configuration that adds
 /// `--allow-run` otherwise turns every code-running call into an allowed one without a word.
@@ -188,6 +199,8 @@ pub fn serve<R: BufRead>(engine: Arc<Engine>, opts: ServerOptions, mut reader: R
             }
         }
     }
+    // Nobody can answer a question to the client any more: wake the calls waiting on one.
+    server.pending.lock().unwrap_or_else(PoisonError::into_inner).clear();
     for h in workers {
         let _ = h.join();
     }
@@ -209,14 +222,85 @@ fn id_key(id: &Value) -> String {
 impl Server {
     pub fn new(engine: Arc<Engine>, opts: ServerOptions, writer: Box<dyn Write + Send>) -> Self {
         let budget = std::sync::atomic::AtomicUsize::new(opts.max_response_bytes);
-        Server {
+        let server = Server {
             engine,
             opts,
             enabled: Mutex::new(BTreeSet::from([Toolset::Core])),
             budget,
             inflight: Mutex::new(HashMap::new()),
             out: Arc::new(Mutex::new(writer)),
+            elicitation: std::sync::atomic::AtomicBool::new(false),
+            pending: Mutex::new(HashMap::new()),
+            next_request: AtomicU64::new(0),
+            listing: Mutex::new(None),
+        };
+        server.sync_listing();
+        server
+    }
+
+    /// Tell the client when the tool list it holds is out of date: Deep mode, Clean room or an
+    /// enabled toolset changed what `tools/list` returns (#5). The first call only records the list.
+    fn sync_listing(&self) {
+        let names: Vec<String> = self
+            .tools_list()
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|t| t.iter().filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_string)).collect())
+            .unwrap_or_default();
+        let changed = {
+            let mut last = self.listing.lock().unwrap_or_else(PoisonError::into_inner);
+            let changed = last.as_ref().is_some_and(|l| *l != names);
+            *last = Some(names);
+            changed
+        };
+        if changed {
+            self.notify("notifications/tools/list_changed", json!({}));
         }
+    }
+
+    /// Ask the person through the client (`elicitation/create`, MCP 2025-06-18) whether this call
+    /// may run. `None` when the client did not offer elicitation. The answer is the person's:
+    /// anything but an explicit accept is a no.
+    fn elicit_consent(&self, name: &str, why: &str, token: &CancelToken) -> Result<Option<bool>, ToolError> {
+        if !self.elicitation.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let title = self.engine.registry().get(name).map(|s| s.title).unwrap_or(name);
+        let key = format!("craft-anything-elicit-{}", self.next_request.fetch_add(1, Ordering::SeqCst));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone(), tx);
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": key,
+            "method": "elicitation/create",
+            "params": {
+                "message": format!("Allow \"{title}\" ({name})? {why}"),
+                "requestedSchema": {"type": "object", "properties": {}},
+            },
+        }));
+        let started = Instant::now();
+        let answer = loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(v) => break Some(v),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if token.is_cancelled() || started.elapsed() > ELICITATION_WAIT {
+                        break None;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
+        };
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+        Ok(Some(answer.is_some_and(|v| v.pointer("/result/action").and_then(Value::as_str) == Some("accept"))))
+    }
+
+    /// The error for a consent-gated call that nobody can approve on this connection: names what
+    /// would work.
+    fn no_way_to_ask(e: ToolError) -> ToolError {
+        e.with_remediation(
+            "This MCP client cannot ask the person. Restart the server with --allow-run, approve in the Craft Anything app inbox (start the server with --inbox <dir>), \
+             or allow this tool for the project in Settings (turn off ask_before_running).",
+        )
     }
 
     /// This connection's response budget in bytes.
@@ -251,6 +335,16 @@ impl Server {
         };
         if msg.is_array() {
             self.send(&error_response(Value::Null, -32600, "Batches are not supported"));
+            return None;
+        }
+        if msg.get("method").is_none()
+            && (msg.get("result").is_some() || msg.get("error").is_some())
+            && let Some(key) = msg.get("id").and_then(Value::as_str)
+        {
+            // The client's answer to a question we asked it.
+            if let Some(tx) = self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(key) {
+                let _ = tx.send(msg);
+            }
             return None;
         }
         let Some(req) = craft_jsonrpc::request(&msg, RPC_LIMITS) else {
@@ -337,6 +431,7 @@ impl Server {
         if self.opts.budget_for_client && client.starts_with("claude-code") {
             self.budget.fetch_min(CLAUDE_CODE_RESPONSE_BYTES, std::sync::atomic::Ordering::SeqCst);
         }
+        self.elicitation.store(params.pointer("/capabilities/elicitation").is_some_and(Value::is_object), Ordering::SeqCst);
         let requested = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
         let version = PROTOCOL_VERSIONS.iter().find(|v| **v == requested).copied().unwrap_or(PROTOCOL_VERSIONS[0]);
         json!({
@@ -469,7 +564,7 @@ impl Server {
         }
         let added = self.enabled.lock().unwrap_or_else(PoisonError::into_inner).insert(set);
         if added {
-            self.notify("notifications/tools/list_changed", json!({}));
+            self.sync_listing();
         }
         added
     }
@@ -507,6 +602,8 @@ impl Server {
             }
             Err(e) => tool_error_body(&e),
         };
+        // `settings_set deep_mode` and the like change what the list holds without enabling anything.
+        self.sync_listing();
         let resp = ok_response(id.clone(), body);
         let size = serde_json::to_string(&resp).map(|s| s.len()).unwrap_or(usize::MAX);
         // An approval answer is a protocol message, not result data: an error in its place loses
@@ -545,9 +642,8 @@ impl Server {
                 added.push(s.id());
             }
         }
-        if !added.is_empty() {
-            self.notify("notifications/tools/list_changed", json!({}));
-        }
+        // Also covers a change that did not come from here (Deep mode) since the last call.
+        self.sync_listing();
         // Counted as tools/list shows them, so Clean room's refused tools aren't counted (#263).
         let clean = self.engine.session().clean_room();
         let visible = self.engine.registry().all().iter().filter(|s| self.listed(s, clean)).count();
@@ -593,7 +689,12 @@ impl Server {
                 Some(true) => self.engine.call(name, args, opts(Consent::Granted)),
                 Some(false) => Err(ToolError::new(craft_anything_evidence::ErrorCode::ConsentRequired, "the person declined this action")
                     .with_remediation("Continue without it, or explain why it's needed and ask again.")),
-                None => Err(e),
+                None => match self.elicit_consent(name, &e.message, token)? {
+                    Some(true) => self.engine.call(name, args, opts(Consent::Granted)),
+                    Some(false) => Err(ToolError::new(craft_anything_evidence::ErrorCode::ConsentRequired, "the person declined this action")
+                        .with_remediation("Continue without it, or explain why it's needed and ask again.")),
+                    None => Err(Self::no_way_to_ask(e)),
+                },
             },
             r => r,
         }

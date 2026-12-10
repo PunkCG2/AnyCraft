@@ -127,6 +127,7 @@ fn native_cutter_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .authority(Authority::OutsideService)
         .limitations(lims)
         .coverage(Coverage::page(page.len() as u64, total as u64, p.offset as u64))
+        .engine("cutter", None)
         .build()?;
     Ok(ToolOutput::evidence(e))
 }

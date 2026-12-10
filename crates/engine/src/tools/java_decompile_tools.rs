@@ -113,6 +113,23 @@ fn read_sources(dir: &Path) -> (Vec<(String, String)>, bool) {
     (out, capped)
 }
 
+/// Source files as (path with `/`, text).
+type Sources = Vec<(String, String)>;
+
+/// Split what the output folder held into Vineflower's own work and `.java` files that only
+/// travelled with the input (a JAR can ship its sources: Vineflower copies them through as
+/// resources). A source is decompiled when the input has a matching `.class`; for an input that is
+/// not a readable archive everything counts as decompiled.
+fn split_shipped(sources: Sources, input: &Path) -> (Sources, Sources) {
+    let classes: Option<std::collections::HashSet<String>> = std::fs::metadata(input).ok().filter(|m| m.len() <= MAX_TOTAL).and_then(|_| {
+        let bytes = std::fs::read(input).ok()?;
+        let archive = zip::parse(&bytes, MAX_FILES).ok()?;
+        Some(archive.entries.iter().filter(|e| !e.is_dir && e.name.ends_with(".class")).map(|e| e.name.clone()).collect())
+    });
+    let Some(classes) = classes else { return (sources, Vec::new()) };
+    sources.into_iter().partition(|(name, _)| name.strip_suffix(".java").is_some_and(|stem| classes.contains(&format!("{stem}.class"))))
+}
+
 /// The file holding `class` (`com.example.Foo` or `com/example/Foo`, optionally with `.java`).
 fn find_class<'a>(sources: &'a [(String, String)], class: &str) -> Option<&'a (String, String)> {
     let want = class.trim().trim_end_matches(".java").trim_end_matches(".class").replace('.', "/");
@@ -129,7 +146,8 @@ fn java_vineflower_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     args.extend([file.display().to_string(), out_dir.0.display().to_string()]);
     ctx.report(None, "Decompiling with Vineflower");
     let out = run(ctx, &exe, &args, "vineflower")?;
-    let (sources, capped) = read_sources(&out_dir.0);
+    let (all_sources, capped) = read_sources(&out_dir.0);
+    let (sources, shipped) = split_shipped(all_sources, &file);
     if sources.is_empty() {
         let mut err = craft_anything_platform::process::nonzero_error("vineflower", &out);
         if out.success {
@@ -148,24 +166,46 @@ fn java_vineflower_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     if !out.success {
         lims.push(Limitation::new("nonzero_exit", format!("Vineflower exited with {:?}; some classes may be missing.", out.code)));
     }
-    let base = json!({"tool": exe, "arguments": args, "exit_code": out.code, "files": sources.len()});
+    let mut base = json!({"tool": exe, "arguments": args, "exit_code": out.code, "files": sources.len()});
+    if !shipped.is_empty() {
+        base["shipped_source_files"] = json!(shipped.len());
+        lims.push(Limitation::new(
+            "shipped_source_not_decompiled",
+            "The input also carries .java files written by its authors. They are not Vineflower output and are reported apart, as shipped_source.",
+        ));
+    }
     let (result, summary, coverage) = match p.class.as_deref() {
         Some(class) => {
             let (name, text) = find_class(&sources, class).ok_or_else(|| {
                 ToolError::invalid(format!("no decompiled source for class {class}")).with_remediation("Call without class to list the decompiled files.")
             })?;
+            let shipped_for_class = find_class(&shipped, class);
             let total = text.lines().count();
             let page: Vec<&str> = text.lines().skip(p.offset).take(limit).collect();
             let mut r = base;
             r["file"] = json!(name);
             r["total_lines"] = json!(total);
             r["source"] = json!(page.join("\n"));
+            if let Some((sname, stext)) = shipped_for_class {
+                let slines: Vec<&str> = stext.lines().skip(p.offset).take(limit).collect();
+                r["shipped_source"] = json!({
+                    "kind": "shipped_source",
+                    "note": "Written by the authors and shipped inside the input; not decompiled.",
+                    "file": sname,
+                    "total_lines": stext.lines().count(),
+                    "source": slines.join("\n"),
+                });
+            }
             (r, format!("Vineflower: {name}, {total} lines."), Coverage::page(page.len() as u64, total as u64, p.offset as u64))
         }
         None => {
             let page: Vec<Value> = sources.iter().skip(p.offset).take(limit).map(|(n, t)| json!({"file": n, "lines": t.lines().count()})).collect();
             let mut r = base;
             r["sources"] = json!(page);
+            if !shipped.is_empty() {
+                let listed: Vec<Value> = shipped.iter().take(limit).map(|(n, t)| json!({"file": n, "lines": t.lines().count()})).collect();
+                r["shipped_sources"] = json!(listed);
+            }
             if let [(name, text)] = sources.as_slice() {
                 r["file"] = json!(name);
                 r["source"] = json!(text);
@@ -180,6 +220,7 @@ fn java_vineflower_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         .authority(Authority::OutsideService)
         .limitations(lims)
         .coverage(coverage)
+        .engine("vineflower", None)
         .build()?;
     Ok(ToolOutput::evidence(e))
 }
@@ -227,6 +268,27 @@ mod tests {
         let err = e.call("java_vineflower_decompile", json!({"path": jar}), CallOptions::new(Caller::Mcp)).unwrap_err();
         assert!(err.message.contains(&empty.display().to_string()) && err.message.contains("has no"), "{}", err.message);
         assert!(err.remediation.as_deref().is_some_and(|r| r.starts_with("Correct the path")), "{:?}", err.remediation);
+    }
+
+    /// A JAR that ships its own sources: Vineflower copies them to its output next to what it
+    /// decompiled, and only the latter may be reported as decompiled.
+    #[test]
+    fn sources_shipped_in_the_jar_are_not_decompiled_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = dir.path().join("lib.jar");
+        let files: [(&str, &[u8]); 2] = [("a/Foo.class", b"\xca\xfe"), ("OSGI-OPT/src/a/Foo.java", b"// by the author")];
+        std::fs::write(&jar, craft_anything_testkit::electron::zip_stored(&files)).unwrap();
+        let out = vec![("a/Foo.java".to_string(), "// vineflower".to_string()), ("OSGI-OPT/src/a/Foo.java".to_string(), "// by the author".to_string())];
+        let (decompiled, shipped) = split_shipped(out, &jar);
+        assert_eq!(decompiled.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["a/Foo.java"]);
+        assert_eq!(shipped.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["OSGI-OPT/src/a/Foo.java"]);
+        // A class lookup never lands on the shipped copy.
+        assert_eq!(find_class(&decompiled, "a.Foo").map(|(_, t)| t.as_str()), Some("// vineflower"));
+        // Input that is not an archive: everything came from the decompiler.
+        let class = dir.path().join("Foo.class");
+        std::fs::write(&class, b"\xca\xfe").unwrap();
+        let (all, none) = split_shipped(vec![("Foo.java".into(), "x".into())], &class);
+        assert_eq!((all.len(), none.len()), (1, 0));
     }
 
     #[test]

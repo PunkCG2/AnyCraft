@@ -300,8 +300,9 @@ fn packets_capture_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         .authority(Authority::EarlierRecord)
         .limitations(lims)
         .coverage(cov)
-        .location(Location::new("path", input.path.display().to_string()))
-        .build()?;
+        .location(Location::new("path", input.path.display().to_string()));
+    // A display filter ran tshark first; without one only the built-in decoder was used.
+    let ev = if filter.is_some() { ev.engine("tshark", None) } else { ev }.build()?;
     detailed(ctx, ev, p.detail, extras)
 }
 
@@ -575,7 +576,8 @@ fn packets_fields_tshark(ctx: &mut Ctx<'_>, p: &FieldsParams, input: &Input, lim
         .authority(Authority::EarlierRecord)
         .limitations(lims)
         .coverage(cov)
-        .location(Location::new("path", input.path.display().to_string()));
+        .location(Location::new("path", input.path.display().to_string()))
+        .engine("tshark", None);
     Ok(ToolOutput::evidence(b.build()?))
 }
 
@@ -663,7 +665,8 @@ fn packets_fields_search(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         .confidence(Confidence::Observed)
         .authority(Authority::EarlierRecord)
         .limitations(lims)
-        .coverage(Coverage::page(shown, total, 0));
+        .coverage(Coverage::page(shown, total, 0))
+        .engine("tshark", None);
     Ok(ToolOutput::evidence(b.build()?))
 }
 
@@ -727,7 +730,8 @@ fn engines_tshark_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         .confidence(Confidence::Observed)
         .authority(Authority::OurRun)
         .limitations(lims)
-        .coverage(Coverage::complete(1));
+        .coverage(Coverage::complete(1))
+        .engine("tshark", version.clone());
     Ok(ToolOutput::evidence(b.build()?))
 }
 

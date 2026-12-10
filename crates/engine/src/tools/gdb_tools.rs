@@ -235,6 +235,7 @@ fn native_gdb_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let subject =
         Subject { kind: "process".into(), sha256: None, name: s.program.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()) };
     let e = EvidenceBuilder::new("native_gdb_command_run", subject, Environment::builtin(ctx.session.clean_room()))
+        .engine("gdb", None)
         .params(json!({"session_id": p.session_id, "command": cmd, "timeout_seconds": timeout.as_secs()}))
         .result(json!({
             "command": cmd,

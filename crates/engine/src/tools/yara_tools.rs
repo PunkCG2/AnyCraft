@@ -453,6 +453,7 @@ fn formats_yara_scan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     .authority(Authority::OurRun)
     .limitations(lims)
     .coverage(Coverage::complete(rules.len() as u64))
+    .engine("yara", version.clone())
     .build()?;
     Ok(ToolOutput::evidence(ev))
 }

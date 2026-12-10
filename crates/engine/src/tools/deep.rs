@@ -537,6 +537,72 @@ pub fn pseudo_code(ctx: &mut Ctx<'_>, at: At, our_base: u64, params: serde_json:
     }
 }
 
+/// One function the deep engine decompiled for a batch: the same text `native_function_pseudocode`
+/// gives, with the person's names applied.
+pub(super) struct BatchFunction {
+    pub name: String,
+    /// The entry as every other tool gives it.
+    pub entry: u64,
+    pub signature: Option<String>,
+    pub pseudocode: Option<String>,
+}
+
+/// What a batch needs to say about the deep engine it used.
+pub(super) struct BatchEngine {
+    pub engine: &'static str,
+    pub version: Option<String>,
+    pub language_id: Option<String>,
+}
+
+pub(super) fn batch_engine(provider: &dyn DeepDecompiler) -> BatchEngine {
+    BatchEngine { engine: provider.engine(), version: provider.engine_version(), language_id: provider.language_id() }
+}
+
+/// Decompile the function at our address `ours` with an already started deep engine, for a batch
+/// that shares one engine session. `Ok(Err(why))`: the caller lifts this function itself and keeps
+/// `why` as a limitation. `Err(..)` only for a cancellation. A lost connection also clears the
+/// target's engine slot, so the next call starts it again.
+pub(super) fn batch_function(ctx: &mut Ctx<'_>, provider: &dyn DeepDecompiler, ours: u64, our_base: u64) -> Result<Result<BatchFunction, NotUsed>, ToolError> {
+    let rebase = ghidra::Rebase::new(our_base, provider.image_base());
+    let cancel = ctx.cancel.clone();
+    match provider.decompile(rebase.to_engine(ours), &|| cancel.is_cancelled(), &|_| {}) {
+        Ok(Some(df)) => {
+            let renames = user_renames(ctx, rebase);
+            let entry = rebase.from_engine(df.entry);
+            let mut renames = renames;
+            let by_address = ctx.session.active()?.annotations.names.get(&entry).cloned();
+            if let Some(n) = &by_address {
+                renames.entry(df.name.clone()).or_insert_with(|| (n.clone(), entry));
+            }
+            let name = by_address.or_else(|| renames.get(&df.name).map(|(n, _)| n.clone())).unwrap_or_else(|| df.name.clone());
+            let texts: Vec<&str> = [Some(df.name.as_str()), df.signature.as_deref(), df.pseudocode.as_deref()].into_iter().flatten().collect();
+            let (in_code, _) = renames_for_code(&texts, &renames);
+            Ok(Ok(BatchFunction {
+                name,
+                entry,
+                signature: df.signature.as_deref().map(|x| rename_identifiers(x, &in_code)),
+                pseudocode: df.pseudocode.as_deref().map(|x| rename_identifiers(x, &in_code)),
+            }))
+        }
+        Ok(None) => Ok(Err(NotUsed::new(Unavailable::NoAnswer, "Ghidra had no answer for this function."))),
+        Err(ghidra::GhidraError::Cancelled) => Err(ToolError::cancelled()),
+        Err(e) => {
+            log::warn!("Ghidra decompile failed; using the built-in engine for this function: {e}");
+            if matches!(e, ghidra::GhidraError::Connection(_) | ghidra::GhidraError::Protocol(_))
+                && let Ok(t) = ctx.session.active_mut()
+            {
+                t.ext.remove::<DeepSlot>();
+            }
+            Ok(Err(match e {
+                ghidra::GhidraError::Bridge { ref code, ref message } if code == "not_found" => {
+                    NotUsed::new(Unavailable::NoFunction, format!("Ghidra's analysis has no function at this address and it couldn't make one: {message}."))
+                }
+                e => NotUsed::new(Unavailable::DecompileFailed, format!("Ghidra couldn't decompile this function ({e}).")),
+            }))
+        }
+    }
+}
+
 /// A name Ghidra may use → the person's name for it, and the address (ours) they named.
 type Renames = HashMap<String, (String, u64)>;
 
@@ -837,6 +903,62 @@ mod tests {
         let r = call(&e, "native_function_pseudocode", json!({"function": ghidra_name}));
         assert_eq!(moved.asked.load(Ordering::SeqCst), l.code_va + SHIFT + 0x7a00);
         assert_eq!(r["result"]["entry"], format!("{:#x}", l.code_va + 0x7a00));
+    }
+
+    /// A deep engine that has no function anywhere.
+    struct Refusing;
+
+    impl DeepDecompiler for Refusing {
+        fn engine(&self) -> &'static str {
+            "ghidra"
+        }
+        fn engine_version(&self) -> Option<String> {
+            None
+        }
+        fn decompile(&self, _: u64, _: &dyn Fn() -> bool, _: &dyn Fn(&str)) -> Result<Option<DeepFunction>, ghidra::GhidraError> {
+            Err(ghidra::GhidraError::Bridge { code: "not_found".into(), message: "no function".into() })
+        }
+        fn list_functions(&self) -> Result<Vec<DeepFunction>, ghidra::GhidraError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// In Deep mode the batch tool asks the same engine as native_function_pseudocode, and says so
+    /// in its evidence; a function the engine can't do is lifted and the answer says why.
+    #[test]
+    fn the_batch_decompile_uses_the_deep_engine_and_falls_back_per_function() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let moved = Arc::new(Moved { base: tk::ELF_BASE, asked: AtomicU64::new(0) });
+        {
+            let mut s = e.session();
+            s.settings.deep_mode = true;
+            let provider: Arc<dyn DeepDecompiler> = moved.clone();
+            s.active_mut().unwrap().ext.insert(Arc::new(DeepSlot { provider: Ok(provider) }));
+        }
+        let r = call(&e, "native_functions_decompile", json!({"addresses": ["main", "nope"]}));
+        assert_eq!(r["environment"]["engine"], "ghidra", "{r}");
+        let items = r["result"]["items"].as_array().unwrap();
+        assert_eq!(items[0]["engine"], "ghidra", "{r}");
+        assert!(items[0]["pseudo_code"].as_str().unwrap().contains("FUN_"), "{r}");
+        assert_eq!(items[1]["ok"], false, "{r}");
+        assert_eq!(r["result"]["succeeded"], 1);
+
+        // The same batch with Ghidra refusing every function: lifted, with the reason in the answer.
+        let e = engine_with("prog", &elf);
+        let refusing = Arc::new(Refusing);
+        {
+            let mut s = e.session();
+            s.settings.deep_mode = true;
+            let provider: Arc<dyn DeepDecompiler> = refusing;
+            s.active_mut().unwrap().ext.insert(Arc::new(DeepSlot { provider: Ok(provider) }));
+        }
+        let r = call(&e, "native_functions_decompile", json!({"addresses": ["main"]}));
+        let item = &r["result"]["items"][0];
+        assert_eq!(item["ok"], true, "{r}");
+        assert!(item["engine"].as_str().unwrap().contains("clean-room lifter"), "{r}");
+        assert!(item.get(NotUsed::CODE).is_some(), "{r}");
+        assert_eq!(r["environment"]["engine"], "builtin", "{r}");
     }
 
     /// A deep engine that waits before answering, and what the project's inbox showed meanwhile.

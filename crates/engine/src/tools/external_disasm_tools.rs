@@ -236,6 +236,12 @@ fn text_evidence(
     if !out.success {
         lims.push(Limitation::new("nonzero_exit", format!("The tool exited with {:?}; see stderr.", out.code)));
     }
+    let engine_name = match op {
+        "native_objdump_run" => "objdump",
+        "native_rizin_command_run" => "rizin",
+        "managed_ilspy_decompile" => "ilspy",
+        _ => "external",
+    };
     let b = builder(ctx, op, subject, params)
         .result(json!({
             "tool": exe,
@@ -253,7 +259,8 @@ fn text_evidence(
         .confidence(Confidence::Observed)
         .authority(Authority::OutsideService)
         .limitations(lims)
-        .coverage(Coverage::page(page.len() as u64, total as u64, offset as u64));
+        .coverage(Coverage::page(page.len() as u64, total as u64, offset as u64))
+        .engine(engine_name, None);
     Ok(ToolOutput::evidence(b.build()?))
 }
 
@@ -529,6 +536,7 @@ mod tests {
                 panic!("expected evidence");
             };
             let s = ev.result["stderr"].as_str().unwrap();
+            assert_eq!(ev.environment.engine, "objdump", "evidence from an external program names it, not the built-in engine");
             assert_eq!(s.len(), kept);
             assert!(s.starts_with("aaa"));
         }

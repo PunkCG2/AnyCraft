@@ -173,6 +173,7 @@ fn radio_recording_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         .authority(Authority::OutsideService)
         .limitations(lims)
         .coverage(Coverage::page(page.len() as u64, msgs.len() as u64, p.offset as u64))
+        .engine("rtl_433", None)
         .build()?;
     Ok(ToolOutput::evidence(e))
 }
@@ -200,6 +201,7 @@ fn radio_decoders_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         .confidence(Confidence::Observed)
         .authority(Authority::OutsideService)
         .coverage(Coverage::complete(shown.len() as u64))
+        .engine("rtl_433", None)
         .build()?;
     Ok(ToolOutput::evidence(e))
 }

@@ -473,6 +473,20 @@ impl EvidenceBuilder {
         self
     }
 
+    /// Name the external engine that produced the result (`ghidra`, `rizin`, `tshark`…), and its
+    /// version when known, replacing the default `builtin`. The engine is part of the id.
+    pub fn engine(mut self, name: impl Into<String>, version: Option<String>) -> Self {
+        self.ev.environment.engine = name.into();
+        self.ev.environment.engine_version = version;
+        self
+    }
+
+    /// The processor/language the engine was pinned to, when one was forced.
+    pub fn language_id(mut self, id: Option<String>) -> Self {
+        self.ev.environment.language_id = id;
+        self
+    }
+
     pub fn build(mut self) -> Result<Evidence, ToolError> {
         self.ev.id = self.ev.compute_id()?;
         Ok(self.ev)
@@ -717,6 +731,39 @@ mod tests {
         assert!(!legacy.carries_target_content);
         assert_eq!(legacy.id, baseline_id);
         assert!(legacy.verify());
+    }
+
+    /// A record exported as pretty JSON and read back must still verify, whatever numbers and text
+    /// it holds: entropy-style floats (computed, so digits run to the last place), integers past
+    /// 2^53, and non-ASCII text.
+    #[test]
+    fn record_with_floats_and_text_verifies_after_a_file_round_trip() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut floats = Vec::new();
+        for _ in 0..4000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let unit = (state >> 11) as f64 / (1u64 << 53) as f64;
+            floats.push(unit * 8.0);
+            floats.push(unit.ln_1p() / 3.0);
+        }
+        let e = EvidenceBuilder::new(
+            "firmware_regions_list",
+            Subject { kind: "firmware".into(), sha256: Some("cd".repeat(32)), name: None },
+            Environment::builtin(true),
+        )
+        .params(serde_json::json!({"limit": 1}))
+        .result(serde_json::json!({
+            "entropy": floats,
+            "big": [u64::MAX, i64::MIN, 9_007_199_254_740_993u64],
+            "text": ["caf\u{e9}", "\u{1F600} \u{FB01}", "tab\tnl\n\u{7f}\u{2028}"],
+        }))
+        .build()
+        .unwrap();
+        assert!(e.verify());
+        let text = serde_json::to_string_pretty(&e).unwrap();
+        let back: Evidence = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, e, "the values themselves must survive the file");
+        assert!(back.verify());
     }
 
     #[test]

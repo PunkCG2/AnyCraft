@@ -241,6 +241,7 @@ fn native_rizin_session_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<
     }
     let alive = status.get("alive").and_then(Value::as_bool).unwrap_or(false);
     let e = EvidenceBuilder::new("native_rizin_session_command_run", subject(s), Environment::builtin(ctx.session.clean_room()))
+        .engine("rizin", None)
         .params(json!({"session_id": p.session_id, "command": cmd, "timeout_seconds": timeout.as_secs()}))
         .result(json!({
             "command": cmd,

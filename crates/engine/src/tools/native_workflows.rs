@@ -520,36 +520,112 @@ fn native_functions_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     if p.addresses.len() > 64 {
         return Err(ToolError::invalid("at most 64 functions per batch"));
     }
-    let st = native(ctx)?;
-    let t = ctx.session.active()?;
-    let user = user_names(t);
-    let names = |a: u64| user.get(&a).cloned();
+    // Resolve every function first, in a scoped borrow, so the deep engine can take `&mut ctx`.
+    let (resolved, our_base) = {
+        let st = native(ctx)?;
+        let t = ctx.session.active()?;
+        let r: Vec<Result<u64, String>> = p.addresses.iter().map(|a| resolve_function(t, &st.prog, a).map(|f| f.entry).map_err(|e| e.message)).collect();
+        (r, st.img.bin.image_base)
+    };
+    // Deep mode with Ghidra available: one engine session serves the whole batch, as it does for
+    // native_function_pseudocode. Otherwise (or per function when Ghidra fails) the built-in lifter.
+    let deep = if resolved.iter().any(Result::is_ok) { super::deep::provider_for_active(ctx) } else { Err(None) };
+    let (provider, why_not_deep) = match deep {
+        Ok(p) => (Some(p), None),
+        Err(why) => (None, why),
+    };
+    let mut ghidra_failures: Vec<(String, super::deep::NotUsed)> = Vec::new();
+    let mut ghidra_used = 0usize;
     let mut items = Vec::new();
     let mut ok = 0;
     let mut locations = Vec::new();
-    for (i, a) in p.addresses.iter().enumerate() {
+    let n = p.addresses.len();
+    for (i, (a, r)) in p.addresses.iter().zip(&resolved).enumerate() {
         ctx.cancel.check()?;
-        ctx.report(Some(i as f32 / p.addresses.len().max(1) as f32), format!("decompiling {a}"));
+        ctx.report(Some(i as f32 / n.max(1) as f32), format!("decompiling {a}"));
+        let entry = match r {
+            Ok(entry) => *entry,
+            Err(message) => {
+                items.push(json!({"input": a, "ok": false, "error": message}));
+                continue;
+            }
+        };
+        let mut why = why_not_deep.clone();
+        if let Some(provider) = &provider {
+            match super::deep::batch_function(ctx, provider.as_ref(), entry, our_base)? {
+                Ok(f) => {
+                    ok += 1;
+                    ghidra_used += 1;
+                    locations.push(Location::address(f.entry));
+                    items.push(json!({"input": a, "ok": true, "entry": hex(f.entry), "function": f.name, "signature": f.signature, "pseudo_code": f.pseudocode, "engine": provider.engine()}));
+                    continue;
+                }
+                Err(w) => {
+                    ghidra_failures.push((a.clone(), w.clone()));
+                    why = Some(w);
+                }
+            }
+        }
+        let st = native(ctx)?;
+        let t = ctx.session.active()?;
+        let names = |x: u64| user_names(t).get(&x).cloned();
         match resolve_function(t, &st.prog, a) {
             Ok(f) => {
                 let ps = lift(&st.img, &st.prog, f, &names);
                 ok += 1;
                 locations.push(Location::address(f.entry));
-                items.push(json!({"input": a, "ok": true, "entry": hex(f.entry), "signature": ps.signature, "pseudo_code": ps.text, "structured": ps.structured, "limitations": ps.limitations.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>()}));
+                let mut codes: Vec<String> = ps.limitations.iter().map(|(c, _)| c.clone()).collect();
+                let engine = why.as_ref().map_or_else(|| "clean-room lifter".to_string(), |w| w.engine_label());
+                let mut item = json!({"input": a, "ok": true, "entry": hex(f.entry), "signature": ps.signature, "pseudo_code": ps.text, "structured": ps.structured, "engine": engine});
+                if let (Some(w), Some(m)) = (&why, item.as_object_mut()) {
+                    m.insert(super::deep::NotUsed::CODE.into(), w.to_json());
+                    codes.push(super::deep::NotUsed::CODE.into());
+                }
+                item["limitations"] = json!(codes);
+                items.push(item);
             }
             Err(e) => items.push(json!({"input": a, "ok": false, "error": e.message})),
         }
     }
-    let n = p.addresses.len();
-    let e = super::native_common::ev(ctx, "native_functions_decompile", params_json(&p))?
+    let engine = provider.as_ref().filter(|_| ghidra_used > 0).map(|p| super::deep::batch_engine(p.as_ref()));
+    let mut b = super::native_common::ev(ctx, "native_functions_decompile", params_json(&p))?
         .result(json!({"items": items, "succeeded": ok, "failed": n - ok}))
-        .summary(format!("Decompiled {ok} of {n} functions."))
-        .confidence(Confidence::Inferred)
-        .coverage(Coverage::complete(n as u64))
         .locations(locations)
-        .limitation(Limitation::new("pseudo_code_inferred", "pseudo-C from the clean-room lifter is register-level and approximate"))
-        .build()?;
-    Ok(ToolOutput::evidence(e))
+        .coverage(Coverage::complete(n as u64));
+    if let Some(en) = engine {
+        b = b
+            .engine(en.engine, en.version)
+            .language_id(en.language_id)
+            .confidence(Confidence::Derived)
+            .target_content(true)
+            .limitation(Limitation::new("deep_engine", "the pseudo-C comes from the external Deep engine (Ghidra), not the original source"));
+        if ghidra_used < ok {
+            let names: Vec<String> = ghidra_failures.iter().map(|(a, w)| format!("{a} ({})", w.reason.short())).collect();
+            b = b.limitation(Limitation::new(
+                super::deep::NotUsed::CODE,
+                format!("Ghidra didn't decompile {}, so the built-in lifter, which is less exact, did: {}.", ghidra_failures.len(), names.join(", ")),
+            ));
+        }
+        b = b.summary(format!("Decompiled {ok} of {n} functions ({ghidra_used} with the Deep engine)."));
+    } else {
+        b = b
+            .confidence(Confidence::Inferred)
+            .limitation(Limitation::new("pseudo_code_inferred", "pseudo-C from the clean-room lifter is register-level and approximate"));
+        if let Some(w) = &why_not_deep {
+            b = b.limitation(Limitation::new(
+                super::deep::NotUsed::CODE,
+                format!("{} So this came from the built-in decompiler, which is less exact.", w.message),
+            ));
+        }
+        b = b.summary(match &why_not_deep {
+            Some(w) => format!(
+                "Decompiled {ok} of {n} functions. Deep mode was on but Ghidra wasn't used ({}), so these are the built-in decompiler's answers.",
+                w.reason.short()
+            ),
+            None => format!("Decompiled {ok} of {n} functions."),
+        });
+    }
+    Ok(ToolOutput::evidence(b.build()?))
 }
 
 fn native_name_xrefs_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {

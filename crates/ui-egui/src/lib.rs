@@ -143,7 +143,9 @@ pub enum Route {
         intro: String,
         cta: bool,
     },
-    Rail(RailKind),
+    /// Into a rail list, with the [`CraftApp::rail_epoch`] it was asked in: a list asked for
+    /// another target is dropped when it arrives.
+    Rail(RailKind, u64),
     View(CenterTab),
     /// From the command palette: the Result tab.
     Palette,
@@ -744,6 +746,8 @@ pub struct CraftApp {
     /// Jobs whose result goes into the conversation (a first look, an answer without an AI):
     /// what the Ask screen waits on and its Stop cancels.
     chat_jobs: Vec<u64>,
+    /// Counts the times the rail lists were emptied for another target ([`CraftApp::clear_lists`]).
+    rail_epoch: u64,
     view_dirty: bool,
     last_view: Option<Instant>,
     applied_theme: Option<ThemeKind>,
@@ -873,6 +877,7 @@ impl CraftApp {
             pending_consent: Default::default(),
             next_consent: 1,
             attention: false,
+            rail_epoch: 0,
             view_dirty: true,
             last_view: None,
             applied_theme: None,
@@ -1243,7 +1248,7 @@ impl CraftApp {
             return;
         };
         match &route {
-            Route::Rail(k) => {
+            Route::Rail(k, _) => {
                 self.state.lists.insert(*k, Fill::Loading);
             }
             Route::View(t) => {
@@ -1599,6 +1604,13 @@ impl CraftApp {
         }
     }
 
+    /// Empty the rail lists for another target. A list still being read for the one before is
+    /// dropped when it arrives ([`Route::Rail`]).
+    pub(crate) fn clear_lists(&mut self) {
+        self.state.lists.clear();
+        self.rail_epoch = self.rail_epoch.wrapping_add(1);
+    }
+
     /// Load the current rail list if it hasn't been.
     pub fn ensure_rail_loaded(&mut self) {
         let kind = self.state.rail;
@@ -1629,7 +1641,7 @@ impl CraftApp {
         }
         let path = target.map(|t| t.1).unwrap_or_default();
         let params = self.params_for(tool, &[("offset", json!(0)), ("limit", json!(2000)), ("input_path", json!(path))]);
-        self.run_tool(tool, params, Route::Rail(kind), Consent::NotAsked);
+        self.run_tool(tool, params, Route::Rail(kind, self.rail_epoch), Consent::NotAsked);
     }
 
     /// Read one kind of saved findings (`core_evidence_groups_list`) into the Saved findings list.
@@ -1641,7 +1653,7 @@ impl CraftApp {
             return;
         }
         let params = json!({"group": self.state.saved_group, "offset": 0, "limit": 500});
-        self.run_tool(GROUPS_TOOL, params, Route::Rail(RailKind::Saved), Consent::NotAsked);
+        self.run_tool(GROUPS_TOOL, params, Route::Rail(RailKind::Saved, self.rail_epoch), Consent::NotAsked);
     }
 
     /// `Some(Fill::Blocked)` when a tool can't run right now (checked without waiting).
@@ -2196,7 +2208,7 @@ impl CraftApp {
                     self.settings.recent.insert(0, path.clone());
                     self.settings.recent.truncate(12);
                     self.settings_changed();
-                    self.state.lists.clear();
+                    self.clear_lists();
                     self.state.views.clear();
                     self.state.selection = None;
                     self.view_dirty = true;
@@ -2442,9 +2454,12 @@ impl CraftApp {
             Err(e) => self.log(true, format!("{tool}: {}", e.message)),
         }
         match route {
-            Route::Rail(k) => {
+            // A list asked for before the target changed (its tool may have run on the new target
+            // with the old one's choice of tool) is dropped; the list is asked for again.
+            Route::Rail(k, epoch) if epoch == self.rail_epoch => {
                 self.state.lists.insert(k, fill);
             }
+            Route::Rail(..) => {}
             Route::View(t) => {
                 self.state.views.insert(t, fill);
             }

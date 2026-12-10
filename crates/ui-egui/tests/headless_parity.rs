@@ -252,7 +252,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("sign_in_saved", "a query; web_site_open with signed_in: true fails when none is saved"), ("ghidra_ready", "a query"), ("ghidra_found", "a query"), ("ghidra_missing", "a query"), ("ghidra_status_cached", "a query; the remembered status verdict the other ghidra queries read"),
     ("save_roles", "part of set_role: saves the queued role choices in order"),
     ("roles_saved_next", "part of a role save's result: sends the next choices and a waiting Start"),
-    ("load_prefs", "startup"), ("after_first_frames", "startup"), ("install_menu_bar", "startup; its items run palette commands"), ("log", "the log panel"), ("toast", "a message"), ("drop_toast", "takes down an out-of-date message"),
+    ("load_prefs", "startup"), ("after_first_frames", "startup"), ("install_menu_bar", "startup; its items run palette commands"), ("log", "the log panel"), ("toast", "a message"), ("clear_lists", "empties the rail lists when the target changes"), ("drop_toast", "takes down an out-of-date message"),
     ("check_pictures", "a picture-size preflight"), ("picture_check_finished", "a preflight's result"),
     ("keep_attachments", "part of pictures_checked"),
     ("attach_checked", "part of pictures_checked"), ("add_pictures_checked", "part of pictures_checked"),

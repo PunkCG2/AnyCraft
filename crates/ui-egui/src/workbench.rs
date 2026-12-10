@@ -475,7 +475,9 @@ fn targets_list(app: &mut CraftApp, ui: &mut Ui) {
     }
     if let Some(id) = pick {
         app.run_tool("core_target_select", json!({"target_id": id}), Route::Silent, Consent::NotAsked);
-        app.state.lists.clear();
+        // The lists wait for the snapshot of the target just selected, so they pick its tools.
+        app.clear_lists();
+        app.view_dirty = true;
         app.state.views.clear();
         app.state.selection = None;
     }

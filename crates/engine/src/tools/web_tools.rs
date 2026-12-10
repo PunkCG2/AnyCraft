@@ -50,7 +50,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "web_recording_show",
             title: "Inspect a network recording",
-            summary: "Read a network recording offline: a HAR capture, a mitmproxy flow dump (tnetstring), a Fiddler .saz session archive or a QUIC qlog trace (format is detected from the bytes; set `format` to override). Same view for all: requests, methods, statuses, hosts, timings and an API surface grouped by method + origin + path template, with JSON bodies reduced to outlines (no values) and protobuf/gRPC bodies reduced to field-number outlines plus the gRPC status. Cookies, credential headers, URL user-info and credential-like query values are never kept; secrets the caller names are redacted in raw, URL-encoded and JSON-escaped forms. Paged (offset/limit) or pick entries with record_numbers. qlog has no bodies and no wall-clock times (stream byte unions and endpoint-declared loss are in capture_details); password-protected .saz archives are refused. Decode one body in depth with web_body_decode.",
+            summary: "Read a network recording offline: a HAR capture, a mitmproxy flow dump (tnetstring), a Fiddler .saz session archive or a QUIC qlog trace (format is detected from the bytes; set `format` to override). Same view for all: requests, methods, statuses, hosts, timings and an API surface grouped by method + origin + path template, with JSON bodies reduced to outlines (no values) and protobuf/gRPC bodies reduced to field-number outlines plus the gRPC status. Cookies, credential headers, URL user-info and credential-like query values are never kept; secrets the caller names are redacted in raw, URL-encoded and JSON-escaped forms. Paged (offset/limit) or pick entries with record_numbers. qlog has no bodies and no wall-clock times (stream byte unions and endpoint-declared loss are in capture_details); password-protected .saz archives are refused. Bodies stored compressed (gzip, deflate, br) are decompressed up to 64 MiB for the outline; a body that is already plain text is read as recorded. Decode one body in depth with web_body_decode.",
             beginner: "Understand which servers an app talked to and what it asked for, from a saved recording, without exposing passwords or cookies.",
             toolset: Toolset::Formats,
             effects: Effects::EVIDENCE,
@@ -61,7 +61,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "web_body_decode",
             title: "Decode a protobuf or gRPC body",
-            summary: "Read one recorded request or response body without a schema: protobuf fields by number with wire type, a guessed kind (varint, fixed, string, bytes, nested message) and the other plausible readings as candidates; gRPC length-prefixed frames (framing auto, raw, grpc, grpc-web or grpc-web-text), per-frame messages, the trailer grpc-status and grpc-message. Works on any recording web_recording_show reads. gzip/deflate content encoding and gzip-compressed gRPC messages are undone; other compression is reported as unknown. Shape only by default; include_values=true adds numbers and short text (redacted against hidden_values), so only turn it on for bodies that cannot hold credentials. Nothing is guessed past what the bytes allow: a body that does not parse is reported as not decoded.",
+            summary: "Read one recorded request or response body, with or without a schema. Without one: protobuf fields by number with wire type, a guessed kind (varint, fixed, string, bytes, nested message) and the other plausible readings as candidates. With proto_files (.proto text, proto2/proto3, imports between the given files) and/or descriptor_set (a FileDescriptorSet binary): field names and typed values (enums, repeated and packed, maps, oneof, nested messages); the message type is message_type, or for gRPC the request or response type of the `/package.Service/Method` path when the schema declares that service. Fields the schema lacks or whose wire type disagrees are listed by number, never coerced; groups and extensions are not read. Handles gRPC length-prefixed frames (framing auto, raw, grpc, grpc-web or grpc-web-text), per-frame messages, the trailer grpc-status and grpc-message. Works on any recording web_recording_show reads. gzip, deflate and brotli (br) content encoding (also listed, such as `gzip, br`) and gzip-compressed gRPC messages are undone, each capped at 64 MiB decoded (more is an error, not a cut copy); other compression is reported as unknown. Shape only by default; include_values=true adds numbers and short text (redacted against hidden_values), so only turn it on for bodies that cannot hold credentials. Nothing is guessed past what the bytes allow: a body that does not parse is reported as not decoded.",
             beginner: "Look inside a binary app-to-server message (protobuf or gRPC) from a recording without needing the .proto file.",
             toolset: Toolset::Formats,
             effects: Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
@@ -495,6 +495,61 @@ pub struct BodyDecodeParams {
     /// Values to redact wherever they appear. Only their count is recorded.
     #[serde(default)]
     pub hidden_values: Vec<String>,
+    /// Absolute paths of `.proto` text files (up to 64; imports between them are matched by path
+    /// suffix). With a schema, fields are reported by name and type.
+    #[serde(default)]
+    pub proto_files: Vec<String>,
+    /// Absolute path of a FileDescriptorSet (what `protoc --descriptor_set_out` writes). May be
+    /// combined with proto_files.
+    #[serde(default)]
+    pub descriptor_set: Option<String>,
+    /// Fully qualified message type to read every message as (`package.Message`). When omitted, a gRPC
+    /// request path `/package.Service/Method` that the schema declares picks the method's request
+    /// type for a request body and its response type for a response body.
+    #[serde(default)]
+    pub message_type: Option<String>,
+}
+
+const MAX_SCHEMA_FILES: usize = 64;
+const MAX_SCHEMA_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read the schema files named in the parameters; `None` when none were given.
+fn load_proto_schema(p: &BodyDecodeParams) -> Result<Option<web_proto::SchemaInput>, ToolError> {
+    use craft_anything_analysis::web_proto_schema::Schema;
+    if p.proto_files.is_empty() && p.descriptor_set.is_none() {
+        if p.message_type.is_some() {
+            return Err(ToolError::invalid("message_type needs a schema: pass proto_files or descriptor_set"));
+        }
+        return Ok(None);
+    }
+    if p.proto_files.len() > MAX_SCHEMA_FILES {
+        return Err(ToolError::invalid(format!("at most {MAX_SCHEMA_FILES} proto_files are read")));
+    }
+    let mut schema = Schema::default();
+    let shown = |path: &Path| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !contains_hidden_value(n, &p.hidden_values))
+            .unwrap_or_else(|| "schema".to_string())
+    };
+    for f in &p.proto_files {
+        let path = abs_path(f, "proto_files")?;
+        let bytes = read_capped(&path, MAX_SCHEMA_FILE_BYTES)?;
+        let text = String::from_utf8(bytes).map_err(|_| ToolError::invalid(format!("{} is not UTF-8 text", shown(&path))))?;
+        schema
+            .add_proto(&path.to_string_lossy(), &text)
+            .map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("{}: {e}", shown(&path))).with_remediation("Pass proto2 or proto3 text files."))?;
+    }
+    if let Some(d) = &p.descriptor_set {
+        let path = abs_path(d, "descriptor_set")?;
+        let bytes = read_capped(&path, MAX_SCHEMA_FILE_BYTES)?;
+        schema.add_descriptor_set(&bytes).map_err(|e| {
+            ToolError::new(ErrorCode::GarbledOutput, format!("{}: {e}", shown(&path)))
+                .with_remediation("Pass the binary written by `protoc --descriptor_set_out`.")
+        })?;
+    }
+    schema.finish();
+    Ok(Some(web_proto::SchemaInput { schema: std::sync::Arc::new(schema), message_type: p.message_type.clone() }))
 }
 
 fn web_body_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -513,9 +568,11 @@ fn web_body_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         FramingParam::GrpcWeb => Framing::GrpcWeb,
         FramingParam::GrpcWebText => Framing::GrpcWebText,
     };
-    let r = web_proto::decode_entry(&cap, p.record_number, p.body == BodySide::Response, framing, p.include_values, &p.hidden_values)
+    let schema = load_proto_schema(&p)?;
+    let r = web_proto::decode_entry(&cap, p.record_number, p.body == BodySide::Response, framing, p.include_values, &p.hidden_values, schema.as_ref())
         .map_err(|e| fail(e).with_remediation("List entries with web_recording_show; qlog recordings carry no bodies."))?;
     let decoded = r["decoded"].as_bool().unwrap_or(false);
+    let schema_applied = r["schema"]["applied"].as_bool().unwrap_or(false);
     let file_digest = sha256_hex(&bytes);
     let digest_is_secret = p.hidden_values.contains(&file_digest);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !contains_hidden_value(n, &p.hidden_values));
@@ -531,14 +588,21 @@ fn web_body_decode(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         format!("Entry {} body did not decode as {}.", p.record_number, r["framing"].as_str().unwrap_or("protobuf"))
     };
     let mut b = EvidenceBuilder::new("web_body_decode", Subject { kind: "capture".into(), sha256: (!digest_is_secret).then_some(file_digest), name }, env(ctx))
-        .params(json!({"format": label, "record_number": p.record_number, "body": if p.body == BodySide::Response { "response" } else { "request" }, "include_values": p.include_values, "sensitive_value_declarations": p.hidden_values.len()}))
+        .params(json!({"format": label, "record_number": p.record_number, "body": if p.body == BodySide::Response { "response" } else { "request" }, "include_values": p.include_values, "sensitive_value_declarations": p.hidden_values.len(), "proto_files": p.proto_files.len(), "descriptor_set": p.descriptor_set.is_some(), "message_type_given": p.message_type.is_some()}))
         .result(r)
         .summary(summary)
         .confidence(if decoded { Confidence::Inferred } else { Confidence::Observed })
         .authority(Authority::EarlierRecord)
-        .limitation(Limitation::new("no_schema", "Without the .proto the reader cannot tell a string from bytes or a message, a signed from an unsigned number, or name any field; kinds are guesses and every other plausible reading is listed in candidates."))
         .limitation(Limitation::new("historical", "A recording shows what happened once, not every message the app can send."))
         .coverage(Coverage::complete(1));
+    b = if schema_applied {
+        b.limitation(Limitation::new(
+            "schema_interpretation",
+            "Names and types come from the schema you gave, which may not be the version the app used: a wrong or stale schema can read bytes as plausible but wrong values. A field whose wire type disagrees with its declared type, or that the schema does not declare, is listed by number (unknown_fields) and not coerced. Groups, extension fields, custom options, field presence and `required` are not handled; enum numbers the schema lacks show as numbers; bytes fields show length and a short hex prefix only; unresolved imports are named in notes.",
+        ))
+    } else {
+        b.limitation(Limitation::new("no_schema", "Without the .proto the reader cannot tell a string from bytes or a message, a signed from an unsigned number, or name any field; kinds are guesses and every other plausible reading is listed in candidates."))
+    };
     if p.include_values {
         b = b.limitation(Limitation::new(
             "values_included",
@@ -1514,6 +1578,57 @@ mod tests {
         let c = call(&e, "web_body_decode", json!({"path": cp, "record_number": 0})).unwrap();
         assert_eq!(c["result"]["decoded"], false);
         assert_eq!(call(&e, "web_body_decode", json!({"path": cp, "record_number": 9})).unwrap_err().code, ErrorCode::GarbledOutput);
+    }
+
+    #[test]
+    fn a_schema_names_fields_and_picks_the_type_from_the_grpc_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let request = [vec![0x08, 0x2a]].concat();
+        let response = [vec![0x08, 0x2a], pb_len(2, b"hello world"), pb_len(3, &[0x08, 0x01])].concat();
+        let frame = |m: &[u8]| [vec![0u8, 0, 0, 0, m.len() as u8], m.to_vec()].concat();
+        let file = mitm_flow("/pkg.Svc/Get", 200, &frame(&request), &frame(&response), &[("Content-Type", "application/grpc"), ("grpc-status", "0")]);
+        let path = dir.path().join("grpc.mitm");
+        std::fs::write(&path, &file).unwrap();
+        let proto = dir.path().join("svc.proto");
+        std::fs::write(
+            &proto,
+            "syntax = \"proto3\"; package pkg; message Req { int64 user_id = 1; } message Sub { bool ok = 1; } message Reply { int64 user_id = 1; string note = 2; Sub sub = 3; } service Svc { rpc Get (Req) returns (Reply); }",
+        )
+        .unwrap();
+        let field = |v: &Value, side: &str, name: &str| -> Value {
+            v["result"]["frames"][0]["message"]["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["name"] == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("{side}: no field {name} in {v}"))
+        };
+        let reply = call(&e, "web_body_decode", json!({"path": path, "record_number": 0, "proto_files": [proto], "include_values": true})).unwrap();
+        assert_eq!(reply["result"]["schema"]["message_type"], "pkg.Reply");
+        assert_eq!(field(&reply, "response", "note")["values"][0], "hello world");
+        assert_eq!(field(&reply, "response", "sub")["messages"][0]["fields"][0]["name"], "ok");
+        assert!(reply["limitations"].as_array().unwrap().iter().any(|l| l["message"].as_str().is_some_and(|m| m.contains("schema you gave"))));
+        let req = call(&e, "web_body_decode", json!({"path": path, "record_number": 0, "body": "request", "proto_files": [proto]})).unwrap();
+        assert_eq!(req["result"]["schema"]["message_type"], "pkg.Req");
+        assert_eq!(field(&req, "request", "user_id")["number"], 1);
+        assert!(!req.to_string().contains("\"values\""), "shape only unless values are asked for");
+        // A type the caller names wins over the path.
+        let forced = call(&e, "web_body_decode", json!({"path": path, "record_number": 0, "proto_files": [proto], "message_type": "Req"})).unwrap();
+        assert_eq!(forced["result"]["schema"]["message_type"], "pkg.Req");
+        assert!(
+            forced["result"]["frames"][0]["message"]["unknown_fields"].as_array().is_some_and(|u| u.len() == 2),
+            "fields Req does not declare are listed by number"
+        );
+        // Without a schema the reading stays schema-less.
+        let plain = call(&e, "web_body_decode", json!({"path": path, "record_number": 0})).unwrap();
+        assert!(plain["result"]["schema"].is_null() && plain["result"]["frames"][0]["message"]["fields"][0].get("name").is_none());
+        // Bad schema inputs are refused, not ignored.
+        assert!(call(&e, "web_body_decode", json!({"path": path, "record_number": 0, "message_type": "pkg.Req"})).is_err());
+        let broken = dir.path().join("broken.proto");
+        std::fs::write(&broken, "message {").unwrap();
+        assert_eq!(call(&e, "web_body_decode", json!({"path": path, "record_number": 0, "proto_files": [broken]})).unwrap_err().code, ErrorCode::GarbledOutput);
     }
 
     #[test]

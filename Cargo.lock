@@ -1546,6 +1546,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wasmparser 0.261.0",
  "wasmprinter 0.261.0",
+ "yaml-rust2",
 ]
 
 [[package]]

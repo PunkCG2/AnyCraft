@@ -411,7 +411,7 @@ fn body_outline(
     pointer: &str,
 ) -> Value {
     let mime_l = mime.unwrap_or("").to_ascii_lowercase();
-    let decoded_bytes = body;
+    let decoded_bytes = body.map(|b| if web_proto::is_proto_mime(&mime_l) { b } else { web_proto::undo_encoding_if_compressed(b, content_encoding) });
     let bytes = decoded_bytes.as_ref().map_or(0, Vec::len);
     if web_proto::is_proto_mime(&mime_l)
         && let Some(raw) = decoded_bytes.as_deref()

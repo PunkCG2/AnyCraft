@@ -38,7 +38,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "web_api_contract_show",
             "API contract",
-            "Read a local API description without any network: an OpenAPI JSON document (3.0, 3.1 or 3.2; Swagger 2.0 is read and labelled) or GraphQL SDL, optionally mixed with query, mutation or fragment documents. view is operations (OpenAPI methods and paths with operation ids, tags, parameters, request content types, response codes and a JSON pointer; method filters), references (every $ref with whether it resolves inside the document; unresolved_only), types (GraphQL types, interfaces, inputs, enums, unions, scalars and directives), fields (needs type_name) or documents (GraphQL operations with variables, aliased selections, fragment definitions and fragment spreads with their owner and whether the fragment is defined). References are not expanded, GraphQL is parsed not validated and fragments are not inlined. YAML, introspection JSON and protobuf descriptors are not read. Up to 32 MiB. Built-in.",
+            "Read a local API description without any network: an OpenAPI document as JSON or YAML (3.0, 3.1 or 3.2; Swagger 2.0 is read and labelled), GraphQL SDL, or a GraphQL introspection result (JSON with data.__schema or a bare __schema; built-in types and directives are left out, as in SDL), optionally mixed with query, mutation or fragment documents. view is operations (OpenAPI methods and paths with operation ids, tags, parameters, request content types, response codes and a JSON pointer; method filters), references (every $ref with whether it resolves inside the document; unresolved_only), types (GraphQL types, interfaces, inputs, enums, unions, scalars and directives), fields (needs type_name) or documents (GraphQL operations with variables, aliased selections, fragment definitions and fragment spreads with their owner and whether the fragment is defined). References are not expanded, GraphQL is parsed not validated and fragments are not inlined. Protobuf descriptors are not read; YAML is read as the first document only, bounded in size, nesting and alias expansion. Up to 32 MiB. Built-in.",
             "See an API's endpoints or GraphQL schema from a local OpenAPI or GraphQL file.",
             Toolset::Formats,
             Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
@@ -247,7 +247,8 @@ fn web_api_contract_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let p: ContractParams = parse_params(params)?;
     let input = static_input::load(ctx, p.path.as_deref(), 32 << 20)?;
     ctx.report(None, format!("Reading {} as an API contract", input.name));
-    let contract = api_contract::parse(&input.bytes).map_err(|e| format_err(e, "an OpenAPI JSON document or GraphQL SDL"))?;
+    let contract = api_contract::parse(&input.bytes)
+        .map_err(|e| format_err(e, "an OpenAPI/Swagger document (JSON or YAML), GraphQL SDL or a GraphQL introspection result (JSON)"))?;
     ctx.cancel.check()?;
     let (result, summary, mut limitations, coverage) = match &contract {
         api_contract::Contract::Openapi(o) => {
@@ -335,6 +336,23 @@ fn web_api_contract_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
             )
         }
     };
+    match &contract {
+        api_contract::Contract::Openapi(_)
+            if !input.bytes.iter().find(|b| !b.is_ascii_whitespace() && **b != 0xef && **b != 0xbb && **b != 0xbf).is_some_and(|b| *b == b'{') =>
+        {
+            limitations.push(lim(
+                "yaml_converted",
+                "The YAML was converted to the data model JSON has before reading: mapping keys are text, plain scalars are typed by the YAML 1.2 core rules (an unquoted 1.0 is a number, not text), `<<` merge keys are applied, and only the first document is read. Size, nesting and alias expansion are bounded, and a document over a bound is refused.",
+            ));
+        }
+        api_contract::Contract::Graphql(g) if g.source == "introspection" => {
+            limitations.push(lim(
+                "introspection_summary",
+                "Read from an introspection result: the built-in scalars, `__` types and built-in directives are left out as an SDL file would not declare them, descriptions and default values are not kept, and there are no source lines (line is 0). A server may hide types from introspection.",
+            ));
+        }
+        _ => {}
+    }
     limitations.push(lim("static_only", "Read from the file alone: no server, introspection or network is used, so what the live API does may differ."));
     finish(
         ctx,

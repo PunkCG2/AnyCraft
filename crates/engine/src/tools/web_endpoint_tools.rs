@@ -18,7 +18,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         id: "web_endpoints_compare",
         title: "Compare coded and observed endpoints",
-        summary: "Join the endpoints an app's code or API description mentions (js_app_map evidence or path, an OpenAPI/Swagger JSON file, extra listed URLs) with the requests a network recording saw (HAR file or web_recording_show evidence): matched (exact or by path template), only in the code, only in the recording. Ids, uuids, dates and `{name}`, `:name`, `${…}` parts are read as parameters. A root-relative target is pinned to a host only by the origin you declare (never contacted). \"Not observed\" is said only when that host was exercised and the recording is whole, and never means unused. Query strings, fragments, credentials, headers and bodies are not kept. Pure; nothing is run or contacted.",
+        summary: "Join the endpoints an app's code or API description mentions (js_app_map evidence or path, an OpenAPI/Swagger JSON or YAML file, extra listed URLs) with the requests a network recording saw (HAR file or web_recording_show evidence): matched (exact or by path template), only in the code, only in the recording. Ids, uuids, dates and `{name}`, `:name`, `${…}` parts are read as parameters. A root-relative target is pinned to a host only by the origin you declare (never contacted). \"Not observed\" is said only when that host was exercised and the recording is whole, and never means unused. Query strings, fragments, credentials, headers and bodies are not kept. Pure; nothing is run or contacted.",
         beginner: "See which web calls an app's code can make, which ones a recording actually made, and which of them line up.",
         toolset: Toolset::Javascript,
         effects: Effects::EVIDENCE,
@@ -35,7 +35,7 @@ pub struct CompareEndpointsParams {
     #[serde(default)]
     #[schemars(schema_with = "evidence_or_path_schema")]
     pub static_graph: Option<Value>,
-    /// Static side: an absolute path to an OpenAPI 3 or Swagger 2 JSON file (YAML is not read).
+    /// Static side: an absolute path to an OpenAPI 3 or Swagger 2 file, JSON or YAML (YAML is converted to JSON data first; bounded size, nesting and alias expansion).
     #[serde(default)]
     pub openapi_path: Option<String>,
     /// Static side: more URLs or paths (up to 5000), for example ones found with a strings search.
@@ -300,7 +300,7 @@ const HTTP_METHODS: [&str; 7] = ["get", "put", "post", "delete", "patch", "head"
 fn add_openapi(set: &mut StaticSet, doc: &Value) -> Result<usize, ToolError> {
     let paths = doc.get("paths").and_then(Value::as_object).ok_or_else(|| {
         ToolError::new(ErrorCode::GarbledOutput, "the API description has no `paths` object")
-            .with_remediation("Pass an OpenAPI 3 or Swagger 2 JSON file (YAML is not read).")
+            .with_remediation("Pass an OpenAPI 3 or Swagger 2 file, JSON or YAML.")
     })?;
     // Where the API lives: OpenAPI 3 servers, or Swagger 2 host + basePath. None means root-relative.
     let mut bases: Vec<String> =
@@ -403,9 +403,9 @@ fn web_endpoints_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     if let Some(path) = &p.openapi_path {
         let path = abs_path(path, "openapi_path")?;
         let bytes = read_capped(&path, 64 * 1024 * 1024)?;
-        let doc: Value = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).map_err(|_| {
-            ToolError::new(ErrorCode::GarbledOutput, "the API description is not valid JSON")
-                .with_remediation("Pass an OpenAPI 3 or Swagger 2 JSON file (YAML is not read).")
+        let doc: Value = craft_anything_formats::api_contract::read_document(&bytes).map_err(|e| {
+            ToolError::new(ErrorCode::GarbledOutput, format!("the API description is neither valid JSON nor valid YAML ({e})"))
+                .with_remediation("Pass an OpenAPI 3 or Swagger 2 file, JSON or YAML.")
         })?;
         add_openapi(&mut set, &doc)?;
         kinds.push("openapi");
@@ -709,6 +709,30 @@ mod tests {
         assert_eq!(r["links"].as_array().unwrap().len(), 2);
         let text = r.to_string();
         assert!(!text.contains("SECRETKEY") && !text.contains("admin:pw"), "{text}");
+    }
+
+    #[test]
+    fn a_yaml_api_description_matches_like_the_json_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let har_path = write(dir.path(), "cap.har", &har(&[("GET", "https://app.test/api/notes/12", 200), ("POST", "https://app.test/api/login", 401)]));
+        let yaml =
+            "openapi: 3.0.0\nservers:\n  - url: https://app.test/api\npaths:\n  /notes/{id}:\n    get: {}\n  /login:\n    post: {}\n  /export:\n    get: {}\n";
+        let e = Engine::new(crate::testing::session());
+        // Both file names, and YAML text under a name that says nothing, read the same.
+        let counts: Vec<Value> = ["api.yaml", "api.yml", "api.txt"]
+            .iter()
+            .map(|n| {
+                let p = dir.path().join(n);
+                std::fs::write(&p, yaml).unwrap();
+                call(&e, json!({"openapi_path": p, "observed_har_path": har_path})).unwrap()["result"]["counts"].clone()
+            })
+            .collect();
+        assert!(counts.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(counts[0]["matched"], 2);
+        assert_eq!(counts[0]["only_static"], 1);
+        let broken = dir.path().join("broken.yaml");
+        std::fs::write(&broken, "openapi: 3.0.0\npaths: [").unwrap();
+        assert!(call(&e, json!({"openapi_path": broken, "observed_har_path": har_path})).is_err());
     }
 
     #[test]

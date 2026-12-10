@@ -12,6 +12,7 @@ pub mod authenticode;
 pub mod axml;
 pub mod beam;
 pub mod binary;
+pub mod brotli_stream;
 pub mod bun_program;
 pub mod bytes;
 pub mod c_decl;

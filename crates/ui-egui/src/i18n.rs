@@ -106,11 +106,22 @@ fn parse(source: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// Strings this fork translates ahead of storytold/craft-i18n (a departure from AGENTS.md rule 16,
+/// fork only): they fill in what a language's catalog lacks and never replace its entries. Kept out
+/// of `i18n/<code>/` so the catalogs stay the shared set every language has; they move to
+/// craft-i18n, for every language, before an upstream PR.
+const LOCAL_OVERLAYS: &[(&str, &str)] = &[("es", include_str!("i18n_local/es.tsv"))];
+
 /// Switch language. Empty means the system's preferred language; unsupported codes mean English.
 pub fn set_language(code: &str) {
     let code = if code.trim().is_empty() { system_language() } else { language_from_tag(code).unwrap_or("en") };
     let lang = LANGUAGES.iter().find(|l| l.code == code);
-    let map = lang.map(|l| parse(l.source)).unwrap_or_default();
+    let mut map = lang.map(|l| parse(l.source)).unwrap_or_default();
+    for (_, source) in LOCAL_OVERLAYS.iter().filter(|(c, _)| Some(*c) == lang.map(|l| l.code)) {
+        for (k, v) in parse(source) {
+            map.entry(k).or_insert(v);
+        }
+    }
     if let Ok(mut g) = current().write() {
         *g = (lang.map(|l| l.code).unwrap_or("en").to_string(), map);
     }
@@ -212,14 +223,6 @@ mod tests {
             let parsed = parse(lang.source);
             assert_eq!(parsed.len(), keys.len());
             assert!(keys.len() > 500, "{}: incomplete catalog", lang.code);
-            // Departure from AGENTS.md rule 16, on this fork only: Spanish strings for the engine-install
-            // screens live in `es/engine-install.tsv` until they go to storytold/craft-i18n with every
-            // other language. Only that file may carry keys the other catalogs lack.
-            if lang.code == "es" {
-                for key in parse(include_str!("i18n/es/engine-install.tsv")).keys() {
-                    keys.remove(key);
-                }
-            }
             catalogs.push(keys);
         }
         assert!(catalogs.len() >= 2);

@@ -231,7 +231,12 @@ pub const PROFILES: &[Profile] = &[
         summary: "Ghidra's decompiler for Deep mode, with the Java it runs on.",
         engines: &["java", "ghidra"],
     },
-    Profile { id: "android", title: "Android apps", summary: "Decompile and decode Android apps, and talk to a phone.", engines: &["jadx", "apktool", "vineflower", "adb"] },
+    Profile {
+        id: "android",
+        title: "Android apps",
+        summary: "Decompile and decode Android apps, and talk to a phone.",
+        engines: &["jadx", "apktool", "vineflower", "adb"],
+    },
     Profile { id: "firmware", title: "Firmware", summary: "The extractors unblob calls to unpack firmware images.", engines: &["unblob"] },
     Profile { id: "network", title: "Network", summary: "Read packet captures and record an app's traffic.", engines: &["tshark", "mitmdump"] },
     Profile { id: "debug", title: "Debugging", summary: "GDB for native programs.", engines: &["gdb"] },
@@ -246,7 +251,8 @@ pub fn profile(id: &str) -> Option<&'static Profile> {
     PROFILES.iter().find(|p| p.id == id)
 }
 
-const ANDROID_TERMS: Terms = Terms { id: "android-sdk", name: "Android Software Development Kit License Agreement", url: "https://developer.android.com/studio/terms" };
+const ANDROID_TERMS: Terms =
+    Terms { id: "android-sdk", name: "Android Software Development Kit License Agreement", url: "https://developer.android.com/studio/terms" };
 
 const NO_FILES: &[&str] = &[];
 const NO_LICENCES: &[LicenceFile] = &[];
@@ -375,8 +381,11 @@ const YARA_ARTIFACTS: &[Artifact] = &[zip(
     "5e7124f173ed442458429ac0f79a4db2c024cc183c595737d477a7575d81e6dc",
     2_238_893,
 )];
-const YARA_LICENCES: &[LicenceFile] =
-    &[licence("COPYING", "https://raw.githubusercontent.com/VirusTotal/yara/v4.6.0/COPYING", "efdabc1c1f655528b8c3a59b03668d446746d87273fab76f8af800b6e8891bd2")];
+const YARA_LICENCES: &[LicenceFile] = &[licence(
+    "COPYING",
+    "https://raw.githubusercontent.com/VirusTotal/yara/v4.6.0/COPYING",
+    "efdabc1c1f655528b8c3a59b03668d446746d87273fab76f8af800b6e8891bd2",
+)];
 const YARA_RUNS: &[RunCheck] = &[RunCheck { exe: "yara64.exe", args: &["--version"], path: &[], env_dirs: &[], expect: "4.6.0" }];
 
 const RTL433_ARTIFACTS: &[Artifact] = &[zip(
@@ -399,8 +408,11 @@ const MITMDUMP_ARTIFACTS: &[Artifact] = &[zip(
     88_418_256,
 )];
 const MITMDUMP_STEPS: &[Step] = &[Step::Unpack { artifact: "mitmproxy", into: Dest::Stage(""), strip: "", include: &["mitmdump.exe"], exclude: &[] }];
-const MITMDUMP_LICENCES: &[LicenceFile] =
-    &[licence("LICENSE", "https://raw.githubusercontent.com/mitmproxy/mitmproxy/v12.3.1/LICENSE", "cc4ab04ed7180af6c0ede7147f9ec2aa05212c088d7b3c8e38bbffe91c9c8f82")];
+const MITMDUMP_LICENCES: &[LicenceFile] = &[licence(
+    "LICENSE",
+    "https://raw.githubusercontent.com/mitmproxy/mitmproxy/v12.3.1/LICENSE",
+    "cc4ab04ed7180af6c0ede7147f9ec2aa05212c088d7b3c8e38bbffe91c9c8f82",
+)];
 
 // ---- GDB (with its Python) and objdump: one pinned MinGW-w64 build from the mingw-builds project
 // (niXman/mingw-builds-binaries, release 16.2.0-rt_v14-rev1, x86_64 posix-seh-ucrt). Its
@@ -466,14 +478,28 @@ const GDB_STEPS: &[Step] = &[Step::Unpack {
 const GDB_RUNS: &[RunCheck] = &[
     RunCheck { exe: "bin/gdb.exe", args: &["--version"], path: &["opt/bin"], env_dirs: &[("PYTHONHOME", "opt")], expect: "GNU gdb" },
     // Python inside gdb, the way the app runs it.
-    RunCheck { exe: "bin/gdborig.exe", args: &["-batch", "-nx", "-ex", "python print(6*7)"], path: &["opt/bin"], env_dirs: &[("PYTHONHOME", "opt")], expect: "42" },
+    RunCheck {
+        exe: "bin/gdborig.exe",
+        args: &["-batch", "-nx", "-ex", "python print(6*7)"],
+        path: &["opt/bin"],
+        env_dirs: &[("PYTHONHOME", "opt")],
+        expect: "42",
+    },
 ];
 
 const OBJDUMP_STEPS: &[Step] = &[Step::Unpack {
     artifact: "mingw",
     into: Dest::Stage(""),
     strip: "mingw64/",
-    include: &["bin/objdump.exe", "bin/libwinpthread-1.dll", "licenses/binutils", "licenses/mingw-w64", "licenses/winpthreads", "licenses/gcc", "build-info.txt"],
+    include: &[
+        "bin/objdump.exe",
+        "bin/libwinpthread-1.dll",
+        "licenses/binutils",
+        "licenses/mingw-w64",
+        "licenses/winpthreads",
+        "licenses/gcc",
+        "build-info.txt",
+    ],
     exclude: &[],
 }];
 const OBJDUMP_RUNS: &[RunCheck] = &[RunCheck { exe: "bin/objdump.exe", args: &["--version"], path: &[], env_dirs: &[], expect: "objdump" }];
@@ -487,10 +513,12 @@ const ILSPY_ARTIFACTS: &[Artifact] = &[zip(
     "b67478eb22fedff149c37e7dd4512d716c5e1dbe7425a591ae8cf8eb773da158",
     9_134_969,
 )];
-const ILSPY_STEPS: &[Step] =
-    &[Step::Unpack { artifact: "ilspycmd", into: Dest::Stage(""), strip: "tools/any/win-x64/", include: &[], exclude: &[] }];
-const ILSPY_LICENCES: &[LicenceFile] =
-    &[licence("LICENSE", "https://raw.githubusercontent.com/icsharpcode/ILSpy/v11.2/LICENSE", "5527fe802347740da8ec2b510cffa4d22939c7f0773ae342a85a2e2b64e4a34b")];
+const ILSPY_STEPS: &[Step] = &[Step::Unpack { artifact: "ilspycmd", into: Dest::Stage(""), strip: "tools/any/win-x64/", include: &[], exclude: &[] }];
+const ILSPY_LICENCES: &[LicenceFile] = &[licence(
+    "LICENSE",
+    "https://raw.githubusercontent.com/icsharpcode/ILSpy/v11.2/LICENSE",
+    "5527fe802347740da8ec2b510cffa4d22939c7f0773ae342a85a2e2b64e4a34b",
+)];
 const ILSPY_RUNS: &[RunCheck] = &[RunCheck { exe: "ilspycmd.exe", args: &["--version"], path: &[], env_dirs: &[], expect: "" }];
 
 // ---- unblob's external extractors (7-Zip, unar, lz4, zstd, lzop, upx, xz, simg2img, lzip and
@@ -533,12 +561,7 @@ const UNBLOB_ARTIFACTS: &[Artifact] = &[
     ),
     // The Unarchiver's command line: the only official Windows build (1.8.1, 32-bit, 2013). The URL
     // is unversioned; the hash is of the copy pinned on 2022-11-03.
-    zip(
-        "unar",
-        "https://cdn.theunarchiver.com/downloads/unarWindows.zip",
-        "61a6b299606282f72f51c278801eac11d3dccfac83e2d68bccce33539912e0dd",
-        5_108_614,
-    ),
+    zip("unar", "https://cdn.theunarchiver.com/downloads/unarWindows.zip", "61a6b299606282f72f51c278801eac11d3dccfac83e2d68bccce33539912e0dd", 5_108_614),
     // lzip 1.22: the newest official Windows build (nongnu.org on Savannah; no signature is
     // published for it). Savannah's own address redirects to a random mirror, and some of those
     // stop answering, so two fixed mirrors follow it.
@@ -564,7 +587,12 @@ const UNBLOB_ARTIFACTS: &[Artifact] = &[
         size: 120_769,
         format: ArchiveFormat::TarGz,
     },
-    msys("file", "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-file-5.48-1-any.pkg.tar.zst", "844a8e6451f51aa9bfcbbdf92248b0e406891a51738ad2d8161835d7100d4f3f", 519_255),
+    msys(
+        "file",
+        "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-file-5.48-1-any.pkg.tar.zst",
+        "844a8e6451f51aa9bfcbbdf92248b0e406891a51738ad2d8161835d7100d4f3f",
+        519_255,
+    ),
     msys(
         "libsystre",
         "https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-libsystre-1.0.2-3-any.pkg.tar.zst",
@@ -619,8 +647,18 @@ const UNBLOB_ARTIFACTS: &[Artifact] = &[
         "172541cf5e2391a402f092104988699b0163129d22be1d6b4b201bfb84af6fcf",
         889_083,
     ),
-    msys("lzop", "https://repo.msys2.org/msys/x86_64/lzop-1.04-2-x86_64.pkg.tar.zst", "78451d6636f3aefda6f14eadf850a69fa71b71d68b22f808cf7778d5e2613495", 69_113),
-    msys("lzo2", "https://repo.msys2.org/msys/x86_64/liblzo2-2.10-3-x86_64.pkg.tar.zst", "5881251a3b73ebf7a6b2491e092bafbd62a44925d538d69d0776903d26119794", 64_601),
+    msys(
+        "lzop",
+        "https://repo.msys2.org/msys/x86_64/lzop-1.04-2-x86_64.pkg.tar.zst",
+        "78451d6636f3aefda6f14eadf850a69fa71b71d68b22f808cf7778d5e2613495",
+        69_113,
+    ),
+    msys(
+        "lzo2",
+        "https://repo.msys2.org/msys/x86_64/liblzo2-2.10-3-x86_64.pkg.tar.zst",
+        "5881251a3b73ebf7a6b2491e092bafbd62a44925d538d69d0776903d26119794",
+        64_601,
+    ),
     msys(
         "msysrt",
         "https://repo.msys2.org/msys/x86_64/msys2-runtime-3.6.12-1-x86_64.pkg.tar.zst",
@@ -634,8 +672,16 @@ const fn msys(name: &'static str, url: &'static str, sha256: &'static str, size:
 }
 
 const UNBLOB_LICENCES: &[LicenceFile] = &[
-    licence("licenses/zstd/LICENSE", "https://raw.githubusercontent.com/facebook/zstd/v1.6.0/LICENSE", "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"),
-    licence("licenses/zstd/COPYING", "https://raw.githubusercontent.com/facebook/zstd/v1.6.0/COPYING", "f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505"),
+    licence(
+        "licenses/zstd/LICENSE",
+        "https://raw.githubusercontent.com/facebook/zstd/v1.6.0/LICENSE",
+        "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
+    ),
+    licence(
+        "licenses/zstd/COPYING",
+        "https://raw.githubusercontent.com/facebook/zstd/v1.6.0/COPYING",
+        "f9c375a1be4a41f7b70301dd83c91cb89e41567478859b77eef375a52d782505",
+    ),
     licence(
         "licenses/unar-xadmaster/LICENSE",
         "https://raw.githubusercontent.com/MacPaw/XADMaster/v1.10.8/LICENSE",
@@ -722,37 +768,36 @@ const UNBLOB_STEPS: &[Step] = &[
     place("msysrt", "usr/share/doc/Cygwin/CYGWIN_LICENSE", "licenses/msys2-runtime/"),
     Step::Text { to: "licenses/MANIFEST.md", text: include_str!("../../../packaging/windows/portable/unblob/extractors/MANIFEST.md") },
 ];
-const UNBLOB_RUNS: &[RunCheck] = &[RunCheck { exe: "bin/zstd.exe", args: &["--version"], path: &[], env_dirs: &[], expect: "zstd" }];
+const UNBLOB_RUNS: &[RunCheck] = &[RunCheck { exe: "bin/zstd.exe", args: &["--version"], path: &[], env_dirs: &[], expect: "1.6.0" }];
 
 /// Every recipe. Windows first: the portable package's pins. Pin-backed engines (adb, JADX,
 /// Apktool, Vineflower, Rizin) are installable wherever the engine table has a pin for the host.
 pub const RECIPES: &[Recipe] = &[
-    Recipe {
-        kind: Kind::Guided,
-        licence_in_archive: &["LICENSE"],
-        installed_bytes: 1_300 * MB,
-        ..windows_any("ghidra", "12.2", "Apache-2.0")
-    },
+    Recipe { kind: Kind::Guided, licence_in_archive: &["LICENSE"], installed_bytes: 872 * MB, ..windows_any("ghidra", "12.2", "Apache-2.0") },
     Recipe {
         kind: Kind::Guided,
         // Temurin's `legal/` folder holds the licences.
         licence_in_archive: &["legal"],
-        installed_bytes: 320 * MB,
+        installed_bytes: 291 * MB,
         ..windows_any("java", "25.0.5.1", "GPL-2.0-only WITH Classpath-exception-2.0")
     },
-    Recipe {
-        terms: Some(ANDROID_TERMS),
-        licence_in_archive: &["NOTICE.txt"],
-        ..pinned("adb", "r37.0.1", "Android SDK License (Google)", 17 * MB)
-    },
+    Recipe { terms: Some(ANDROID_TERMS), licence_in_archive: &["NOTICE.txt"], ..pinned("adb", "r37.0.1", "Android SDK License (Google)", 17 * MB) },
     Recipe { licence_in_archive: &["LICENSE"], ..pinned("jadx", "1.5.6", "Apache-2.0", 130 * MB) },
     Recipe {
-        licences: &[licence("LICENSE.md", "https://raw.githubusercontent.com/iBotPeaches/Apktool/v3.0.3/LICENSE.md", "c49c53fdc79e1143a1892eb7333b595eecdbe40623e72be325267db28cb72114")],
+        licences: &[licence(
+            "LICENSE.md",
+            "https://raw.githubusercontent.com/iBotPeaches/Apktool/v3.0.3/LICENSE.md",
+            "c49c53fdc79e1143a1892eb7333b595eecdbe40623e72be325267db28cb72114",
+        )],
         check: files(&["apktool.jar", "LICENSE.md"]),
         ..pinned("apktool", "3.0.3", "Apache-2.0", 16 * MB)
     },
     Recipe {
-        licences: &[licence("LICENSE.md", "https://raw.githubusercontent.com/Vineflower/vineflower/1.12.0/LICENSE.md", "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30")],
+        licences: &[licence(
+            "LICENSE.md",
+            "https://raw.githubusercontent.com/Vineflower/vineflower/1.12.0/LICENSE.md",
+            "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        )],
         check: files(&["vineflower.jar", "LICENSE.md"]),
         ..pinned("vineflower", "1.12.0", "Apache-2.0", 2 * MB)
     },
@@ -764,17 +809,25 @@ pub const RECIPES: &[Recipe] = &[
         arch: Some("x86_64"),
         steps: &[Step::Unpack { artifact: "pin", into: Dest::Stage(""), strip: "", include: &[], exclude: &["lib", "include", "bin/rz-*"] }],
         licences: &[
-            licence("COPYING.LESSER", "https://raw.githubusercontent.com/rizinorg/rizin/v0.9.1/COPYING.LESSER", "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768"),
+            licence(
+                "COPYING.LESSER",
+                "https://raw.githubusercontent.com/rizinorg/rizin/v0.9.1/COPYING.LESSER",
+                "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
+            ),
             // COPYING is the GPL-3.0 text the LGPL-3.0 builds on.
-            licence("COPYING", "https://raw.githubusercontent.com/rizinorg/rizin/v0.9.1/COPYING", "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"),
+            licence(
+                "COPYING",
+                "https://raw.githubusercontent.com/rizinorg/rizin/v0.9.1/COPYING",
+                "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+            ),
         ],
         check: files(&["bin/rizin.exe", "COPYING.LESSER", "COPYING"]),
-        ..pinned("rizin", "0.9.1", "LGPL-3.0-only", 70 * MB)
+        ..pinned("rizin", "0.9.1", "LGPL-3.0-only", 62 * MB)
     },
     Recipe {
         artifacts: TSHARK_ARTIFACTS,
         steps: TSHARK_STEPS,
-        installed_bytes: 150 * MB,
+        installed_bytes: 146 * MB,
         licence_in_archive: &["COPYING.txt"],
         check: Check { files: &["tshark.exe", "COPYING.txt"], runs: TSHARK_RUNS },
         ..windows("tshark", "5.0.0", "GPL-2.0-or-later")
@@ -799,7 +852,7 @@ pub const RECIPES: &[Recipe] = &[
         artifacts: MITMDUMP_ARTIFACTS,
         steps: MITMDUMP_STEPS,
         licences: MITMDUMP_LICENCES,
-        installed_bytes: 29 * MB,
+        installed_bytes: 28 * MB,
         check: files(&["mitmdump.exe", "LICENSE"]),
         ..windows("mitmdump", "12.3.1", "MIT")
     },
@@ -807,7 +860,7 @@ pub const RECIPES: &[Recipe] = &[
         artifacts: MINGW_ARTIFACTS,
         steps: GDB_STEPS,
         licence_in_archive: &["licenses"],
-        installed_bytes: 250 * MB,
+        installed_bytes: 113 * MB,
         check: Check { files: &["bin/gdb.exe", "bin/gdborig.exe", "licenses", "build-info.txt"], runs: GDB_RUNS },
         ..windows("gdb", "17.2", "GPL-3.0-or-later")
     },
@@ -815,7 +868,7 @@ pub const RECIPES: &[Recipe] = &[
         artifacts: MINGW_ARTIFACTS,
         steps: OBJDUMP_STEPS,
         licence_in_archive: &["licenses"],
-        installed_bytes: 12 * MB,
+        installed_bytes: 4 * MB,
         check: Check { files: &["bin/objdump.exe", "licenses", "build-info.txt"], runs: OBJDUMP_RUNS },
         ..windows("objdump", "2.47", "GPL-3.0-or-later")
     },
@@ -824,11 +877,20 @@ pub const RECIPES: &[Recipe] = &[
         steps: UNBLOB_STEPS,
         licences: UNBLOB_LICENCES,
         licence_in_archive: &["licenses"],
-        installed_bytes: 45 * MB,
+        installed_bytes: 39 * MB,
         needs: Some(Need::File("unblob.exe")),
         mode: Mode::Merge(&["bin", "licenses"]),
         check: Check {
-            files: &["bin/7z.exe", "bin/unar.exe", "bin/lzop.exe", "bin/magic.mgc", "licenses/MANIFEST.md", "licenses/zstd/LICENSE", "licenses/zstd/COPYING", "licenses/unar-xadmaster/LICENSE"],
+            files: &[
+                "bin/7z.exe",
+                "bin/unar.exe",
+                "bin/lzop.exe",
+                "bin/magic.mgc",
+                "licenses/MANIFEST.md",
+                "licenses/zstd/LICENSE",
+                "licenses/zstd/COPYING",
+                "licenses/unar-xadmaster/LICENSE",
+            ],
             runs: UNBLOB_RUNS,
         },
         ..windows("unblob", "extractors", "LGPL-2.1-or-later (7-Zip, unar), GPL (lz4, lzop, upx, lzip)")
@@ -837,7 +899,7 @@ pub const RECIPES: &[Recipe] = &[
         artifacts: ILSPY_ARTIFACTS,
         steps: ILSPY_STEPS,
         licences: ILSPY_LICENCES,
-        installed_bytes: 25 * MB,
+        installed_bytes: 22 * MB,
         needs: Some(Need::Dotnet(8)),
         check: Check { files: &["ilspycmd.exe", "LICENSE"], runs: ILSPY_RUNS },
         ..windows("ilspy", "11.2.0.10050", "MIT")
@@ -900,7 +962,12 @@ mod tests {
             for l in r.licences {
                 assert!(l.url.starts_with("https://raw.githubusercontent.com/"), "{}: {}", r.engine, l.url);
                 assert!(!l.to.starts_with('/') && !l.to.contains(".."), "{}: {}", r.engine, l.to);
-                assert!(l.url.contains("/v") || l.url.contains("/25.12/") || l.url.contains("/1.12.0/"), "{}: a licence comes from a pinned tag, not a branch: {}", r.engine, l.url);
+                assert!(
+                    l.url.contains("/v") || l.url.contains("/25.12/") || l.url.contains("/1.12.0/"),
+                    "{}: a licence comes from a pinned tag, not a branch: {}",
+                    r.engine,
+                    l.url
+                );
             }
             for hash in r.artifacts.iter().map(|a| a.sha256).chain(r.licences.iter().map(|l| l.sha256)) {
                 assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}: bad sha256 {hash}", r.engine);
@@ -929,7 +996,12 @@ mod tests {
             }
             // Everything downloaded is used.
             for a in r.artifacts {
-                assert!(r.steps.iter().any(|s| matches!(s, Step::Unpack { artifact, .. } if *artifact == a.name)), "{}: {} is downloaded but never unpacked", r.engine, a.name);
+                assert!(
+                    r.steps.iter().any(|s| matches!(s, Step::Unpack { artifact, .. } if *artifact == a.name)),
+                    "{}: {} is downloaded but never unpacked",
+                    r.engine,
+                    a.name
+                );
             }
             if matches!(r.kind, Kind::Steps) {
                 assert!(!r.steps.is_empty() && !r.check.files.is_empty(), "{} needs steps and a file check", r.engine);

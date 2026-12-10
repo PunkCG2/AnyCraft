@@ -272,6 +272,12 @@ frame held the session fell back to that file, dropped the builder and failed th
 When a fixture writes AI settings a worker's `save_config` reads back, save them to the hub too,
 and cover the busy fallback with a deterministic test.
 
+**A test of "this engine can't be installed" downloaded the engine.** `unknown_manual_and_guided_engines_are_unsupported`
+used `gdb` as its example of an engine Craft Anything doesn't install. When gdb got a Windows recipe the same test
+installed 100 MB for real, and failed because the install worked. A test that needs an engine that can't be installed
+must name one whose table row is `Install::Manual` (`binwalk`), and installer tests use fixture recipes on a local
+HTTPS server, never a real pin.
+
 ## Building and running
 
 **A documentation edit rebuilt dependencies in a separate cache.** A sequential review follow-up
@@ -655,6 +661,10 @@ alone (busy for 5 s after start, then 0%), so nobody saw that each frame of a ma
 about 0.3 s on every core: on a VM without a GPU, moving the mouse or clicking kept the CPU at 100%.
 Measure a renderer with frames being drawn too: move the mouse over the window and count frames, or
 redraw continuously, and compare the cost of one frame.
+
+**`tar` on PATH could not read the 7z.** Git for Windows puts GNU tar first on PATH, and it fails on a 7z archive
+while Windows' own `System32\tar.exe` (bsdtar) reads it. Name the system program by its full path
+(`installer::system_tool`), and give `msiexec /a` and `tar` a file with the extension of its format.
 
 ## Design
 

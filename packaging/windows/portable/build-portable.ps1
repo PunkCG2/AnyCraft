@@ -8,7 +8,7 @@
 
   -Lite (the release package; its zip is a few hundred MB)
     craft-anything.exe, craft-anything-cli.exe, portable.txt, README, licences, fonts' OFL,
-    THIRD-PARTY-NOTICES.md, ENGINES.txt, install-engines.ps1 and install-support\
+    THIRD-PARTY-NOTICES.md, ENGINES.txt and install-engines.ps1 (a wrapper around craft-anything-cli engines install)
     CraftAnythingData\engines\
       binwalk\    Binwalk 3 (our build from crates.io, MIT)
       frida\      frida, frida-ps, frida-ls-devices, frida-trace (our frozen build)
@@ -125,11 +125,9 @@ foreach ($f in 'README.md', 'README.es.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'NO
 Get-ChildItem (Join-Path $Source 'assets\fonts') -Filter 'OFL-*.txt' -ErrorAction SilentlyContinue | Copy-Item -Destination $Out
 Copy-Item (Join-Path $Source 'packaging\windows\portable.txt') $Out
 
-# The engine installer, its pinned extractor fetcher and the notices ship in both modes.
+# The engine installer wrapper and the notices ship in both modes. The pins themselves are in
+# craft-anything-cli (crates/engines/src/recipes.rs), unblob's extractor manifest included.
 Copy-Item (Join-Path $PSScriptRoot 'install-engines.ps1'), (Join-Path $PSScriptRoot 'THIRD-PARTY-NOTICES.md') $Out
-$sup = Join-Path $Out 'install-support'
-New-Item -ItemType Directory -Force -Path $sup | Out-Null
-Copy-Item (Join-Path $PSScriptRoot 'unblob\extractors\fetch-extractors.ps1'), (Join-Path $PSScriptRoot 'unblob\extractors\MANIFEST.md') $sup
 
 $Engines = Join-Path $Out 'CraftAnythingData\engines'
 New-Item -ItemType Directory -Force -Path $Engines | Out-Null
@@ -158,7 +156,7 @@ Copy-Item $bw (Join-Path $Engines 'binwalk\binwalk.exe')
 Get-Pinned 'https://raw.githubusercontent.com/ReFirmLabs/binwalk/v3.1.0/LICENSE' '479efc8ae5488a8fa1c6718fe37713d0641f04d4069f37d4a09e727ed6febf3a' (Join-Path $Engines 'binwalk\LICENSE')
 
 # unblob (Windows port, built by unblob\build-unblob.ps1 in this folder). The third-party extractors
-# that build puts in bin\ and licenses\ are not copied: install-engines.ps1 fetches them.
+# that build puts in bin\ and licenses\ are not copied: `craft-anything-cli engines install` fetches them.
 if (Test-Path (Join-Path $UnblobDist 'unblob.exe')) {
   Write-Host "==> unblob: copy $UnblobDist (without bin\ and the extractors' licences)"
   $ub = Join-Path $Engines 'unblob'

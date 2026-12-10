@@ -60,7 +60,7 @@ Fonts: DM Sans, Figtree, Geist Mono, JetBrains Mono, Inter and Archivo are SIL O
 | rtl433 | rtl_433 | 25.12 | GPL-2.0 (`COPYING` fetched from tag `25.12`) | https://github.com/merbanan/rtl_433/releases/tag/25.12 | https://github.com/merbanan/rtl_433/archive/refs/tags/25.12.tar.gz |
 | mitmdump | mitmproxy (mitmdump) | 12.3.1 | MIT (`LICENSE` fetched from tag `v12.3.1`); the official build bundles Python (PSF-2.0), PyInstaller's bootloader (GPL-2.0+ with the distribution exception) and mitmproxy's Python dependencies | https://downloads.mitmproxy.org/12.3.1/mitmproxy-12.3.1-windows-x86_64.zip | https://github.com/mitmproxy/mitmproxy tag `v12.3.1` |
 | ilspy | ilspycmd | 11.2.0.10050 | MIT (`LICENSE` fetched from tag `v11.2`); runs on your .NET runtime | https://api.nuget.org/v3-flatcontainer/ilspycmd.win-x64/11.2.0.10050/ilspycmd.win-x64.11.2.0.10050.nupkg (the program; `ilspycmd` is a pointer to it) | https://github.com/icsharpcode/ILSpy tag `v11.2` |
-| unblob | extractors for unblob, see below | | | `install-support\fetch-extractors.ps1`, with every URL and SHA-256 in `install-support\MANIFEST.md` | see below |
+| unblob | extractors for unblob, see below | | | `craft-anything-cli engines install --engine unblob` (the pins are in `crates/engines/src/recipes.rs`), with every URL and SHA-256 in `engines\unblob\licenses\MANIFEST.md` | see below |
 
 Extractors installed for unblob (`engines\unblob\bin`, licence texts in `engines\unblob\licenses\<tool>`; versions, URLs and SHA-256
 are in `MANIFEST.md`):

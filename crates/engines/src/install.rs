@@ -440,10 +440,9 @@ pub fn unpack_filtered(
             let tar = craft_anything_formats::decompress::zstd(data, MAX_TAR_BYTES).map_err(|e| decompress_error("zstd", e.to_string()))?;
             unpack_tar(&tar, dest, strip_prefix, filter, cancel, report)
         }
-        ArchiveFormat::SevenZ | ArchiveFormat::Msi => Err(ToolError::new(
-            ErrorCode::NotSupported,
-            "A 7z archive or an MSI package is unpacked from a file by the installer, not from memory.",
-        )),
+        ArchiveFormat::SevenZ | ArchiveFormat::Msi => {
+            Err(ToolError::new(ErrorCode::NotSupported, "A 7z archive or an MSI package is unpacked from a file by the installer, not from memory."))
+        }
         ArchiveFormat::File { name } => {
             if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
                 return Err(ToolError::internal(format!("pinned file name {name:?} isn't a plain file name")));
@@ -515,7 +514,7 @@ fn unpack_zip(
             continue;
         }
         let Some(path) = member_path(dest, &entry.name, strip_prefix, filter) else { continue };
-        if i % 25 == 0 {
+        if i % 25 == 0 && written > 0 {
             report(&format!("unpacking ({written} files)"));
         }
         let bytes = zip::read_entry(data, entry, max_entry)
@@ -567,7 +566,7 @@ fn unpack_tar(
         if m.size > MAX_ENTRY_BYTES {
             return Err(ToolError::new(ErrorCode::OverLimit, format!("A file in the archive is larger than {MAX_ENTRY_BYTES} bytes.")));
         }
-        if i % 25 == 0 {
+        if i % 25 == 0 && written > 0 {
             report(&format!("unpacking ({written} files)"));
         }
         let bytes = tarcpio::member_data(data, m)

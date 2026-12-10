@@ -27,13 +27,24 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "engines_install",
             title: "Install an engine",
-            summary: "Download and install an engine into Craft Anything's own folder: `ghidra` (Deep mode, with its Java), `godot`, or any engine with a pinned download (`adb`, `jadx`…). Every download is checked against its published SHA-256. Unity and Unreal need their vendors' installers and accounts: on Windows the installer (Unity Hub, the Epic Games Launcher) is downloaded, its publisher checked, and opened for the person; elsewhere they get the download page.",
+            summary: "Download and install engines into Craft Anything's own folder: one by id (`engine`: `ghidra` for Deep mode with its Java, `jadx`, `tshark`, `gdb`… or `godot`), several (`engines`), a profile (`profile`: essential, deep, android, firmware, network, debug, all; see engines_profiles_list for what each holds and its size) or `all`. Every download is checked against its pinned SHA-256, retried and resumed if it breaks off, and an engine is only put in place once it passed its check. adb is used under Google's Android SDK terms: it is only downloaded with `accept_terms` true, after the person has read them (engines_profiles_list gives the link); never set it for them. Each engine gets a result (installed, already installed, terms not accepted, unsupported here, failed) and progress is reported as it goes. Unity and Unreal need their vendors' installers and accounts: on Windows the installer (Unity Hub, the Epic Games Launcher) is downloaded, its publisher checked, and opened for the person; elsewhere they get the download page.",
             beginner: "Installs a helper program for you.",
             toolset: Toolset::Setup,
             effects: Effects::ACCESSES_NETWORK.union(Effects::WRITES_FILESYSTEM).union(Effects::LAUNCHES_PROCESS),
             requires: Requires::Nothing,
             input_schema: schema_of::<InstallParams>,
             run: engines_install,
+        },
+        ToolSpec {
+            id: "engines_profiles_list",
+            title: "List engine profiles",
+            summary: "The engines Craft Anything can install on this computer and the profiles that group them (essential, deep, android, firmware, network, debug, all): for each its version, licence, whether it is installed, about how much is downloaded and how much disk it takes, and the terms adb needs accepted first. engines_install takes a profile or engine ids from here.",
+            beginner: "Shows the helper programs that can be installed, in groups, with their sizes.",
+            toolset: Toolset::Setup,
+            effects: Effects::READ_ONLY,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<NoParams>,
+            run: engines_profiles_list,
         },
         ToolSpec {
             id: "settings_show",
@@ -430,8 +441,27 @@ pub struct NoParams {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InstallParams {
-    /// `ghidra`, `godot`, `unity`, `unreal`, or an engine id from engines_list.
-    pub engine: String,
+    /// One engine: `ghidra`, `godot`, `unity`, `unreal`, or an engine id from engines_list.
+    #[serde(default)]
+    pub engine: Option<String>,
+    /// Several engines by id (`["tshark", "mitmdump"]`).
+    #[serde(default)]
+    pub engines: Vec<String>,
+    /// A profile from engines_profiles_list: `essential`, `deep` (Ghidra and Java), `android`,
+    /// `firmware`, `network`, `debug`, or `all` (everything installable on this computer).
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Every engine installable on this computer (the same as profile `all`).
+    #[serde(default)]
+    pub all: bool,
+    /// The person read the terms of the engines that have some (adb: Google's Android SDK terms,
+    /// https://developer.android.com/studio/terms) and accepts them. Never set this for them: an
+    /// engine with terms is not downloaded without it.
+    #[serde(default)]
+    pub accept_terms: bool,
+    /// Install again even when the pinned version is already there.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -488,7 +518,7 @@ fn engines_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolErr
                 "name": e.name,
                 "needed_for": e.needed_for,
                 "found": found,
-                "installable_here": e.host_pin().is_some(),
+                "installable_here": e.installable_here(),
             });
             // Ghidra's verdict is richer than a path: the state says whether Deep mode can use it,
             // and where it was found and which Java it will run on.
@@ -527,61 +557,59 @@ fn engines_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolErr
 
 fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: InstallParams = parse_params(params)?;
-    let id = p.engine.trim().to_ascii_lowercase();
+    let id = p.engine.as_deref().map(|e| e.trim().to_ascii_lowercase());
+    // The game engines have their own setups; everything else goes through the installer.
+    if let Some(id) = id.as_deref().filter(|id| matches!(*id, "godot" | "unity" | "unreal"))
+        && p.engines.is_empty()
+        && p.profile.is_none()
+        && !p.all
+    {
+        return install_game_engine(ctx, id);
+    }
+    install_engines(ctx, p)
+}
+
+/// Megabytes for a progress line.
+fn mb(n: u64) -> u64 {
+    n / (1024 * 1024)
+}
+
+/// Engines, profiles or all, by [`craft_anything_engines::installer`], reporting progress.
+fn install_engines(ctx: &mut Ctx<'_>, p: InstallParams) -> Result<ToolOutput, ToolError> {
+    use craft_anything_engines::installer::{self, Options, Phase, Progress, Selection};
+    let selection =
+        Selection { engines: p.engine.iter().cloned().chain(p.engines.iter().cloned()).collect(), profiles: p.profile.iter().cloned().collect(), all: p.all };
     let store = ctx.session.settings.engine_store_dir();
-    // The Java folder set for Ghidra in Settings, not the managed fallback resolved for the
-    // Ghidra selected now: each candidate the setup may reuse is judged on the Java its own
-    // version would get. An outside Ghidra that would run on a too-old Java isn't reused, so the
-    // setup can bring Java 25.
-    let explicit_java = ctx.session.settings.engines.ghidra.java_home.clone();
-    // The Ghidra folder set in Settings: a copy there that already holds this release is used as
-    // it is, and the setting that selects it stays (#2524).
-    let install_dir = ctx.session.settings.engines.ghidra.install_dir.clone();
     let c = ctx.cancel.clone();
-    let cancel: craft_anything_platform::process::Cancel = Arc::new(move || c.is_cancelled());
-    let mb = |n: u64| n / (1024 * 1024);
-    let path = match id.as_str() {
-        "ghidra" => {
-            let progress = |what: &str, got: u64, total: Option<u64>| {
-                let fraction = total.filter(|t| *t > 0).map(|t| got as f32 / t as f32);
-                ctx.report(fraction, format!("{what}: {} of {} MB", mb(got), total.map_or("?".into(), |t| mb(t).to_string())));
-            };
-            craft_anything_engines::ghidra::get::install(&store, install_dir.as_deref(), explicit_java.as_deref(), Some(cancel), &progress)?
-        }
-        "godot" => {
-            let progress = |got: u64, total: Option<u64>| {
-                let fraction = total.filter(|t| *t > 0).map(|t| got as f32 / t as f32);
-                ctx.report(fraction, format!("Godot: {} of {} MB", mb(got), total.map_or("?".into(), |t| mb(t).to_string())));
-            };
-            game::install_godot(&store, Some(cancel), &progress)?
-        }
-        "unity" | "unreal" if game::installer(if id == "unity" { Builder::Unity } else { Builder::Unreal }).is_some() => {
-            let b = if id == "unity" { Builder::Unity } else { Builder::Unreal };
-            let progress = |got: u64, total: Option<u64>| {
-                let fraction = total.filter(|t| *t > 0).map(|t| got as f32 / t as f32);
-                ctx.report(fraction, format!("{} installer: {} of {} MB", b.name(), mb(got), total.map_or("?".into(), |t| mb(t).to_string())));
-            };
-            let file = game::download_installer(b, &store.join("installers"), Some(cancel), &progress)?;
-            game::run_installer(&file)?;
-            return Ok(ToolOutput::Value(json!({"installer_opened": file.display().to_string(), "engine": id})));
-        }
-        "unity" | "unreal" => {
-            let b = if id == "unity" { Builder::Unity } else { Builder::Unreal };
-            return Err(ToolError::new(
-                ErrorCode::NotSupported,
-                format!("{} needs its own installer and account, so it can't be installed for you.", b.name()),
-            )
-            .with_remediation(format!("Get it from {} ({}), then run engines_list.", game::download_page(b), b.needs())));
-        }
-        other => {
-            let report = |m: &str| ctx.report(None, m.to_string());
-            craft_anything_engines::install::install(other, &store, None, Some(cancel), &report)?.install_dir
-        }
+    let mut options = Options::new(store.clone()).accept_terms(p.accept_terms).force(p.force);
+    options.cancel = Some(Arc::new(move || c.is_cancelled()));
+    // The Java folder set for Ghidra in Settings, not the managed fallback resolved for the Ghidra
+    // selected now: each candidate the setup may reuse is judged on the Java its own version
+    // would get. The Ghidra folder set in Settings: a copy there that already holds this release
+    // is used as it is, and the setting that selects it stays (#2524).
+    options.java_home = ctx.session.settings.engines.ghidra.java_home.clone();
+    options.ghidra_install_dir = ctx.session.settings.engines.ghidra.install_dir.clone();
+    let progress = |pr: &Progress| {
+        // One bar over all the engines: each engine's share is split into its phases.
+        let (inner, verb) = match pr.phase {
+            Phase::Downloading => (0.9 * ratio(pr), "downloading"),
+            Phase::Verifying => (0.9 + 0.05 * ratio(pr), "verifying"),
+            Phase::Extracting => (0.95, "unpacking"),
+            Phase::Checking => (0.98, "checking"),
+        };
+        let fraction = (pr.index as f32 + inner) / pr.count.max(1) as f32;
+        let bytes = match (pr.phase, pr.total) {
+            (Phase::Downloading | Phase::Verifying, Some(t)) if t >= 1 << 20 => format!(": {} of {} MB", mb(pr.done), mb(t)),
+            _ => String::new(),
+        };
+        ctx.report(Some(fraction), format!("{} ({}/{}): {verb} {}{bytes}", pr.engine, pr.index + 1, pr.count, pr.what));
     };
+    let report = installer::install(&selection, &options, &progress)?;
     // The release just set up is the one to use now: a folder saved in Settings that selects
     // another install would still win discovery, so it no longer selects it. The other copy stays
     // on disk. The app's Ghidra dialog asks the same when its setup finishes.
-    if id == "ghidra" {
+    let ghidra_path = report.get("ghidra").filter(|r| r.status.is_ready()).and_then(|r| r.located.clone());
+    if let Some(path) = ghidra_path {
         // The session's own file, as every other settings change here: an isolated session must
         // never write the person's real config.toml.
         let config = ctx.session.config_dir().join("config.toml");
@@ -591,7 +619,108 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
             s.save_to(&config)?;
         }
     }
+    let results = serde_json::to_value(&report.results).map_err(|e| ToolError::internal(e.to_string()))?;
+    if !report.ok {
+        return Err(install_failure(&report, results));
+    }
+    let mut out = json!({"ok": true, "results": results, "seconds": report.seconds, "engine_store": store.display().to_string()});
+    // One engine: where it ended up, as `engines_install` always said (the app selects it).
+    if let [only] = report.results.as_slice()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("installed".into(), json!(only.engine));
+        if let Some(path) = only.located.as_ref().or(only.install_dir.as_ref()) {
+            obj.insert("path".into(), json!(path.display().to_string()));
+        }
+    }
+    Ok(ToolOutput::Value(out))
+}
+
+fn ratio(p: &craft_anything_engines::installer::Progress) -> f32 {
+    p.total.filter(|t| *t > 0).map_or(0.0, |t| (p.done as f32 / t as f32).clamp(0.0, 1.0))
+}
+
+/// The error for an install where something asked for didn't end up installed: the engine's own
+/// error when it is the only one, else a summary; the per-engine results are in its details.
+fn install_failure(report: &craft_anything_engines::installer::InstallReport, results: Value) -> ToolError {
+    use craft_anything_engines::installer::Status;
+    let bad: Vec<_> = report
+        .results
+        .iter()
+        .filter(|r| match r.status {
+            Status::Installed | Status::AlreadyInstalled => false,
+            Status::Failed | Status::Cancelled => true,
+            Status::TermsNotAccepted | Status::Unsupported | Status::MissingPrerequisite => r.explicit,
+        })
+        .collect();
+    let details = json!({"results": results});
+    let one = |r: &craft_anything_engines::installer::EngineResult| -> ToolError {
+        let message = r.message.clone().unwrap_or_default();
+        match r.status {
+            Status::Cancelled => ToolError::cancelled(),
+            Status::TermsNotAccepted => ToolError::new(ErrorCode::ConsentRequired, message).with_remediation(
+                "Show the person the terms (engines_profiles_list has the link), and install again with accept_terms set only once they accept them.",
+            ),
+            Status::Unsupported => ToolError::new(ErrorCode::NotSupported, message),
+            Status::MissingPrerequisite => ToolError::new(ErrorCode::EngineMissing, message),
+            _ => r.error.clone().unwrap_or_else(|| ToolError::new(ErrorCode::ProgramFailed, message)),
+        }
+    };
+    match bad.as_slice() {
+        [r] => one(r).with_details(details),
+        _ => {
+            let names: Vec<String> = bad.iter().map(|r| format!("{} ({})", r.engine, format!("{:?}", r.status).to_lowercase())).collect();
+            let code = bad.iter().find_map(|r| r.error.as_ref().map(|e| e.code)).unwrap_or(ErrorCode::ProgramFailed);
+            ToolError::new(code, format!("{} of {} engines were not installed: {}.", bad.len(), report.results.len(), names.join(", ")))
+                .with_remediation("The details have each engine's result.")
+                .with_details(details)
+        }
+    }
+}
+
+/// Godot, Unity and Unreal: their own downloads and installers.
+fn install_game_engine(ctx: &mut Ctx<'_>, id: &str) -> Result<ToolOutput, ToolError> {
+    let store = ctx.session.settings.engine_store_dir();
+    let c = ctx.cancel.clone();
+    let cancel: craft_anything_platform::process::Cancel = Arc::new(move || c.is_cancelled());
+    let path = match id {
+        "godot" => {
+            let progress = |got: u64, total: Option<u64>| {
+                let fraction = total.filter(|t| *t > 0).map(|t| got as f32 / t as f32);
+                ctx.report(fraction, format!("Godot: {} of {} MB", mb(got), total.map_or("?".into(), |t| mb(t).to_string())));
+            };
+            game::install_godot(&store, Some(cancel), &progress)?
+        }
+        _ => {
+            let b = if id == "unity" { Builder::Unity } else { Builder::Unreal };
+            if game::installer(b).is_none() {
+                return Err(ToolError::new(
+                    ErrorCode::NotSupported,
+                    format!("{} needs its own installer and account, so it can't be installed for you.", b.name()),
+                )
+                .with_remediation(format!("Get it from {} ({}), then run engines_list.", game::download_page(b), b.needs())));
+            }
+            let progress = |got: u64, total: Option<u64>| {
+                let fraction = total.filter(|t| *t > 0).map(|t| got as f32 / t as f32);
+                ctx.report(fraction, format!("{} installer: {} of {} MB", b.name(), mb(got), total.map_or("?".into(), |t| mb(t).to_string())));
+            };
+            let file = game::download_installer(b, &store.join("installers"), Some(cancel), &progress)?;
+            game::run_installer(&file)?;
+            return Ok(ToolOutput::Value(json!({"installer_opened": file.display().to_string(), "engine": id})));
+        }
+    };
     Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string()})))
+}
+
+fn engines_profiles_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolError> {
+    let store = ctx.session.settings.engine_store_dir();
+    let catalog = craft_anything_engines::installer::catalog(&store);
+    let mut out = serde_json::to_value(&catalog).map_err(|e| ToolError::internal(e.to_string()))?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("engine_store".into(), json!(store.display().to_string()));
+        obj.insert("host".into(), json!(craft_anything_evidence::host_triple()));
+    }
+    Ok(ToolOutput::Value(out))
 }
 
 fn settings_show(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolError> {
@@ -842,6 +971,55 @@ mod tests {
         assert_eq!(out["result"]["path"].as_str(), Some(launcher.display().to_string().as_str()));
         assert_eq!(e.session().settings.engines.ghidra.install_dir.as_deref(), Some(dir.path()), "the folder stays selected");
         assert!(!store.join("ghidra").exists(), "nothing was downloaded into the store");
+    }
+
+    fn install_err(e: &Engine, params: Value) -> ToolError {
+        e.call("engines_install", params, CallOptions::new(Caller::Cli)).unwrap_err()
+    }
+
+    /// adb is only downloaded once the person accepted Google's terms: the call refuses before any
+    /// request, says which terms, and carries the per-engine result.
+    #[test]
+    fn engines_install_refuses_adb_until_the_terms_are_accepted() {
+        let e = Engine::new(crate::testing::session());
+        let err = install_err(&e, json!({"engine": "adb"}));
+        assert_eq!(err.code, ErrorCode::ConsentRequired, "{err:?}");
+        let first = &err.details.as_ref().unwrap()["results"][0];
+        assert_eq!(first["engine"], "adb");
+        assert_eq!(first["status"], "terms_not_accepted");
+        assert_eq!(first["terms"]["url"], "https://developer.android.com/studio/terms");
+        // Saying no is the same as not saying anything.
+        let err = install_err(&e, json!({"engines": ["adb"], "accept_terms": false}));
+        assert_eq!(err.code, ErrorCode::ConsentRequired);
+    }
+
+    #[test]
+    fn engines_install_refuses_unknown_profiles_and_empty_requests() {
+        let e = Engine::new(crate::testing::session());
+        let err = install_err(&e, json!({"profile": "everything-please"}));
+        assert_eq!(err.code, ErrorCode::BadInput);
+        assert!(err.remediation.as_deref().unwrap_or_default().contains("essential"), "{err:?}");
+        assert_eq!(install_err(&e, json!({})).code, ErrorCode::BadInput);
+        assert_eq!(install_err(&e, json!({"engines": ["no-such-engine"]})).code, ErrorCode::BadInput);
+    }
+
+    #[test]
+    fn engines_profiles_list_gives_profiles_with_sizes_and_terms() {
+        let e = Engine::new(crate::testing::session());
+        let out = e.call("engines_profiles_list", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        let r = &out["result"];
+        let profiles = r["profiles"].as_array().unwrap();
+        for id in ["essential", "deep", "android", "firmware", "network", "debug", "all"] {
+            assert!(profiles.iter().any(|p| p["id"] == id), "{id} is missing: {profiles:?}");
+        }
+        let android = profiles.iter().find(|p| p["id"] == "android").unwrap();
+        assert!(
+            android["download_bytes"].as_u64().unwrap() > 0 && android["installed_bytes"].as_u64().unwrap() > android["download_bytes"].as_u64().unwrap() / 10
+        );
+        assert_eq!(android["terms"][0]["url"], "https://developer.android.com/studio/terms");
+        for engine in r["engines"].as_array().unwrap() {
+            assert!(engine["download_bytes"].as_u64().unwrap() > 0, "{engine}");
+        }
     }
 
     #[test]

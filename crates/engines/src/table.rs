@@ -331,7 +331,7 @@ const ADB_PINS: &[Pin] = &[
         url: "https://dl.google.com/android/repository/platform-tools_r37.0.1-linux.zip",
         sha256: "d230f13842f60f782a8645f9c813f8f845bf36089ea7289f28c48f17979313f1",
         size: 9054187,
-    format: ArchiveFormat::Zip,
+        format: ArchiveFormat::Zip,
         strip_prefix: Some("platform-tools/"),
     },
     Pin {
@@ -340,7 +340,7 @@ const ADB_PINS: &[Pin] = &[
         url: "https://dl.google.com/android/repository/platform-tools_r37.0.1-darwin.zip",
         sha256: "ee39ad5967e95c2a07f04dbcbde96b1a0c916ba376096db5d2f498b7727a5d1d",
         size: 16110554,
-    format: ArchiveFormat::Zip,
+        format: ArchiveFormat::Zip,
         strip_prefix: Some("platform-tools/"),
     },
     Pin {
@@ -349,7 +349,7 @@ const ADB_PINS: &[Pin] = &[
         url: "https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip",
         sha256: "45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99",
         size: 8044989,
-    format: ArchiveFormat::Zip,
+        format: ArchiveFormat::Zip,
         strip_prefix: Some("platform-tools/"),
     },
 ];
@@ -430,7 +430,7 @@ const JAVA_PINS: &[Pin] = &[
         url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip",
         sha256: "849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b",
         size: 141295462,
-    format: ArchiveFormat::Zip,
+        format: ArchiveFormat::Zip,
         strip_prefix: None,
     },
     Pin {
@@ -439,7 +439,7 @@ const JAVA_PINS: &[Pin] = &[
         url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz",
         sha256: "760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0",
         size: 141362230,
-    format: ArchiveFormat::TarGz,
+        format: ArchiveFormat::TarGz,
         strip_prefix: None,
     },
     Pin {
@@ -448,7 +448,7 @@ const JAVA_PINS: &[Pin] = &[
         url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5.1_2.tar.gz",
         sha256: "c37879e0d08eeb1baa69fcbb7758cd455b7b1c0ceab1e2a136ccb1713c530984",
         size: 140197557,
-    format: ArchiveFormat::TarGz,
+        format: ArchiveFormat::TarGz,
         strip_prefix: None,
     },
     Pin {
@@ -457,7 +457,7 @@ const JAVA_PINS: &[Pin] = &[
         url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_mac_hotspot_25.0.5.1_2.tar.gz",
         sha256: "b4b96fb7b9babd1b4faab1238e1835d0d7dd77b0690d220643c749a9ac00db36",
         size: 120339006,
-    format: ArchiveFormat::TarGz,
+        format: ArchiveFormat::TarGz,
         strip_prefix: None,
     },
     Pin {
@@ -466,7 +466,7 @@ const JAVA_PINS: &[Pin] = &[
         url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_aarch64_mac_hotspot_25.0.5.1_2.tar.gz",
         sha256: "248353ea41be39d5d2c1c67c7ce0ae4d1668966aacd0c5308464bc1be42f677b",
         size: 136452381,
-    format: ArchiveFormat::TarGz,
+        format: ArchiveFormat::TarGz,
         strip_prefix: None,
     },
 ];

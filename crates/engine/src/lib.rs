@@ -424,6 +424,12 @@ impl Engine {
             if matches!(spec.requires, Requires::Os(_)) {
                 err = err.with_details(serde_json::json!({"reason": "wrong_os", "tool": spec.id}));
             }
+            // Which engine is missing, for a caller that offers to install it (`engines_install`).
+            match spec.requires {
+                Requires::Engine(id) => err = err.with_details(serde_json::json!({"engine": id, "tool": spec.id})),
+                Requires::Ghidra => err = err.with_details(serde_json::json!({"engine": "ghidra", "tool": spec.id})),
+                _ => {}
+            }
             return Err(err);
         }
         if spec.effects.needs_consent() && opts.consent != Consent::Granted {

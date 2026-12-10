@@ -94,7 +94,8 @@ fn only(report: &InstallReport) -> &EngineResult {
 /// Nothing of an install is left in the store but engine folders.
 fn assert_no_leftovers(store: &Path) {
     let work = store.join(WORK_DIR);
-    let stages: Vec<_> = std::fs::read_dir(&work).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "dl").collect();
+    let stages: Vec<_> =
+        std::fs::read_dir(&work).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "dl").collect();
     assert!(stages.is_empty(), "stage folders left behind: {stages:?}");
 }
 
@@ -174,7 +175,8 @@ fn a_cut_off_download_continues_where_it_stopped() {
         let (zip, requests, calls) = (zip.clone(), requests.clone(), calls.clone());
         move |request| {
             requests.lock().unwrap().push(request.to_ascii_lowercase());
-            let wanted = request.to_ascii_lowercase().split("range: bytes=").nth(1).and_then(|r| r.split('-').next()).and_then(|n| n.trim().parse::<usize>().ok());
+            let wanted =
+                request.to_ascii_lowercase().split("range: bytes=").nth(1).and_then(|r| r.split('-').next()).and_then(|n| n.trim().parse::<usize>().ok());
             match (calls.fetch_add(1, Ordering::SeqCst), wanted) {
                 // The first answer promises everything and is cut short.
                 (0, _) => {
@@ -206,7 +208,12 @@ fn a_cut_off_download_continues_where_it_stopped() {
     let seen = requests.lock().unwrap().clone();
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert!(!seen[0].contains("range:") && seen[1].contains("range: bytes="), "the second request asks to continue: {seen:?}");
-    assert!(r.downloaded_bytes <= zip.len() as u64 + 1024 && r.downloaded_bytes >= zip.len() as u64, "nothing was fetched twice: {} of {}", r.downloaded_bytes, zip.len());
+    assert!(
+        r.downloaded_bytes <= zip.len() as u64 + 1024 && r.downloaded_bytes >= zip.len() as u64,
+        "nothing was fetched twice: {} of {}",
+        r.downloaded_bytes,
+        zip.len()
+    );
     assert_eq!(std::fs::read(store.path().join("yara").join("big.bin")).unwrap(), filler);
 }
 
@@ -432,7 +439,8 @@ fn a_recipe_lays_out_the_stage_prunes_and_adds_licences() {
     });
     let mut a = artifact(&[format!("{}/x.zip", zip_server.url)], &sha(&zip), zip.len() as u64);
     a.name = "pkg";
-    let licences: &'static [LicenceFile] = leak([LicenceFile { to: "licenses/pkg/LICENSE", url: leak_str(&format!("{}/LICENSE", licence_server.url)), sha256: leak_str(&sha(&licence_body)) }]);
+    let licences: &'static [LicenceFile] =
+        leak([LicenceFile { to: "licenses/pkg/LICENSE", url: leak_str(&format!("{}/LICENSE", licence_server.url)), sha256: leak_str(&sha(&licence_body)) }]);
     let recipes = yara_recipe(a, |r| {
         r.licences = licences;
         r.steps = leak([

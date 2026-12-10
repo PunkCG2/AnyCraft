@@ -5,6 +5,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod ai_cmd;
+mod engines_cmd;
 mod output;
 mod rebuild_cmd;
 mod setup_cmd;
@@ -49,6 +50,11 @@ pub struct Cli {
     /// Clean room for this run only, whatever Settings say: nothing inside a target is read.
     #[arg(long, global = true)]
     pub clean_room: bool,
+    /// When a tool needs an engine that isn't installed, ask here (y/N, with its size and licence;
+    /// adb shows Google's terms) whether to install it, then run the tool again once. With no
+    /// terminal to ask at, nothing is installed.
+    #[arg(long, global = true)]
+    pub install_missing: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -82,6 +88,11 @@ pub enum Command {
     Setup(setup_cmd::SetupArgs),
     /// Check the install, registrations, engines, AI backends and the MCP server.
     Doctor(setup_cmd::DoctorArgs),
+    /// Install the engines Craft Anything can use (`engines install --profile essential`, `--all`, `--engine tshark`).
+    Engines {
+        #[command(subcommand)]
+        command: engines_cmd::EnginesCommand,
+    },
     /// Remove Craft Anything's registrations and skill from agent apps.
     Uninstall(setup_cmd::UninstallArgs),
     /// List every tool.
@@ -330,6 +341,7 @@ fn run(mut cli: Cli) -> u8 {
         }
         Command::Setup(a) => setup_cmd::setup(a, f),
         Command::Doctor(a) => setup_cmd::doctor(a, f),
+        Command::Engines { command } => engines_cmd::run(command, f),
         Command::Uninstall(a) => setup_cmd::uninstall(a, f),
         Command::Commands => commands(f),
         Command::Capabilities => capabilities(&cli, f),
@@ -512,7 +524,7 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
     let Some((name, rest)) = args.split_first() else { return usage("missing command") };
     // Global flags written after the tool name land here; pick them out.
     let mut f = f;
-    let (mut allow_run_after, mut deep, mut clean_room) = (false, cli.deep, cli.clean_room);
+    let (mut allow_run_after, mut deep, mut clean_room, mut install_missing) = (false, cli.deep, cli.clean_room, cli.install_missing);
     let mut rest_args = Vec::new();
     let mut it = rest.iter().peekable();
     // `--format` and `--project` are left to tool_args when the tool has an option of that name
@@ -522,6 +534,7 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
             "--allow-run" => allow_run_after = true,
             "--deep" => deep = true,
             "--clean-room" => clean_room = true,
+            "--install-missing" => install_missing = true,
             "--json" if it.peek().is_none_or(|n| !(n.starts_with('{') || n.starts_with('@') || n.as_str() == "-")) => f = Format::Json,
             _ => rest_args.push(a.clone()),
         }
@@ -533,7 +546,7 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
     }
     // `run` already settled a --allow-run given before the tool name.
     let allow_run = cli.allow_run || allow_run_for(caller(), allow_run_after);
-    let mut cli = Cli { format: f, json: false, project: cli.project.clone(), allow_run, deep, clean_room, command: Command::Commands };
+    let mut cli = Cli { format: f, json: false, project: cli.project.clone(), allow_run, deep, clean_room, install_missing, command: Command::Commands };
     let mut engine = match make_engine(cli.project.as_deref(), cli.deep_for_run()) {
         Ok(e) => e,
         Err(e) => return fail(&e, f),
@@ -569,13 +582,36 @@ fn tool(cli: &Cli, args: &[String], f: Format) -> u8 {
         return 0;
     }
     let cancel = interrupt_token();
-    let result = match (&inv.open_path, spec.requires) {
-        (Some(path), _) => with_target(&engine, cli, &cancel, path, &inv.open_params, || engine.call(spec.id, inv.params.clone(), call_options(cli, &cancel))),
-        (None, Requires::Target) => {
-            return usage(&format!("{} needs a target: craft-anything-cli {} <path> …", spec.cli_name(), spec.cli_name()));
+    if inv.open_path.is_none() && spec.requires == Requires::Target {
+        return usage(&format!("{} needs a target: craft-anything-cli {} <path> …", spec.cli_name(), spec.cli_name()));
+    }
+    // An install shows what it is doing on stderr, as `engines install` does; stdout stays the result.
+    let printer = Arc::new(engines_cmd::LinePrinter::new());
+    let installing = spec.id == "engines_install";
+    let show = {
+        let printer = printer.clone();
+        move |p: craft_anything_engine::Progress| {
+            if installing {
+                printer.tool_progress(p.fraction, &p.message);
+            }
         }
-        (None, _) => engine.call(spec.id, inv.params.clone(), call_options(cli, &cancel)),
     };
+    let opts = || call_options(cli, &cancel).with_progress(&show);
+    let attempt = || match &inv.open_path {
+        Some(path) => with_target(&engine, cli, &cancel, path, &inv.open_params, || engine.call(spec.id, inv.params.clone(), opts())),
+        None => engine.call(spec.id, inv.params.clone(), opts()),
+    };
+    let mut result = attempt();
+    // A tool that needs an engine nobody installed: with --install-missing, ask, install, run it once more.
+    if let Err(e) = &result
+        && cli.install_missing
+        && spec.id != "engines_install"
+        && let Some(id) = engines_cmd::missing_engine(e)
+        && engines_cmd::offer_install(&id)
+    {
+        result = attempt();
+    }
+    printer.finish();
     match result {
         Ok(out) => {
             emit(&out.to_json(), f);

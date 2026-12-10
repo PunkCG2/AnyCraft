@@ -2,13 +2,15 @@
 
 `build-portable.ps1` builds a folder you can copy to any Windows x64 PC (or zip). Releases use the **lite** package:
 a small zip with Craft Anything and our own builds, plus `install-engines.ps1`, which downloads every third-party
-engine from its own project's site, with pinned SHA-256 checks, into the folder.
+engine from its own project's site, with pinned SHA-256 checks, into the folder. The script is a thin wrapper: the
+installer is `craft-anything-cli engines install` (the same one the app's first-run screen and the MCP server use),
+and every pin is in its engine table, `crates/engines/src/recipes.rs`.
 
 ```
 craft-anything-<version>-windows-x64-portable-lite\
   craft-anything.exe, craft-anything-cli.exe, portable.txt, README, licences, OFL-*.txt
   THIRD-PARTY-NOTICES.md, ENGINES.txt
-  install-engines.ps1, install-support\        the engine installer and its pinned extractor fetcher
+  install-engines.ps1                          wrapper around craft-anything-cli engines install
   CraftAnythingData\engines\                   binwalk, frida, unblob (our builds)
                                                + everything install-engines.ps1 adds
 ```
@@ -28,26 +30,46 @@ Useful parameters of `install-engines.ps1`:
 - `-Only ghidra,jadx` installs just those ids; `-Skip tshark,rtl433` leaves those out.
   Ids: `java ghidra adb jadx apktool vineflower rizin tshark yara rtl433 mitmdump gdb objdump unblob ilspy`.
 - `-Force` installs again even when the pinned version is already there (otherwise a re-run skips what is installed).
+- `-AcceptAndroidSdkTerms` accepts Google's Android SDK terms for adb (see below).
 - `-NoDoctor` skips the final check.
-- It prints a table with one row per engine (installed, already there, skipped, FAILED) and exits with 1 if any failed.
+- It prints a table with one row per engine (installed, already installed, skipped, failed) and exits with 1 if any failed.
 
-What it installs, and from where:
+The installer can also be run on its own, and installs only what you need:
+
+```
+craft-anything-cli engines list                          every engine and profile, with download and disk sizes
+craft-anything-cli engines install --profile essential   objdump, rizin, yara
+craft-anything-cli engines install --profile android     jadx, apktool, vineflower, adb (asks about Google's terms)
+craft-anything-cli engines install --engine tshark,gdb
+craft-anything-cli engines install --all
+```
+
+Profiles: `essential` (objdump, rizin, yara), `deep` (Ghidra and its Java), `android` (jadx, apktool, vineflower, adb),
+`firmware` (unblob's extractors; Binwalk and unblob themselves ship in the folder), `network` (tshark, mitmdump),
+`debug` (gdb), `all`. Progress is on stderr, the result as JSON on stdout. A downloaded file is checked against its
+pinned SHA-256 before anything is unpacked; a download that breaks off is retried, continued where it stopped when the
+server allows it, and fetched from a mirror where the recipe lists one (lzip's two Savannah mirrors).
+
+What it installs, and from where (every row is in `crates/engines/src/recipes.rs`, with URL, SHA-256, size, licence and
+check):
 
 | Ids | How |
 |---|---|
-| `java` (Eclipse Temurin 25), `ghidra`, `adb`, `jadx`, `apktool`, `vineflower`, `rizin` | `craft-anything-cli engines-install --engine <id>`: the pinned downloads in `crates/engines/src/table.rs` |
-| `tshark`, `yara`, `rtl433`, `mitmdump` | pinned downloads in the script (tshark: Wireshark's signed MSI unpacked with `msiexec /a`, no GUI, nothing installed) |
-| `gdb`, `objdump` | one pinned MinGW-w64 build from the mingw-builds project (GDB 17.2 with Python 3.14, binutils 2.47); only what they need is taken from the archive |
-| `unblob` | `install-support\fetch-extractors.ps1`: 7-Zip, unar, lz4, zstd, lzop, upx, xz, simg2img, lzip and libmagic (see `install-support\MANIFEST.md`) |
+| `java` (Eclipse Temurin 25), `ghidra`, `adb`, `jadx`, `apktool`, `vineflower`, `rizin` | the pinned downloads of `crates/engines/src/table.rs` (rizin: only `rizin.exe` and `share`) |
+| `tshark`, `yara`, `rtl433`, `mitmdump` | pinned downloads (tshark: Wireshark's signed MSI unpacked with `msiexec /a`, no GUI, nothing installed) |
+| `gdb`, `objdump` | one pinned MinGW-w64 build from the mingw-builds project (GDB 17.2 with Python 3.14, binutils 2.47), a 7z read by Windows' `tar.exe`; only what they need is taken from the archive; gdb is run (with its Python) before it is put in place |
+| `unblob` | 7-Zip, unar, lz4, zstd, lzop, upx, xz, simg2img, lzip and libmagic into `engines\unblob\bin` (see `unblob\extractors\MANIFEST.md`, kept as `engines\unblob\licenses\MANIFEST.md`). Skipped when `unblob.exe` isn't in the folder |
 | `ilspy` | the pinned `ilspycmd` NuGet package, if `dotnet` with a .NET 8+ runtime is on the PC; otherwise it says how to install .NET and skips |
 
 - **adb** is Google's Android SDK Platform-Tools, under Google's terms (https://developer.android.com/studio/terms).
-  Before downloading it the script shows that and asks for an explicit yes; `-AcceptAndroidSdkTerms` answers yes for
-  unattended runs. Without a yes, adb is skipped.
-- After each engine its licence text is copied into `engines\<id>\` (downloaded from the pinned tag of the upstream
-  repository when the archive has none). `engines\<id>\.craft-anything-pin` records which pin is installed.
-- Needs PowerShell 5.1 or 7, internet, `tar.exe` and `msiexec.exe` (both in Windows 10 and later). Nothing is
-  installed system-wide, PATH and the registry are not touched.
+  The installer never accepts them for you: it shows them and asks for an explicit yes at a terminal, or takes
+  `--accept-terms` (`-AcceptAndroidSdkTerms` here). Without a yes, adb is skipped and nothing is downloaded for it.
+- After each engine its licence text is in `engines\<id>\` (downloaded from the pinned tag of the upstream repository
+  when the archive has none, hash checked). `engines\<id>\.craft-anything-pin` records which pin is installed.
+- Each engine is built in a stage folder, checked, and only then swapped into place, so a failure or Ctrl-C never
+  leaves half an engine. Leftover partial downloads sit in `engines\.install\dl` and are continued by the next run.
+- Needs internet, `tar.exe` and `msiexec.exe` (both in Windows 10 and later). Nothing is installed system-wide,
+  PATH and the registry are not touched.
 
 ## For maintainers: building the package
 
@@ -67,7 +89,7 @@ with `cargo install`, about 10 minutes the first time), `-UnblobDist`, `-FridaDi
 `-GhidraPath` (copy an existing folder instead of downloading).
 
 **Lite** (`-Lite`) contains Craft Anything, its licences and the fonts' OFL, our own builds (Binwalk, frozen Frida, the unblob
-port without its third-party extractors), `install-engines.ps1`, `install-support\`, `THIRD-PARTY-NOTICES.md` and `ENGINES.txt`.
+port without its third-party extractors), `install-engines.ps1`, `THIRD-PARTY-NOTICES.md` and `ENGINES.txt`.
 No GPL or LGPL program from others, no Google adb, no Oracle JDK.
 
 **Full** (no `-Lite`) is the lite folder with `install-engines.ps1 -Skip adb` run inside it, so it holds every engine for
@@ -79,9 +101,10 @@ Before any zip the script deletes `engines\ghidra-cache`, every `config.toml`, `
 under `CraftAnythingData` (they can hold analysis data of someone's files), then checks that none is left and stops if
 one is.
 
-Changing a pin: the table in `crates/engines/src/table.rs` (java, ghidra, adb, jadx, apktool, vineflower, rizin), the
-`Invoke-Step` blocks and `$Lic` table in `install-engines.ps1` (everything else), and `unblob\extractors\fetch-extractors.ps1`
-(unblob's extractors). Update `THIRD-PARTY-NOTICES.md` in the same change.
+Changing a pin: the table in `crates/engines/src/table.rs` (java, ghidra, adb, jadx, apktool, vineflower, rizin) and the
+recipes in `crates/engines/src/recipes.rs` (everything else, and each engine's licences, sizes and checks); a test checks
+that every recipe is complete. `unblob\extractors\fetch-extractors.ps1` still builds the extractors for the unblob
+build below and must be kept in step with the unblob recipe. Update `THIRD-PARTY-NOTICES.md` in the same change.
 
 Not provided at all: a Chromium browser, Unity, Unreal, Godot (too big); the Wireshark GUI; LLDB (macOS only).
 
@@ -90,7 +113,7 @@ Not provided at all: a Chromium browser, Unity, Unreal, Godot (too big); the Wir
 unblob has no Windows support upstream. `unblob\` here builds a PyInstaller bundle (`unblob.exe` and its helpers) from the
 upstream commit `f946074` plus `unblob\patches\unblob\0001-*.patch` (that patch is the source of our change, see
 `THIRD-PARTY-NOTICES.md`). The engine table looks for `unblob.exe`. The extractor programs it calls are not part of the
-bundle we ship; `install-engines.ps1` puts them in `engines\unblob\bin`.
+bundle we ship; `craft-anything-cli engines install --engine unblob` (run by `install-engines.ps1`) puts them in `engines\unblob\bin`.
 
 `unblob\build-unblob.ps1` does: clone (sparse checkout without `tests/integration/**/__output__`, whose names are
 invalid on Windows) and patch, `uv venv` with Python 3.13, install the pyperscan wheel, editable unblob install

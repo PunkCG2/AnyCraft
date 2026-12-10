@@ -577,3 +577,60 @@ fn uninstall_text_shows_why_a_client_blocks_it_and_the_fix() {
     }
     assert_eq!(std::fs::read(cursor.join("mcp.json")).unwrap(), [0xffu8, 0xfe, 0x00]);
 }
+
+/// `engines install` prints its result as JSON on stdout and its progress on stderr, and never
+/// takes Google's adb terms for the person: without the flag and without a terminal to ask at,
+/// adb is refused before anything is downloaded.
+#[test]
+fn engines_install_refuses_adb_without_the_terms_and_downloads_nothing() {
+    let cfg = tempfile::tempdir().unwrap();
+    let out = cli(&["engines", "install", "--engine", "adb"], cfg.path());
+    assert_eq!(out.code, Some(1), "an engine named by id that wasn't installed is a failure");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["results"][0]["engine"], "adb");
+    assert_eq!(v["results"][0]["status"], "terms_not_accepted");
+    assert_eq!(v["results"][0]["terms"]["url"], "https://developer.android.com/studio/terms");
+    assert!(out.stderr_text().contains("terms not accepted"), "{}", out.stderr_text());
+    assert!(!cfg.path().join("engines").join("adb").exists());
+    // Through a profile it is skipped without failing the command.
+    let out = cli(&["engines", "install", "--profile", "android", "--engine", "adb"], cfg.path());
+    assert_eq!(out.code, Some(1), "still named by id");
+}
+
+#[test]
+fn engines_list_and_unknown_profiles() {
+    let cfg = tempfile::tempdir().unwrap();
+    let out = cli(&["engines", "list"], cfg.path());
+    assert!(out.success);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    for id in ["essential", "deep", "android", "firmware", "network", "debug", "all"] {
+        assert!(v["profiles"].as_array().unwrap().iter().any(|p| p["id"] == id), "{id}");
+    }
+    assert!(v["engines"].as_array().unwrap().iter().all(|e| e["download_bytes"].as_u64().unwrap() > 0));
+    let bad = cli(&["engines", "install", "--profile", "everything"], cfg.path());
+    assert_eq!(bad.code, Some(1));
+    assert_eq!(serde_json::from_slice::<Value>(&bad.stdout).unwrap()["error"]["code"], "bad_input");
+    // Naming nothing is not "everything".
+    assert_eq!(serde_json::from_slice::<Value>(&cli(&["engines", "install"], cfg.path()).stdout).unwrap()["error"]["code"], "bad_input");
+}
+
+/// `--install-missing` asks at a terminal; with none (a script, a pipe, this test) it installs
+/// nothing and says why, and the tool's own engine_missing error is the result.
+#[test]
+fn install_missing_never_installs_without_a_terminal() {
+    let cfg = tempfile::tempdir().unwrap();
+    let out = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+        .args(["--install-missing", "adb-devices-find"])
+        .env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path())
+        .env("PATH", cfg.path())
+        .timeout(Duration::from_secs(60))
+        .run()
+        .unwrap();
+    assert_eq!(out.code, Some(1), "{}", out.stderr_text());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["error"]["code"], "engine_missing");
+    assert_eq!(v["error"]["details"]["engine"], "adb");
+    assert!(out.stderr_text().contains("no terminal"), "{}", out.stderr_text());
+    assert!(!cfg.path().join("engines").exists(), "nothing was installed");
+}

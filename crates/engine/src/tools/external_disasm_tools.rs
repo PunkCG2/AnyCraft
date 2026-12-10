@@ -164,7 +164,9 @@ pub(super) fn locate_as(ctx: &Ctx<'_>, id: &str, code: ErrorCode) -> Result<Path
         // The same words as a tool that requires the engine: they say what's wrong with a path
         // that's set (missing, or a folder without the program) and whether Settings installs it.
         let (reason, remediation) = s.engine_not_found(id);
-        ToolError::new(code, reason).with_remediation(remediation)
+        let missing = ToolError::new(code, reason).with_remediation(remediation);
+        // Which engine, for a caller that offers to install it (`engines_install`).
+        if code == ErrorCode::EngineMissing { missing.with_details(serde_json::json!({"engine": id, "tool": ctx.tool})) } else { missing }
     })
 }
 

@@ -102,6 +102,7 @@ pub const TOOLS: &[&str] = &[
     "ai_models_list",
     "ai_model_set",
     "engines_list",
+    "engines_profiles_list",
     "engines_install",
     "engines_app_open",
     "engines_analysis_stop",

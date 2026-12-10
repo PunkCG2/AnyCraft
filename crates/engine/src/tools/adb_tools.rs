@@ -1420,6 +1420,8 @@ mod tests {
             let err = call_err(&e, id, json!({"serial": "emulator-5554", "device_path": "/sdcard", "output_directory": "/tmp/x", "count": 10}));
             assert_eq!(err.code, ErrorCode::EngineMissing, "{id} gave {:?}", err.code);
             assert!(err.remediation.is_some());
+            // Which engine, so a caller can offer to install it (`--install-missing`).
+            assert_eq!(err.details.as_ref().and_then(|d| d["engine"].as_str()), Some("adb"), "{id}");
         }
     }
 

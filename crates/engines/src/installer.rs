@@ -344,7 +344,8 @@ fn expand_in(env: &Env, selection: &Selection) -> Result<Vec<&'static str>, Tool
             Some(engine) => push(engine.id),
             None => {
                 let known: Vec<&str> = installable_in(env);
-                return Err(ToolError::invalid(format!("There is no engine called {e:?}.")).with_remediation(format!("Engines that can be installed here: {}.", known.join(", "))));
+                return Err(ToolError::invalid(format!("There is no engine called {e:?}."))
+                    .with_remediation(format!("Engines that can be installed here: {}.", known.join(", "))));
             }
         }
     }
@@ -383,10 +384,7 @@ fn catalog_in(env: &Env, store: &Path) -> Catalog {
     };
     let engines: Vec<EngineInfo> = installable_in(env).into_iter().filter_map(crate::engine).map(info).collect();
     let by_id: HashMap<&str, &EngineInfo> = engines.iter().map(|e| (e.id.as_str(), e)).collect();
-    let mut profiles: Vec<ProfileInfo> = recipes::PROFILES
-        .iter()
-        .map(|p| profile_info(p.id, p.title, p.summary, p.engines, &by_id))
-        .collect();
+    let mut profiles: Vec<ProfileInfo> = recipes::PROFILES.iter().map(|p| profile_info(p.id, p.title, p.summary, p.engines, &by_id)).collect();
     let every: Vec<&'static str> = installable_in(env);
     profiles.push(profile_info(recipes::ALL_PROFILE, "Everything", "Every engine Craft Anything can install on this computer.", &every, &by_id));
     Catalog { engines, profiles }
@@ -588,7 +586,10 @@ impl Run<'_> {
                 Install::Guided { how, .. } => how.to_string(),
                 _ => format!("Install {} by hand, then set its path in Settings → Engines.", engine.name),
             };
-            return Ok(Outcome::plain(Status::Unsupported, format!("{} can't be installed for you on {} ({}). {how}", engine.name, self.env.os, self.env.arch)));
+            return Ok(Outcome::plain(
+                Status::Unsupported,
+                format!("{} can't be installed for you on {} ({}). {how}", engine.name, self.env.os, self.env.arch),
+            ));
         };
         if recipe.kind == Kind::Guided {
             if let Some(o) = self.refused(recipe) {
@@ -625,7 +626,10 @@ impl Run<'_> {
         }
         let mut o = Outcome::plain(
             Status::TermsNotAccepted,
-            format!("{} is used under the {}: {}. Nothing was downloaded. Read them, and install again with the terms accepted.", recipe.engine, terms.name, terms.url),
+            format!(
+                "{} is used under the {}: {}. Nothing was downloaded. Read them, and install again with the terms accepted.",
+                recipe.engine, terms.name, terms.url
+            ),
         );
         o.terms = Some(terms);
         Some(o)
@@ -657,7 +661,8 @@ impl Run<'_> {
             }
             _ => {
                 get::install_java(store, cancel, &progress)?;
-                crate::in_store("java", store).ok_or_else(|| ToolError::new(ErrorCode::GarbledOutput, "Java was installed, but no java program was found in it."))?
+                crate::in_store("java", store)
+                    .ok_or_else(|| ToolError::new(ErrorCode::GarbledOutput, "Java was installed, but no java program was found in it."))?
             }
         };
         let inside = located.starts_with(store);
@@ -733,18 +738,10 @@ impl Run<'_> {
         let part = dir.join(format!("{}.part", dl.sha256));
         let mut fetched = 0u64;
         let what = dl.urls.first().and_then(|u| u.rsplit('/').next()).unwrap_or("download").to_string();
-        fetch_verified(
-            self.env,
-            &dl.urls,
-            dl.sha256,
-            &part,
-            &dest,
-            self.options.cancel.as_ref(),
-            &mut |phase, done, total, bytes_new| {
-                fetched += bytes_new;
-                emit.send(phase, done, total.or(dl.size), &what);
-            },
-        )?;
+        fetch_verified(self.env, &dl.urls, dl.sha256, &part, &dest, self.options.cancel.as_ref(), &mut |phase, done, total, bytes_new| {
+            fetched += bytes_new;
+            emit.send(phase, done, total.or(dl.size), &what);
+        })?;
         self.fetched.borrow_mut().insert(dl.sha256.to_string(), dest.clone());
         let fresh = self.counted.borrow_mut().insert(dl.sha256.to_string());
         Ok((dest, if fresh { fetched } else { 0 }))
@@ -769,9 +766,10 @@ impl Run<'_> {
                     std::fs::create_dir_all(&dest).map_err(|e| ToolError::io(dest.display(), e))?;
                     let strip = if strip.is_empty() { dl.strip } else { Some(strip) };
                     let filter = MemberFilter { include, exclude };
-                    let what = format!("unpacking {artifact}");
-                    emit.send(Phase::Extracting, 0, None, &what);
-                    extract(file, dl.format, &dest, strip, &filter, cancel, &|m| emit.send(Phase::Extracting, 0, None, m))?;
+                    emit.send(Phase::Extracting, 0, None, artifact);
+                    extract(file, dl.format, &dest, strip, &filter, cancel, &|m| {
+                        emit.send(Phase::Extracting, 0, None, &format!("{artifact} {}", m.trim_start_matches("unpacking ").trim()))
+                    })?;
                 }
                 Step::Place { artifact, from, to } => place(&scratch.join(artifact), stage, artifact, from, to)?,
                 Step::Prune(patterns) => prune(stage, patterns)?,
@@ -788,7 +786,7 @@ impl Run<'_> {
     }
 
     fn check(&self, recipe: &Recipe, stage: &Path, emit: &Emit<'_>) -> Result<(), ToolError> {
-        emit.send(Phase::Checking, 0, None, "checking the files");
+        emit.send(Phase::Checking, 0, None, "the files");
         for f in recipe.check.files.iter().copied().chain(recipe.licences.iter().map(|l| l.to)) {
             if !stage.join(f).exists() {
                 return Err(ToolError::new(ErrorCode::GarbledOutput, format!("{} was unpacked, but {f} isn't in it.", recipe.engine))
@@ -861,12 +859,26 @@ impl Plan {
         if uses_pin {
             let pin = engine.host_pin().or_else(|| engine.pin_for(std::env::consts::OS, std::env::consts::ARCH));
             let pin = pin.ok_or_else(|| ToolError::new(ErrorCode::NotSupported, format!("No pinned download for {} on this computer.", engine.name)))?;
-            downloads.push(Dl { key: "pin".into(), urls: vec![pin.url.to_string()], sha256: pin.sha256, size: Some(pin.size), format: pin.format, strip: pin.strip_prefix });
+            downloads.push(Dl {
+                key: "pin".into(),
+                urls: vec![pin.url.to_string()],
+                sha256: pin.sha256,
+                size: Some(pin.size),
+                format: pin.format,
+                strip: pin.strip_prefix,
+            });
         }
         let licences = recipe
             .licences
             .iter()
-            .map(|l| Dl { key: format!("licence:{}", l.to), urls: vec![l.url.to_string()], sha256: l.sha256, size: None, format: ArchiveFormat::File { name: "licence" }, strip: None })
+            .map(|l| Dl {
+                key: format!("licence:{}", l.to),
+                urls: vec![l.url.to_string()],
+                sha256: l.sha256,
+                size: None,
+                format: ArchiveFormat::File { name: "licence" },
+                strip: None,
+            })
             .collect();
         Ok(Plan { downloads, licences })
     }
@@ -1023,7 +1035,13 @@ fn hash_file(path: &Path, cancel: Option<&Cancel>, progress: &mut dyn FnMut(u64)
 
 /// One try at one URL: appends to `part` (asking the server to continue from its length when
 /// there is one). Returns whether it continued an earlier partial file.
-fn attempt_download(env: &Env, url: &str, part: &Path, cancel: Option<&Cancel>, progress: &mut dyn FnMut(Phase, u64, Option<u64>, u64)) -> Result<bool, Failed> {
+fn attempt_download(
+    env: &Env,
+    url: &str,
+    part: &Path,
+    cancel: Option<&Cancel>,
+    progress: &mut dyn FnMut(Phase, u64, Option<u64>, u64),
+) -> Result<bool, Failed> {
     if !url.starts_with("https://") {
         return Err(Failed { error: ToolError::invalid("engine downloads must use https"), retry: false });
     }
@@ -1042,7 +1060,10 @@ fn attempt_download(env: &Env, url: &str, part: &Path, cancel: Option<&Cancel>, 
             let from = range.strip_prefix("bytes ").and_then(|r| r.split('-').next()).and_then(|s| s.trim().parse::<u64>().ok());
             if from != Some(have) {
                 let _ = std::fs::remove_file(part);
-                return Err(Failed { error: ToolError::new(ErrorCode::EngineMissing, format!("The server continued {url} from the wrong place.")), retry: true });
+                return Err(Failed {
+                    error: ToolError::new(ErrorCode::EngineMissing, format!("The server continued {url} from the wrong place.")),
+                    retry: true,
+                });
             }
             (have, range.rsplit('/').next().and_then(|t| t.trim().parse::<u64>().ok()).or(content_length.map(|l| l + have)))
         }
@@ -1057,12 +1078,8 @@ fn attempt_download(env: &Env, url: &str, part: &Path, cancel: Option<&Cancel>, 
             return Err(Failed { error: install::status_error(s, url), retry: !permanent });
         }
     };
-    let mut file = if start > 0 {
-        std::fs::OpenOptions::new().append(true).open(part)
-    } else {
-        std::fs::File::create(part)
-    }
-    .map_err(|e| Failed::from(ToolError::io(part.display(), e)))?;
+    let mut file = if start > 0 { std::fs::OpenOptions::new().append(true).open(part) } else { std::fs::File::create(part) }
+        .map_err(|e| Failed::from(ToolError::io(part.display(), e)))?;
     let mut body = response.into_body().into_reader().take(MAX_DOWNLOAD_BYTES + 1);
     let mut got = start;
     let mut chunk = vec![0u8; 256 * 1024];
@@ -1083,7 +1100,8 @@ fn attempt_download(env: &Env, url: &str, part: &Path, cancel: Option<&Cancel>, 
         if got + n as u64 > MAX_DOWNLOAD_BYTES {
             let _ = std::fs::remove_file(part);
             return Err(Failed {
-                error: ToolError::new(ErrorCode::OverLimit, format!("The download is larger than {MAX_DOWNLOAD_BYTES} bytes.")).with_remediation("Install this engine by hand instead."),
+                error: ToolError::new(ErrorCode::OverLimit, format!("The download is larger than {MAX_DOWNLOAD_BYTES} bytes."))
+                    .with_remediation("Install this engine by hand instead."),
                 retry: false,
             });
         }
@@ -1093,7 +1111,10 @@ fn attempt_download(env: &Env, url: &str, part: &Path, cancel: Option<&Cancel>, 
     }
     file.flush().map_err(|e| Failed::from(ToolError::io(part.display(), e)))?;
     if total.is_some_and(|t| got < t) {
-        return Err(Failed::from(ToolError::new(ErrorCode::EngineMissing, format!("The download of {url} ended early ({got} of {} bytes).", total.unwrap_or(0)))));
+        return Err(Failed::from(ToolError::new(
+            ErrorCode::EngineMissing,
+            format!("The download of {url} ended early ({got} of {} bytes).", total.unwrap_or(0)),
+        )));
     }
     Ok(start > 0)
 }
@@ -1116,7 +1137,15 @@ impl ArchiveFormat {
 }
 
 /// Unpack a downloaded file into `dest`.
-fn extract(file: &Path, format: ArchiveFormat, dest: &Path, strip: Option<&str>, filter: &MemberFilter<'_>, cancel: Option<&Cancel>, report: &dyn Fn(&str)) -> Result<(), ToolError> {
+fn extract(
+    file: &Path,
+    format: ArchiveFormat,
+    dest: &Path,
+    strip: Option<&str>,
+    filter: &MemberFilter<'_>,
+    cancel: Option<&Cancel>,
+    report: &dyn Fn(&str),
+) -> Result<(), ToolError> {
     match format {
         ArchiveFormat::SevenZ => extract_7z(file, dest, strip, filter, cancel),
         ArchiveFormat::Msi => extract_msi(file, dest, cancel),
@@ -1300,9 +1329,7 @@ fn swap_one(from: &Path, to: &Path) -> Result<(), ToolError> {
     let _ = std::fs::remove_dir_all(&aside);
     let had = to.exists();
     if had {
-        std::fs::rename(to, &aside).map_err(|e| {
-            ToolError::io(to.display(), e).with_remediation("Close the program if it is running, then try again.")
-        })?;
+        std::fs::rename(to, &aside).map_err(|e| ToolError::io(to.display(), e).with_remediation("Close the program if it is running, then try again."))?;
     }
     if let Err(e) = std::fs::rename(from, to) {
         if had {
@@ -1321,10 +1348,8 @@ fn swap_one(from: &Path, to: &Path) -> Result<(), ToolError> {
 fn blank_java_override(launcher: &Path) -> Result<(), ToolError> {
     let Some(props) = launcher.parent().map(|d| d.join("launch.properties")) else { return Ok(()) };
     let Ok(text) = std::fs::read_to_string(&props) else { return Ok(()) };
-    let blanked: Vec<String> = text
-        .lines()
-        .map(|l| if l.trim_start().starts_with("JAVA_HOME_OVERRIDE") { "JAVA_HOME_OVERRIDE=".to_string() } else { l.to_string() })
-        .collect();
+    let blanked: Vec<String> =
+        text.lines().map(|l| if l.trim_start().starts_with("JAVA_HOME_OVERRIDE") { "JAVA_HOME_OVERRIDE=".to_string() } else { l.to_string() }).collect();
     std::fs::write(&props, blanked.join("\n") + "\n").map_err(|e| ToolError::io(props.display(), e))
 }
 

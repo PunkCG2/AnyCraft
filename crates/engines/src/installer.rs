@@ -366,6 +366,19 @@ pub fn catalog(store: &Path) -> Catalog {
     catalog_in(&Env::production(), store)
 }
 
+/// Whether the store holds this recipe's install. For a recipe installed here, the marker must
+/// match too: a program found in the folder is not enough, because some engines ship part of
+/// themselves with the package (unblob.exe comes in the zip; its extractors do not).
+fn installed_in_store(engine: &'static ExternalEngine, recipe: &Recipe, store: &Path) -> bool {
+    if crate::in_store(engine.id, store).is_none() {
+        return false;
+    }
+    if recipe.kind == Kind::Guided {
+        return true;
+    }
+    Plan::new(engine, recipe).is_ok_and(|plan| plan.is_current(&store.join(engine.store_folder()), &plan.pin_id(recipe)))
+}
+
 fn catalog_in(env: &Env, store: &Path) -> Catalog {
     let info = |engine: &'static ExternalEngine| {
         let recipe = env.recipe(engine.id);
@@ -374,7 +387,7 @@ fn catalog_in(env: &Env, store: &Path) -> Catalog {
             name: engine.name.to_string(),
             needed_for: engine.needed_for.to_string(),
             installable: recipe.is_some(),
-            installed: recipe.is_some() && crate::in_store(engine.id, store).is_some(),
+            installed: recipe.is_some_and(|r| installed_in_store(engine, r, store)),
             version: recipe.map(|r| r.version.to_string()),
             licence: recipe.map(|r| r.licence.to_string()),
             download_bytes: recipe.map_or(0, |r| r.download_bytes(env.os, env.arch)),

@@ -172,6 +172,11 @@ fn debug_link_verdicts_follow_the_crc_and_build_id() {
     assert!(l.mini_debuginfo.is_some());
     assert!(l.conventional_paths.iter().any(|p| p.contains(".build-id/ab/cdef01")));
     assert!(l.conventional_paths.iter().any(|p| p.starts_with("/opt/demo/bin/")));
+    assert!(l.conventional_paths.iter().any(|p| p == "/usr/lib/debug/opt/demo/bin/demo.debug"), "{:?}", l.conventional_paths);
+    // A Windows host directory never leaks into the POSIX debug directory.
+    let win = debug_links(&bytes, Some("E:\\work\\out\\")).unwrap();
+    assert!(win.conventional_paths.iter().any(|p| p == "/usr/lib/debug/work/out/demo.debug"), "{:?}", win.conventional_paths);
+    assert!(win.conventional_paths.iter().all(|p| !p.contains("debugE:")), "{:?}", win.conventional_paths);
     assert_eq!(debug_candidate_verdict(&l, &candidate).0, "matches");
     let mut other = candidate.clone();
     other.push(b'!');

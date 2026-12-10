@@ -100,7 +100,10 @@ pub struct Slice {
     pub cpusubtype: u32,
     pub offset: u64,
     pub size: u64,
-    pub align: Option<u32>,
+    /// Alignment in bytes (`1 << align_log2`); `None` for a thin file. 0 when the exponent is not representable.
+    pub align: Option<u64>,
+    /// The exponent as stored in the universal header.
+    pub align_log2: Option<u32>,
     pub universal: bool,
 }
 
@@ -139,13 +142,23 @@ pub fn slices(data: &[u8]) -> Result<Vec<Slice>, FormatError> {
                 cpusubtype: s.cpusubtype,
                 offset: s.offset,
                 size: s.size,
-                align: Some(s.align),
+                align: Some(1u64.checked_shl(s.align).unwrap_or(0)),
+                align_log2: Some(s.align),
                 universal: true,
             })
             .collect());
     }
     let h = header(data)?;
-    Ok(vec![Slice { arch: h.arch, cputype: h.cputype, cpusubtype: h.cpusubtype, offset: 0, size: data.len() as u64, align: None, universal: false }])
+    Ok(vec![Slice {
+        arch: h.arch,
+        cputype: h.cputype,
+        cpusubtype: h.cpusubtype,
+        offset: 0,
+        size: data.len() as u64,
+        align: None,
+        align_log2: None,
+        universal: false,
+    }])
 }
 
 /// The bytes of one slice.
@@ -616,6 +629,19 @@ mod tests {
         let d = parse_thin(&plist).unwrap();
         let b = d.section_bytes(&plist, "__TEXT", "__info_plist").unwrap();
         assert!(b.starts_with(b"<?xml"));
+    }
+
+    #[test]
+    fn slice_alignment_is_bytes_with_the_exponent_kept_apart() {
+        for s in slices(&fx::macho_universal()).unwrap() {
+            let log2 = s.align_log2.unwrap();
+            assert_eq!(s.align, Some(1u64 << log2));
+            let json = serde_json::to_value(&s).unwrap();
+            assert_eq!(json["align"], 1u64 << log2);
+            assert_eq!(json["align_log2"], log2);
+        }
+        let thin = slices(&fx::macho_signed()).unwrap();
+        assert!(thin[0].align.is_none() && thin[0].align_log2.is_none());
     }
 
     #[test]

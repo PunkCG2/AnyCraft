@@ -452,7 +452,11 @@ fn verification_fields(scheme: &str, data: &[u8]) -> Result<(), &'static str> {
         pos += 8;
     }
     let (attributes, end) = sl.at(pos).ok_or(INCOMPLETE)?;
-    if end != signed.len() || Lp::complete_items(attributes).ok_or(INCOMPLETE)?.iter().any(|item| item.len() < 4) {
+    // Android's v2 reader stops after the additional attributes and ignores what follows them
+    // inside the signed data (some signers pad it), so only v2 may carry trailing bytes; the
+    // signature still covers them. v3 and later must end exactly there.
+    let trailing_ok = scheme == "v2" && end <= signed.len();
+    if (end != signed.len() && !trailing_ok) || Lp::complete_items(attributes).ok_or(INCOMPLETE)?.iter().any(|item| item.len() < 4) {
         return Err(INCOMPLETE);
     }
     if algorithm_ids(signatures).ok_or(INCOMPLETE)? != algorithm_ids(digests).ok_or(INCOMPLETE)? {

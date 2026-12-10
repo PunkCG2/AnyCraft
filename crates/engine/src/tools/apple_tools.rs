@@ -456,7 +456,7 @@ fn apple_slices_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
             let h = macho_deps::slice_bytes(data, s).and_then(|b| macho_deps::header(b).ok());
             json!({
                 "architecture": s.arch, "cputype": format!("{:#x}", s.cputype), "cpusubtype": format!("{:#x}", s.cpusubtype),
-                "offset": s.offset, "size": s.size, "align": s.align.map(|a| 1u64.checked_shl(a).unwrap_or(0)),
+                "offset": s.offset, "size": s.size, "align": s.align, "align_log2": s.align_log2,
                 "file_type": h.as_ref().map(|h| h.filetype_name), "bits": h.as_ref().map(|h| if h.is64 { 64 } else { 32 }),
             })
         })

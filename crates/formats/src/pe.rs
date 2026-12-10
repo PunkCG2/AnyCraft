@@ -628,6 +628,11 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             exec: false,
         });
     }
+    // The /GS cookie in the load configuration is the stack protector; one function decides it
+    // for every tool.
+    if let Some(protected) = crate::pe_loadcfg::security_cookie_protects(crate::pe_loadcfg::load_config(data, &h, 1).as_ref()) {
+        b.mitigations.canary = Some(protected);
+    }
     b.entry = if h.entry_rva != 0 { h.image_va(u64::from(h.entry_rva)) } else { None };
     if h.entry_rva != 0 && b.entry.is_none() {
         b.warnings.push("the PE entry point exceeds the image address space".into());

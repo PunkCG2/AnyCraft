@@ -164,15 +164,11 @@ fn native_loadconfig_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         Some(v) if v["security_cookie"].is_null() => {
             mitigation("security cookie (stack protection)", "unknown", "the load configuration ends before the security-cookie field")
         }
-        Some(v) => {
-            let unused = has_flag("SECURITY_COOKIE_UNUSED");
-            let nonzero = v["security_cookie"]["va"] != "0x0";
-            mitigation(
-                "security cookie (stack protection)",
-                if nonzero && !unused { "present" } else { "absent" },
-                "the SecurityCookie pointer is set and the guard flags do not say it is unused",
-            )
-        }
+        Some(_) => mitigation(
+            "security cookie (stack protection)",
+            if pe_loadcfg::security_cookie_protects(lc.as_ref()) == Some(true) { "present" } else { "absent" },
+            "the SecurityCookie pointer is set and the guard flags do not say it is unused",
+        ),
     });
     mitigations.push(match flags {
         Some(_) => mitigation(

@@ -284,6 +284,7 @@ fn decode_function(
             reads: raw.reads,
             writes: raw.writes,
             sets_flags: false,
+            implicit: Default::default(),
         };
         insn.kind = kind_of(&insn.mnemonic);
         if let Some(m) = insn.ops.iter_mut().find_map(|o| if let Op::Mem(m) = o { Some(m) } else { None }) {

@@ -503,8 +503,12 @@ fn insn_json(st: &super::native_common::NativeState, t: &crate::session::OpenTar
         "flow": i.flow,
         "condition": i.cond,
         "references": i.refs.iter().filter(|r| st.img.is_mapped(**r)).map(|r| json!({"address": hex(*r), "name": name_of(t, &st.prog, *r), "string": st.prog.string_at(*r).map(|s| s.text.clone())})).collect::<Vec<_>>(),
-        "reads": i.reads,
-        "writes": i.writes,
+        // Registers include the implicit stack pointer and flags; memory says whether the instruction
+        // reads or writes memory, operand or stack.
+        "reads": i.all_reads(),
+        "writes": i.all_writes(),
+        "memory_reads": i.implicit.mem_reads,
+        "memory_writes": i.implicit.mem_writes,
     })
 }
 

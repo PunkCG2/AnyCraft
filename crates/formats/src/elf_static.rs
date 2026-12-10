@@ -870,6 +870,13 @@ pub struct DebugLinks {
     pub warnings: Vec<String>,
 }
 
+/// A directory as a POSIX path without a leading slash: drive letter and root removed.
+fn posix_directory(dir: &str) -> String {
+    let b = dir.as_bytes();
+    let rest = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' { dir.get(2..).unwrap_or("") } else { dir };
+    rest.trim_matches('/').to_string()
+}
+
 pub fn debug_links(data: &[u8], file_dir: Option<&str>) -> Result<DebugLinks, FormatError> {
     let img = ElfImage::parse(data)?;
     let mut out = DebugLinks { build_id: build_id(data), ..Default::default() };
@@ -919,11 +926,14 @@ pub fn debug_links(data: &[u8], file_dir: Option<&str>) -> Result<DebugLinks, Fo
         out.conventional_paths.push(format!("/usr/lib/debug/.build-id/{}/{}.debug", &id[..2], &id[2..]));
     }
     if let Some(l) = &out.debuglink {
-        let dir = file_dir.map(|d| d.trim_end_matches(['/', '\\']).to_string());
+        let dir = file_dir.map(|d| d.replace('\\', "/").trim_end_matches('/').to_string());
         if let Some(d) = &dir {
             out.conventional_paths.push(format!("{d}/{}", l.name));
             out.conventional_paths.push(format!("{d}/.debug/{}", l.name));
-            out.conventional_paths.push(format!("/usr/lib/debug{d}/{}", l.name));
+            // The global debug directory mirrors the image's directory as a POSIX path: a host
+            // drive letter is not part of it, so it is dropped rather than glued on.
+            let posix = posix_directory(d);
+            out.conventional_paths.push(if posix.is_empty() { format!("/usr/lib/debug/{}", l.name) } else { format!("/usr/lib/debug/{posix}/{}", l.name) });
         } else {
             out.conventional_paths.push(format!("<directory of the image>/{}", l.name));
             out.conventional_paths.push(format!("<directory of the image>/.debug/{}", l.name));

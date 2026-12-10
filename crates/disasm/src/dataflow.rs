@@ -90,6 +90,8 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
     out.truncated = param_node.len() < args.len();
     let mut remaining = max_nodes.saturating_sub(out.nodes.len());
     let mut blocks: Vec<Vec<Insn>> = Vec::new();
+    // (call address, register) pairs the model adds because a call may take any argument register.
+    let mut assumed_call_reads: BTreeSet<(u64, String)> = BTreeSet::new();
     let mut complete_blocks = Vec::new();
     for b in &f.blocks {
         if remaining == 0 {
@@ -117,6 +119,7 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
                 }
                 for r in args {
                     if !i.reads.iter().any(|x| x == r) {
+                        assumed_call_reads.insert((i.addr, (*r).to_string()));
                         i.reads.push((*r).to_string());
                     }
                 }
@@ -242,6 +245,12 @@ pub fn def_use(img: &Image, prog: &Program, f: &Function, max_nodes: usize, max_
                     continue;
                 }
                 for &d in cur.get(r).map(|s| s.iter().copied().collect::<Vec<_>>()).unwrap_or_default().iter() {
+                    // The callee's arity is unknown, so a call is assumed to take every argument
+                    // register; that guess must not turn an untouched incoming register into a
+                    // parameter, so no edge or use comes from it.
+                    if param_node.get(r) == Some(&d) && assumed_call_reads.contains(&(i.addr, r.clone())) {
+                        continue;
+                    }
                     if out.edges.len() >= max_edges {
                         out.truncated = true;
                         break;
@@ -372,6 +381,8 @@ mod tests {
         let main = p.function_by_name("main").unwrap();
         let du = def_use(&img, &p, main, 5000, 10000);
         assert!(du.effects.iter().any(|e| e.kind == "call" && e.text == "puts"));
+        // `main` reads no incoming register; a call's assumed arguments are not parameters.
+        assert!(du.parameters.is_empty(), "{:?}", du.parameters);
         assert!(du.effects.iter().any(|e| e.kind == "store"));
         let tiny = def_use(&img, &p, main, 3, 2);
         assert!(tiny.truncated);

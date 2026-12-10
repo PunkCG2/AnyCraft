@@ -106,6 +106,20 @@ pub fn guard_flag_names(flags: u32) -> Vec<&'static str> {
     out
 }
 
+/// Whether the image uses the `/GS` stack protector, from its load configuration (the value
+/// `load_config` returned). `None` when the configuration is missing or ends before the
+/// security-cookie field, so nothing can be said; `Some(true)` for a non-zero SecurityCookie
+/// pointer that the guard flags do not mark as unused.
+pub fn security_cookie_protects(load_config: Option<&Value>) -> Option<bool> {
+    let cookie = load_config?.get("security_cookie").filter(|c| !c.is_null())?;
+    let unused = load_config?
+        .get("control_flow_guard")
+        .and_then(|c| c.get("guard_flag_names"))
+        .and_then(Value::as_array)
+        .is_some_and(|f| f.iter().any(|x| x == "SECURITY_COOKIE_UNUSED"));
+    Some(cookie["va"] != "0x0" && !unused)
+}
+
 /// Read up to `max` 4-byte RVAs of a table of `count` entries, each `4 + stride` bytes.
 fn rva_table(data: &[u8], h: &PeHeaders, table_va: u64, count: u64, stride: usize, max: usize) -> Value {
     let r = Reader::new(data);
@@ -518,6 +532,35 @@ mod tests {
         let cut = load_config(&data, &h, 1).unwrap();
         assert_eq!(cut["control_flow_guard"]["function_table"]["listed"], 1);
         assert_eq!(cut["control_flow_guard"]["function_table"]["truncated"], true);
+    }
+
+    #[test]
+    fn security_cookie_protection_follows_the_pointer_and_the_unused_flag() {
+        let protects = |data: &[u8]| {
+            let h = crate::pe::headers(data).unwrap();
+            security_cookie_protects(load_config(data, &h, 1).as_ref())
+        };
+        let data = pe_with_directories(0x140);
+        assert_eq!(protects(&data), Some(true));
+        // The load-config block sits at file offset 0x200: cookie pointer at +88, guard flags at +144.
+        let mut zero = data.clone();
+        zero[0x200 + 88..0x200 + 96].fill(0);
+        assert_eq!(protects(&zero), Some(false));
+        let mut unused = data.clone();
+        let flags = u32::from_le_bytes(unused[0x200 + 144..0x200 + 148].try_into().unwrap()) | 0x800;
+        unused[0x200 + 144..0x200 + 148].copy_from_slice(&flags.to_le_bytes());
+        assert_eq!(protects(&unused), Some(false));
+        // A configuration that ends before the cookie field says nothing.
+        let mut short = data;
+        short[0x200..0x204].copy_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(protects(&short), None);
+    }
+
+    #[test]
+    fn binary_canary_agrees_with_the_load_config_cookie() {
+        let data = pe_with_directories(0x140);
+        let b = crate::binary::parse_binary(&data).unwrap();
+        assert_eq!(b.mitigations.canary, Some(true));
     }
 
     #[test]

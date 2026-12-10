@@ -18,6 +18,7 @@ enum Damage {
     TruncatedAttributes,
     MalformedAttribute,
     SignerTail,
+    SignedDataTail,
 }
 
 struct Fixture {
@@ -81,6 +82,9 @@ fn fixture(config: &Fixture) -> (Vec<u8>, u64, apk_sign::Signer) {
         Damage::TruncatedAttributes => signed.push(0),
         Damage::MalformedAttribute => signed.extend(lp(&lp(&[1, 2, 3]))),
         _ => signed.extend(lp(&lp(&[0x5a, 0, 0, 0, 1, 2, 3]))),
+    }
+    if matches!(config.damage, Damage::SignedDataTail) {
+        signed.extend([0; 4]);
     }
     let signature = crypto::rsa_sign_sha256(&signed);
     let mut signatures = Vec::new();
@@ -167,6 +171,17 @@ fn readable_prefixes_of_incomplete_signer_fields_do_not_verify() {
             let result = report(&Fixture { scheme, damage, ..Fixture::default() });
             assert!(!result.verified, "scheme {scheme:#x}, {damage:?}: {result:?}");
         }
+    }
+}
+
+#[test]
+fn only_a_v2_signer_may_carry_padding_after_its_attributes() {
+    let v2 = report(&Fixture { scheme: apk_sign::V2_ID, damage: Damage::SignedDataTail, ..Fixture::default() });
+    assert!(v2.verified, "{v2:?}");
+    assert!(v2.min_sdk.is_none() && v2.max_sdk.is_none(), "a v2 signer has no SDK range: {v2:?}");
+    for scheme in [apk_sign::V3_ID, apk_sign::V31_ID] {
+        let result = report(&Fixture { scheme, damage: Damage::SignedDataTail, ..Fixture::default() });
+        assert!(!result.verified, "scheme {scheme:#x}: {result:?}");
     }
 }
 

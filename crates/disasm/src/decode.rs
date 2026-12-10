@@ -262,6 +262,17 @@ pub enum Kind {
     Other,
 }
 
+/// What an instruction does besides its listed operands: the stack pointer and flags registers
+/// it uses, and whether it touches memory. Kept apart from `reads`/`writes` so def-use and
+/// pseudo-code, which track data registers, do not see every push and call as a stack rewrite.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Implicit {
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
+    pub mem_reads: bool,
+    pub mem_writes: bool,
+}
+
 /// A decoded instruction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Insn {
@@ -282,15 +293,43 @@ pub struct Insn {
     pub reads: Vec<String>,
     pub writes: Vec<String>,
     pub sets_flags: bool,
+    #[serde(skip)]
+    pub implicit: Implicit,
 }
 
 impl Insn {
+    /// Every register read, including the implicit stack pointer and flags.
+    pub fn all_reads(&self) -> Vec<String> {
+        let mut v = self.reads.clone();
+        for r in &self.implicit.reads {
+            push_unique(&mut v, r.clone());
+        }
+        v
+    }
+
+    /// Every register written, including the implicit stack pointer and flags.
+    pub fn all_writes(&self) -> Vec<String> {
+        let mut v = self.writes.clone();
+        for r in &self.implicit.writes {
+            push_unique(&mut v, r.clone());
+        }
+        v
+    }
     pub fn text(&self) -> String {
         if self.operands.is_empty() { self.mnemonic.clone() } else { format!("{} {}", self.mnemonic, self.operands) }
     }
 
     pub fn end(&self) -> u64 {
         self.addr.wrapping_add(u64::from(self.len))
+    }
+}
+
+/// Memory access of an ARM instruction, from its kind (loads read, stores write).
+fn memory_by_kind(kind: Kind) -> Implicit {
+    Implicit {
+        mem_reads: matches!(kind, Kind::Load | Kind::LoadPair | Kind::Pop),
+        mem_writes: matches!(kind, Kind::Store | Kind::StorePair | Kind::Push),
+        ..Implicit::default()
     }
 }
 
@@ -499,11 +538,52 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
     }
     let mut reads = Vec::new();
     let mut writes = Vec::new();
+    let mut implicit = Implicit::default();
     let mut factory = InstructionInfoFactory::new();
     let info = factory.info(&ins);
+    for m in info.used_memory() {
+        match m.access() {
+            OpAccess::Read | OpAccess::CondRead => implicit.mem_reads = true,
+            OpAccess::Write | OpAccess::CondWrite => implicit.mem_writes = true,
+            OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                implicit.mem_reads = true;
+                implicit.mem_writes = true;
+            }
+            _ => {}
+        }
+    }
+    // The return address and pushed values live on the stack, which the operand list does not show.
+    match mnem {
+        Mnemonic::Push | Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq | Mnemonic::Pusha | Mnemonic::Pushad | Mnemonic::Enter => {
+            implicit.mem_writes = true
+        }
+        Mnemonic::Pop | Mnemonic::Popf | Mnemonic::Popfd | Mnemonic::Popfq | Mnemonic::Popa | Mnemonic::Popad | Mnemonic::Leave => implicit.mem_reads = true,
+        _ => {}
+    }
+    match flow {
+        Flow::Call { .. } | Flow::IndirectCall { .. } => implicit.mem_writes = true,
+        Flow::Return => implicit.mem_reads = true,
+        _ => {}
+    }
+    if ins.rflags_read() != 0 {
+        push_unique(&mut implicit.reads, "rflags".into());
+    }
+    if ins.rflags_modified() != 0 {
+        push_unique(&mut implicit.writes, "rflags".into());
+    }
     for u in info.used_registers() {
         let Some(n) = full_name(u.register()) else { continue };
         if n == "rsp" && matches!(kind, Kind::Push | Kind::Pop | Kind::Call | Kind::Ret) {
+            // Implicit stack adjustment: reported on its own, not as a data-register effect.
+            match u.access() {
+                OpAccess::Read | OpAccess::CondRead => push_unique(&mut implicit.reads, n),
+                OpAccess::Write | OpAccess::CondWrite => push_unique(&mut implicit.writes, n),
+                OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+                    push_unique(&mut implicit.reads, n.clone());
+                    push_unique(&mut implicit.writes, n);
+                }
+                _ => {}
+            }
             continue;
         }
         match u.access() {
@@ -547,7 +627,7 @@ fn decode_x86(bitness: u32, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> 
     } else {
         (format!("{mnem:?}").to_ascii_lowercase(), String::new())
     };
-    Some(Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags: ins.rflags_modified() != 0 })
+    Some(Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags: ins.rflags_modified() != 0, implicit })
 }
 
 fn full_name_str(r: &str) -> Option<String> {
@@ -1015,7 +1095,8 @@ fn decode_a64(bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
         Some(ops) => (Kind::Mov, ops),
         None => (kind, ops),
     };
-    Some(Insn { addr, len: 4, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags })
+    let implicit = memory_by_kind(kind);
+    Some(Insn { addr, len: 4, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags, implicit })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1238,7 +1319,22 @@ fn decode_a32(mode: Mode, bytes: &[u8], addr: u64, fmt: bool) -> Option<Insn> {
     };
     let (mnemonic, operands) = if fmt { split_text(&inst.to_string()) } else { (name, String::new()) };
     let operands = absolutize(&operands, addr.wrapping_add(pc_bias));
-    Some(Insn { addr, len, mnemonic, operands, kind, flow, cond, refs, ops, reads, writes, sets_flags: inst.s || matches!(kind, Kind::Cmp | Kind::Test) })
+    let implicit = memory_by_kind(kind);
+    Some(Insn {
+        addr,
+        len,
+        mnemonic,
+        operands,
+        kind,
+        flow,
+        cond,
+        refs,
+        ops,
+        reads,
+        writes,
+        sets_flags: inst.s || matches!(kind, Kind::Cmp | Kind::Test),
+        implicit,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

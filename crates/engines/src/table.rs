@@ -19,6 +19,14 @@ pub enum ArchiveFormat {
     TarGz,
     /// An xz-compressed tar.
     TarXz,
+    /// A zstd-compressed tar (MSYS2 packages).
+    TarZst,
+    /// A 7-Zip archive. No 7z crate is in the lock file, so it is read by Windows' own `tar.exe`
+    /// (bsdtar reads 7z); other systems have no pin in this format.
+    SevenZ,
+    /// A Windows Installer package, unpacked by an administrative install (`msiexec /a`): files are
+    /// copied out, nothing is installed and no administrator rights are needed. Windows only.
+    Msi,
     /// Not an archive: the download itself, saved as `name` (a single `.jar`). [`crate::locate`]
     /// finds it in the engine's store folder by that name.
     File {
@@ -37,6 +45,9 @@ pub struct Pin {
     pub url: &'static str,
     /// The SHA-256 of that file (lowercase hex), checked against the publisher's own checksum.
     pub sha256: &'static str,
+    /// The size of the download in bytes (as the server reports it), for "about 90 MB" and the
+    /// progress total.
+    pub size: u64,
     pub format: ArchiveFormat,
     /// A leading archive folder to strip (platform-tools zips wrap everything in `platform-tools/`).
     pub strip_prefix: Option<&'static str>,
@@ -55,6 +66,9 @@ pub enum Install {
     Manual,
     /// [`crate::install::install`] downloads, verifies and unpacks one of these pins.
     Pinned(&'static [Pin]),
+    /// Installed by [`crate::installer`] from the recipes in [`crate::recipes`] (several
+    /// downloads, an unpack plan, licence files, a check). No recipe for this host: by hand.
+    Managed,
     /// A dedicated setup flow uses these pins (Ghidra and the Java it runs on); `how` says where.
     /// `folder` is where that flow unpacks it in the engine store, which is where it's found.
     Guided { pins: &'static [Pin], how: &'static str, folder: &'static str },
@@ -147,14 +161,14 @@ impl ExternalEngine {
     pub fn store_folder(&self) -> &'static str {
         match self.install {
             Install::Guided { folder, .. } => folder,
-            Install::Manual | Install::Pinned(_) => self.id,
+            Install::Manual | Install::Pinned(_) | Install::Managed => self.id,
         }
     }
 
     /// The pins for this engine, whether a generic or a guided install uses them.
     pub fn pins(&self) -> &'static [Pin] {
         match self.install {
-            Install::Manual => &[],
+            Install::Manual | Install::Managed => &[],
             Install::Pinned(p) | Install::Guided { pins: p, .. } => p,
         }
     }
@@ -162,6 +176,11 @@ impl ExternalEngine {
     /// The pin for a host OS and architecture, if there is one.
     pub fn pin_for(&self, os: &str, arch: &str) -> Option<&'static Pin> {
         self.pins().iter().find(|p| p.matches(os, arch))
+    }
+
+    /// Whether Craft Anything can install it on this computer: a pin or a recipe for this host.
+    pub fn installable_here(&self) -> bool {
+        self.host_pin().is_some() || crate::recipes::recipe_for(self.id, std::env::consts::OS, std::env::consts::ARCH).is_some()
     }
 
     /// The pin for this computer, if there is one.
@@ -311,7 +330,8 @@ const ADB_PINS: &[Pin] = &[
         arch: None,
         url: "https://dl.google.com/android/repository/platform-tools_r37.0.1-linux.zip",
         sha256: "d230f13842f60f782a8645f9c813f8f845bf36089ea7289f28c48f17979313f1",
-        format: ArchiveFormat::Zip,
+        size: 9054187,
+    format: ArchiveFormat::Zip,
         strip_prefix: Some("platform-tools/"),
     },
     Pin {
@@ -319,7 +339,8 @@ const ADB_PINS: &[Pin] = &[
         arch: None,
         url: "https://dl.google.com/android/repository/platform-tools_r37.0.1-darwin.zip",
         sha256: "ee39ad5967e95c2a07f04dbcbde96b1a0c916ba376096db5d2f498b7727a5d1d",
-        format: ArchiveFormat::Zip,
+        size: 16110554,
+    format: ArchiveFormat::Zip,
         strip_prefix: Some("platform-tools/"),
     },
     Pin {
@@ -327,7 +348,8 @@ const ADB_PINS: &[Pin] = &[
         arch: None,
         url: "https://dl.google.com/android/repository/platform-tools_r37.0.1-win.zip",
         sha256: "45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99",
-        format: ArchiveFormat::Zip,
+        size: 8044989,
+    format: ArchiveFormat::Zip,
         strip_prefix: Some("platform-tools/"),
     },
 ];
@@ -339,6 +361,7 @@ const VINEFLOWER_PINS: &[Pin] = &[Pin {
     arch: None,
     url: "https://github.com/Vineflower/vineflower/releases/download/1.12.0/vineflower-1.12.0.jar",
     sha256: "1dfcfe974395734fa467ce620661c7623d05ba83670de0529b1fbd63ff548b9d",
+    size: 1633863,
     format: ArchiveFormat::File { name: "vineflower.jar" },
     strip_prefix: None,
 }];
@@ -351,6 +374,7 @@ const RIZIN_PINS: &[Pin] = &[Pin {
     arch: Some("x86_64"),
     url: "https://github.com/rizinorg/rizin/releases/download/v0.9.1/rizin-windows-static-v0.9.1.zip",
     sha256: "2d14e0a6ecba1196dcd742d63de83bbaffed2a7a78ef5a0a9b4e92a0f73d1d28",
+    size: 115391593,
     format: ArchiveFormat::Zip,
     strip_prefix: Some("rizin-win-installer-vs2019_static-64/"),
 }];
@@ -362,6 +386,7 @@ const APKTOOL_PINS: &[Pin] = &[Pin {
     arch: None,
     url: "https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar",
     sha256: "dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423",
+    size: 15478013,
     format: ArchiveFormat::File { name: "apktool.jar" },
     strip_prefix: None,
 }];
@@ -373,6 +398,7 @@ const JADX_PINS: &[Pin] = &[Pin {
     arch: None,
     url: "https://github.com/skylot/jadx/releases/download/v1.5.6/jadx-1.5.6.zip",
     sha256: "545ea2be9c242511bc145755cf4bda2485ade42966e096f8b4d3da2a230e8974",
+    size: 72646741,
     format: ArchiveFormat::Zip,
     strip_prefix: None,
 }];
@@ -383,6 +409,7 @@ const GHIDRA_PINS: &[Pin] = &[Pin {
     arch: None,
     url: "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip",
     sha256: "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67",
+    size: 569712708,
     format: ArchiveFormat::Zip,
     strip_prefix: None,
 }];
@@ -402,7 +429,8 @@ const JAVA_PINS: &[Pin] = &[
         arch: Some("x86_64"),
         url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip",
         sha256: "849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b",
-        format: ArchiveFormat::Zip,
+        size: 141295462,
+    format: ArchiveFormat::Zip,
         strip_prefix: None,
     },
     Pin {
@@ -410,7 +438,8 @@ const JAVA_PINS: &[Pin] = &[
         arch: Some("x86_64"),
         url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz",
         sha256: "760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0",
-        format: ArchiveFormat::TarGz,
+        size: 141362230,
+    format: ArchiveFormat::TarGz,
         strip_prefix: None,
     },
     Pin {
@@ -418,7 +447,8 @@ const JAVA_PINS: &[Pin] = &[
         arch: Some("aarch64"),
         url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5.1_2.tar.gz",
         sha256: "c37879e0d08eeb1baa69fcbb7758cd455b7b1c0ceab1e2a136ccb1713c530984",
-        format: ArchiveFormat::TarGz,
+        size: 140197557,
+    format: ArchiveFormat::TarGz,
         strip_prefix: None,
     },
     Pin {
@@ -426,7 +456,8 @@ const JAVA_PINS: &[Pin] = &[
         arch: Some("x86_64"),
         url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_mac_hotspot_25.0.5.1_2.tar.gz",
         sha256: "b4b96fb7b9babd1b4faab1238e1835d0d7dd77b0690d220643c749a9ac00db36",
-        format: ArchiveFormat::TarGz,
+        size: 120339006,
+    format: ArchiveFormat::TarGz,
         strip_prefix: None,
     },
     Pin {
@@ -434,7 +465,8 @@ const JAVA_PINS: &[Pin] = &[
         arch: Some("aarch64"),
         url: "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_aarch64_mac_hotspot_25.0.5.1_2.tar.gz",
         sha256: "248353ea41be39d5d2c1c67c7ce0ae4d1668966aacd0c5308464bc1be42f677b",
-        format: ArchiveFormat::TarGz,
+        size: 136452381,
+    format: ArchiveFormat::TarGz,
         strip_prefix: None,
     },
 ];
@@ -459,6 +491,27 @@ const fn manual(
         known_roots: NO_ROOTS,
         path_setting: true,
         install: Install::Manual,
+    }
+}
+
+const fn managed(
+    id: &'static str,
+    name: &'static str,
+    needed_for: &'static str,
+    exes: &'static [&'static str],
+    exes_windows: &'static [&'static str],
+) -> ExternalEngine {
+    ExternalEngine {
+        id,
+        name,
+        needed_for,
+        exes,
+        exes_windows,
+        known_paths: NO_PATHS,
+        package_paths: NO_PKG_PATHS,
+        known_roots: NO_ROOTS,
+        path_setting: true,
+        install: Install::Managed,
     }
 }
 
@@ -539,12 +592,12 @@ pub const ENGINES: &[ExternalEngine] = &[
         install: Install::Manual,
     },
     manual("frida", "Frida", "Tracing apps while they run", &["frida"], &["frida.exe"]),
-    manual("gdb", "GDB", "Debugging native programs", &["gdb"], &["gdb.exe"]),
+    managed("gdb", "GDB", "Debugging native programs", &["gdb"], &["gdb.exe"]),
     manual("lldb", "LLDB", "Debugging Apple apps", &["lldb"], &["lldb.exe"]),
-    manual("mitmdump", "mitmproxy (mitmdump)", "Recording an app's network traffic", &["mitmdump"], &["mitmdump.exe"]),
+    managed("mitmdump", "mitmproxy (mitmdump)", "Recording an app's network traffic", &["mitmdump"], &["mitmdump.exe"]),
     manual("binwalk", "Binwalk", "Firmware carving (a second opinion)", &["binwalk"], &["binwalk.exe"]),
-    manual("unblob", "Unblob", "Firmware unpacking (a second opinion)", &["unblob"], &["unblob.exe"]),
-    manual("ilspy", "ILSpy command line (ilspycmd)", ".NET decompiling (a second opinion)", &["ilspycmd"], &["ilspycmd.exe"]),
+    managed("unblob", "Unblob", "Firmware unpacking (a second opinion)", &["unblob"], &["unblob.exe"]),
+    managed("ilspy", "ILSpy command line (ilspycmd)", ".NET decompiling (a second opinion)", &["ilspycmd"], &["ilspycmd.exe"]),
     ExternalEngine {
         id: "java",
         name: "Java runtime",
@@ -557,9 +610,9 @@ pub const ENGINES: &[ExternalEngine] = &[
         path_setting: true,
         install: Install::Guided { pins: JAVA_PINS, how: GHIDRA_SETUP, folder: crate::ghidra::get::JAVA_FOLDER },
     },
-    manual("tshark", "Wireshark (tshark)", "Reading packet captures (a second opinion)", &["tshark"], &["tshark.exe"]),
-    manual("yara", "YARA", "Scanning files with rules you supply", &["yara"], &["yara64.exe", "yara.exe"]),
-    manual("objdump", "objdump (GNU binutils or LLVM)", "Disassembly (a second opinion)", &["objdump", "llvm-objdump"], &["objdump.exe", "llvm-objdump.exe"]),
+    managed("tshark", "Wireshark (tshark)", "Reading packet captures (a second opinion)", &["tshark"], &["tshark.exe"]),
+    managed("yara", "YARA", "Scanning files with rules you supply", &["yara"], &["yara64.exe", "yara.exe"]),
+    managed("objdump", "objdump (GNU binutils or LLVM)", "Disassembly (a second opinion)", &["objdump", "llvm-objdump"], &["objdump.exe", "llvm-objdump.exe"]),
     ExternalEngine {
         id: "rizin",
         name: "Rizin",
@@ -572,7 +625,7 @@ pub const ENGINES: &[ExternalEngine] = &[
         path_setting: true,
         install: Install::Pinned(RIZIN_PINS),
     },
-    manual("rtl433", "rtl_433", "Decoding radio recordings", &["rtl_433"], &["rtl_433.exe"]),
+    managed("rtl433", "rtl_433", "Decoding radio recordings", &["rtl_433"], &["rtl_433.exe"]),
     ExternalEngine {
         id: "vineflower",
         name: "Vineflower",
@@ -628,6 +681,7 @@ mod tests {
                 assert!(p.url.starts_with("https://"), "{}: {}", e.id, p.url);
                 assert!(!p.url.contains("latest"), "{}: moving link {}", e.id, p.url);
                 assert_eq!(p.sha256.len(), 64, "{}: {}", e.id, p.url);
+                assert!(p.size > 0, "{}: {} needs its size (the progress total and the size shown)", e.id, p.url);
                 assert!(p.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}: sha256 must be lowercase hex", e.id);
                 assert!(p.os.is_none_or(|o| ["linux", "macos", "windows"].contains(&o)), "{}", e.id);
                 assert!(p.arch.is_none_or(|a| ["x86_64", "aarch64"].contains(&a)), "{}", e.id);

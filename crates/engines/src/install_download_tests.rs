@@ -8,15 +8,16 @@ use std::thread::{self, JoinHandle};
 const PAYLOAD: &[u8] = b"engine archive fixture";
 const SIGNATURE: &str = "signed-query-must-stay-private";
 
-struct Server {
-    url: String,
-    seen: Arc<AtomicUsize>,
+pub(crate) struct Server {
+    pub(crate) url: String,
+    pub(crate) seen: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Server {
-    fn start(tls: Option<Arc<rustls::ServerConfig>>, reply: impl Fn(&str) -> String + Send + 'static) -> Self {
+    /// A server on this computer that answers every request with `reply(request headers)`.
+    pub(crate) fn start<R: Into<Vec<u8>>>(tls: Option<Arc<rustls::ServerConfig>>, reply: impl Fn(&str) -> R + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("{}://localhost:{}", if tls.is_some() { "https" } else { "http" }, listener.local_addr().unwrap().port());
@@ -55,7 +56,7 @@ impl Drop for Server {
     }
 }
 
-fn respond(stream: &mut (impl Read + Write), count: &AtomicUsize, reply: &impl Fn(&str) -> String) {
+fn respond<R: Into<Vec<u8>>>(stream: &mut (impl Read + Write), count: &AtomicUsize, reply: &impl Fn(&str) -> R) {
     let mut header = Vec::new();
     let mut byte = [0];
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -69,8 +70,8 @@ fn respond(stream: &mut (impl Read + Write), count: &AtomicUsize, reply: &impl F
         return;
     }
     count.fetch_add(1, Ordering::SeqCst);
-    let response = reply(&String::from_utf8_lossy(&header));
-    let _ = stream.write_all(response.as_bytes());
+    let response: Vec<u8> = reply(&String::from_utf8_lossy(&header)).into();
+    let _ = stream.write_all(&response);
     let _ = stream.flush();
 }
 
@@ -82,13 +83,14 @@ fn payload(_: &str) -> String {
     format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", PAYLOAD.len(), String::from_utf8_lossy(PAYLOAD))
 }
 
-struct Tls {
-    server: Arc<rustls::ServerConfig>,
-    agent: ureq::Agent,
+/// A TLS setup where only this client trusts the server's runtime-generated certificate.
+pub(crate) struct Tls {
+    pub(crate) server: Arc<rustls::ServerConfig>,
+    pub(crate) agent: ureq::Agent,
 }
 
 impl Tls {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = key.cert.der().clone();
         let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());

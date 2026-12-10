@@ -14,11 +14,13 @@ pub mod game;
 pub mod gdb;
 pub mod ghidra;
 pub mod install;
+pub mod installer;
 pub mod jadx;
 pub mod java;
 #[cfg(test)]
 mod known_roots_tests;
 pub mod mcp_client;
+pub mod recipes;
 pub mod rizin;
 pub mod table;
 pub mod version;
@@ -66,7 +68,7 @@ pub fn display_name(id: &str) -> &'static str {
 pub fn not_found_help(id: &str, set: Option<&Path>, flatpak: bool) -> (String, String) {
     let name = display_name(id);
     // Settings → Engines can only install what has pins; these the person installs themselves.
-    let manual = engine(id).is_some_and(|e| matches!(e.install, Install::Manual));
+    let manual = engine(id).is_some_and(|e| matches!(e.install, Install::Manual) || (matches!(e.install, Install::Managed) && !e.installable_here()));
     let program = engine(id).and_then(|e| e.host_exes().first().copied());
     let reason = match set {
         // A folder that's there: what's missing is the program in it.

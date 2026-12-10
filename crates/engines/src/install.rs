@@ -35,7 +35,7 @@ const MAX_ENTRIES: usize = 20_000;
 pub fn pinned(engine_id: &str, os: &str, arch: &str) -> Option<&'static Pin> {
     match crate::engine(engine_id)?.install {
         Install::Pinned(pins) => pins.iter().find(|p| p.matches(os, arch)),
-        Install::Manual | Install::Guided { .. } => None,
+        Install::Manual | Install::Guided { .. } | Install::Managed => None,
     }
 }
 
@@ -52,11 +52,13 @@ pub struct InstallReport {
     pub located: Option<PathBuf>,
 }
 
-/// Download, verify and install `engine_id` into `store_dir` from its pin in the engine table.
+/// Download, verify and install one engine into `store_dir`, by [`crate::installer`] (which also
+/// installs profiles, shows progress by phase and takes the terms an engine such as adb needs:
+/// this one never accepts them, so adb is refused here).
 ///
-/// `expect_sha256` (64 hex), when given, must equal the pinned hash: it confirms what the caller
-/// expects and can never replace the pin. `report` receives short progress lines. Honours `cancel`
-/// between download chunks.
+/// `expect_sha256` (64 hex), when given, must equal the engine's pinned hash: it confirms what the
+/// caller expects and can never replace the pin. `report` receives short progress lines. Honours
+/// `cancel` between download chunks.
 pub fn install(
     engine_id: &str,
     store_dir: &Path,
@@ -64,6 +66,7 @@ pub fn install(
     cancel: Option<Cancel>,
     report: &dyn Fn(&str),
 ) -> Result<InstallReport, ToolError> {
+    use crate::installer::{self, Options, Selection};
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     // A malformed hash is the caller's mistake on every system, so it's named before what this
     // one can't install (FreeBSD has no pinned adb).
@@ -75,8 +78,7 @@ pub fn install(
         ToolError::new(ErrorCode::NotSupported, format!("There is no engine called {engine_id:?}."))
             .with_remediation("See Settings → Engines for the engines Craft Anything knows.")
     })?;
-    let pins = match engine.install {
-        Install::Pinned(pins) => pins,
+    match engine.install {
         Install::Guided { how, .. } => {
             return Err(ToolError::new(ErrorCode::NotSupported, format!("{} is installed by its own setup, not here.", engine.name)).with_remediation(how));
         }
@@ -84,63 +86,65 @@ pub fn install(
             return Err(ToolError::new(ErrorCode::NotSupported, format!("Craft Anything doesn't install {} for you.", engine.name))
                 .with_remediation("Install it by hand and set its path in Settings → Engines."));
         }
-    };
-    let pin = pins.iter().find(|p| p.matches(os, arch)).ok_or_else(|| {
-        ToolError::new(ErrorCode::NotSupported, format!("No pinned download for {} on {os} ({arch}).", engine.name))
-            .with_remediation("Install it by hand and set its path in Settings → Engines.")
-    })?;
-    if want.is_some_and(|w| w != pin.sha256) {
+        Install::Pinned(_) | Install::Managed => {}
+    }
+    let pin = engine.pin_for(os, arch);
+    if pin.is_none() && crate::recipes::recipe_for(engine_id, os, arch).is_none() {
+        return Err(ToolError::new(ErrorCode::NotSupported, format!("No pinned download for {} on {os} ({arch}).", engine.name))
+            .with_remediation("Install it by hand and set its path in Settings → Engines."));
+    }
+    if let (Some(w), Some(p)) = (&want, pin)
+        && *w != p.sha256
+    {
         return Err(ToolError::invalid(format!("That sha256 is not the pinned hash for {engine_id} on {os}."))
             .with_remediation("Leave sha256 out: the pinned hash is always checked.")
-            .with_details(serde_json::json!({"url": pin.url, "pinned": pin.sha256})));
+            .with_details(serde_json::json!({"url": p.url, "pinned": p.sha256})));
     }
-
-    std::fs::create_dir_all(store_dir).map_err(|e| ToolError::io(store_dir.display(), e))?;
-    let archive = store_dir.join(format!(".{engine_id}-{}.archive", std::process::id()));
-    report(&format!("downloading {}", pin.url));
-    download_verified(pin.url, &archive, pin.sha256, MAX_ARCHIVE_BYTES, cancel.as_ref(), &|_, _| {})?;
-    report("checksum verified");
-    let data = std::fs::read(&archive).map_err(|e| ToolError::io(archive.display(), e));
-    let _ = std::fs::remove_file(&archive);
-    let data = data?;
-
-    // Unpack into a sibling temp dir, then swap it into place.
-    let incoming = store_dir.join(format!(".{engine_id}.incoming-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&incoming);
-    std::fs::create_dir(&incoming).map_err(|e| ToolError::io(incoming.display(), e))?;
-    let files_written = match unpack(&data, pin.format, &incoming, pin.strip_prefix, cancel.as_ref(), report) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&incoming);
-            return Err(e);
+    let mut options = Options::new(store_dir);
+    options.cancel = cancel;
+    let progress = |p: &installer::Progress| report(&format!("{:?} {}", p.phase, p.what).to_lowercase());
+    let r = installer::install(&Selection::engine(engine_id), &options, &progress)?;
+    let result = r.results.into_iter().next().ok_or_else(|| ToolError::internal("the installer returned no result"))?;
+    if let Some(e) = result.error {
+        return Err(e);
+    }
+    match result.status {
+        installer::Status::Installed | installer::Status::AlreadyInstalled => {}
+        installer::Status::Cancelled => return Err(ToolError::cancelled()),
+        installer::Status::TermsNotAccepted => {
+            return Err(ToolError::new(ErrorCode::ConsentRequired, result.message.unwrap_or_default())
+                .with_remediation("Install it with the installer API and accept its terms there."));
         }
-    };
-
-    let dest = store_dir.join(engine.store_folder());
-    let _ = std::fs::remove_dir_all(&dest);
-    if let Err(e) = std::fs::rename(&incoming, &dest) {
-        let _ = std::fs::remove_dir_all(&incoming);
-        return Err(ToolError::io(dest.display(), e));
+        _ => return Err(ToolError::new(ErrorCode::NotSupported, result.message.unwrap_or_default())),
     }
-
-    let located = crate::locate(engine_id, &NoOverrides, store_dir);
+    let install_dir = result.install_dir.unwrap_or_else(|| store_dir.join(engine.store_folder()));
+    let files_written = count_files(&install_dir);
     report("done");
     Ok(InstallReport {
         engine_id: engine_id.to_string(),
-        url: pin.url.to_string(),
-        sha256: pin.sha256.to_string(),
-        bytes: data.len() as u64,
+        url: pin.map_or_else(String::new, |p| p.url.to_string()),
+        sha256: pin.map_or_else(String::new, |p| p.sha256.to_string()),
+        bytes: result.downloaded_bytes,
         files_written,
-        install_dir: dest,
-        located,
+        install_dir,
+        located: result.located,
     })
 }
 
-struct NoOverrides;
-impl crate::ToolPathLookup for NoOverrides {
-    fn override_for(&self, _: &str) -> Option<PathBuf> {
-        None
+/// How many files are in a folder, all levels down.
+fn count_files(dir: &Path) -> usize {
+    let mut n = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(_) => n += 1,
+                Err(_) => {}
+            }
+        }
     }
+    n
 }
 
 /// Download a URL into a file: written beside it first and moved into place only when complete,
@@ -215,7 +219,7 @@ fn write_checked(dest: &Path, sha256: Option<&str>, url: &str, fill: &mut dyn Fn
     }
 }
 
-fn integrity_error(url: &str, expected: &str, actual: &str) -> ToolError {
+pub(crate) fn integrity_error(url: &str, expected: &str, actual: &str) -> ToolError {
     ToolError::new(ErrorCode::FileHashMismatch, "The downloaded file's SHA-256 does not match its published checksum, so it was deleted unused.")
         .with_remediation("Do not use this download. The URL may have changed or the file may be corrupt or tampered with; try again later.")
         .with_details(serde_json::json!({"expected": expected, "actual": actual, "url": url}))
@@ -235,7 +239,7 @@ pub fn download_to(
     download_with_agent(url, sink, max_bytes, cancel, progress, &download_config().build().new_agent())
 }
 
-fn download_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+pub(crate) fn download_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     ureq::Agent::config_builder()
         .https_only(true)
         .http_status_as_error(false)
@@ -355,7 +359,7 @@ fn copy_body(
 }
 
 /// A download request that got no answer, and what the person can do about it.
-fn call_error(url: &str, e: ureq::Error) -> ToolError {
+pub(crate) fn call_error(url: &str, e: ureq::Error) -> ToolError {
     match &e {
         // This error contains the redirect URI, which can carry a signed query or credentials.
         ureq::Error::RequireHttpsOnly(_) => ToolError::new(ErrorCode::EngineMissing, "The engine download redirected to HTTP and was refused.")
@@ -374,13 +378,29 @@ fn call_error(url: &str, e: ureq::Error) -> ToolError {
 
 /// A download that answered `status`, and what the person can do about it. A busy or failing
 /// server (#1193: GitHub's 504) clears up by itself; only a file gone from its address needs us.
-fn status_error(status: u16, url: &str) -> ToolError {
+pub(crate) fn status_error(status: u16, url: &str) -> ToolError {
     let remediation = match status {
         429 | 500..=599 => "The download server is busy or having trouble. Try again in a few minutes.",
         404 | 410 => "The file isn't at its usual address any more. Please report this so Craft Anything can be updated.",
         _ => "Try again later. If it keeps happening, please report it.",
     };
     ToolError::new(ErrorCode::EngineMissing, format!("The download server answered {status} for {url}.")).with_remediation(remediation)
+}
+
+/// Which archive members an unpack keeps, by path after the leading folder is stripped (patterns
+/// as in [`crate::recipes::pattern_matches`]). Nothing set keeps everything.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MemberFilter<'a> {
+    pub include: &'a [&'a str],
+    pub exclude: &'a [&'a str],
+}
+
+impl MemberFilter<'_> {
+    /// Whether the member at this `/`-separated path is kept.
+    pub fn keeps(&self, rel: &str) -> bool {
+        use crate::recipes::pattern_matches;
+        (self.include.is_empty() || self.include.iter().any(|p| pattern_matches(p, rel))) && !self.exclude.iter().any(|p| pattern_matches(p, rel))
+    }
 }
 
 /// Unpack a verified archive of `format` into `dest`, stripping `strip_prefix` and skipping unsafe
@@ -393,16 +413,37 @@ pub fn unpack(
     cancel: Option<&Cancel>,
     report: &dyn Fn(&str),
 ) -> Result<usize, ToolError> {
+    unpack_filtered(data, format, dest, strip_prefix, &MemberFilter::default(), cancel, report)
+}
+
+/// [`unpack`] keeping only the members `filter` keeps. A filter that keeps nothing is an error.
+pub fn unpack_filtered(
+    data: &[u8],
+    format: ArchiveFormat,
+    dest: &Path,
+    strip_prefix: Option<&str>,
+    filter: &MemberFilter<'_>,
+    cancel: Option<&Cancel>,
+    report: &dyn Fn(&str),
+) -> Result<usize, ToolError> {
     match format {
-        ArchiveFormat::Zip => unpack_zip(data, dest, strip_prefix, MAX_ENTRY_BYTES, cancel, report),
+        ArchiveFormat::Zip => unpack_zip(data, dest, strip_prefix, filter, MAX_ENTRY_BYTES, cancel, report),
         ArchiveFormat::TarGz => {
             let (tar, _) = craft_anything_formats::firmware::gunzip(data, MAX_TAR_BYTES).map_err(|e| decompress_error("gzip", e.to_string()))?;
-            unpack_tar(&tar, dest, strip_prefix, cancel, report)
+            unpack_tar(&tar, dest, strip_prefix, filter, cancel, report)
         }
         ArchiveFormat::TarXz => {
             let tar = craft_anything_formats::decompress::xz(data, MAX_TAR_BYTES).map_err(|e| decompress_error("xz", e.to_string()))?;
-            unpack_tar(&tar, dest, strip_prefix, cancel, report)
+            unpack_tar(&tar, dest, strip_prefix, filter, cancel, report)
         }
+        ArchiveFormat::TarZst => {
+            let tar = craft_anything_formats::decompress::zstd(data, MAX_TAR_BYTES).map_err(|e| decompress_error("zstd", e.to_string()))?;
+            unpack_tar(&tar, dest, strip_prefix, filter, cancel, report)
+        }
+        ArchiveFormat::SevenZ | ArchiveFormat::Msi => Err(ToolError::new(
+            ErrorCode::NotSupported,
+            "A 7z archive or an MSI package is unpacked from a file by the installer, not from memory.",
+        )),
         ArchiveFormat::File { name } => {
             if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
                 return Err(ToolError::internal(format!("pinned file name {name:?} isn't a plain file name")));
@@ -422,17 +463,20 @@ fn decompress_error(what: &str, why: String) -> ToolError {
 
 /// Unpack a zip that was already verified into `dest` (zip-slip safe). Returns the files written.
 pub fn unpack_zip_into(data: &[u8], dest: &Path, max_entry: u64, cancel: Option<&Cancel>) -> Result<usize, ToolError> {
-    unpack_zip(data, dest, None, max_entry, cancel, &|_| {})
+    unpack_zip(data, dest, None, &MemberFilter::default(), max_entry, cancel, &|_| {})
 }
 
 /// The safe path inside the install folder for an archive member, or `None` to skip it (outside
 /// the expected top-level folder, or an unsafe name).
-fn member_path(dest: &Path, name: &str, strip_prefix: Option<&str>) -> Option<PathBuf> {
+fn member_path(dest: &Path, name: &str, strip_prefix: Option<&str>, filter: &MemberFilter<'_>) -> Option<PathBuf> {
     let name = match strip_prefix {
-        Some(p) => name.strip_prefix(p)?,
-        None => name,
+        Some(p) if !p.is_empty() => name.strip_prefix(p)?,
+        _ => name,
     };
     let rel = safe_components(name).ok().filter(|r| !r.is_empty())?;
+    if !filter.keeps(&rel.join("/")) {
+        return None;
+    }
     let mut path = dest.to_path_buf();
     for c in &rel {
         path.push(c);
@@ -440,7 +484,7 @@ fn member_path(dest: &Path, name: &str, strip_prefix: Option<&str>) -> Option<Pa
     Some(path)
 }
 
-fn write_member(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+pub(crate) fn write_member(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ToolError::io(parent.display(), e))?;
     }
@@ -455,6 +499,7 @@ fn unpack_zip(
     data: &[u8],
     dest: &Path,
     strip_prefix: Option<&str>,
+    filter: &MemberFilter<'_>,
     max_entry: u64,
     cancel: Option<&Cancel>,
     report: &dyn Fn(&str),
@@ -469,7 +514,7 @@ fn unpack_zip(
         if entry.is_dir {
             continue;
         }
-        let Some(path) = member_path(dest, &entry.name, strip_prefix) else { continue };
+        let Some(path) = member_path(dest, &entry.name, strip_prefix, filter) else { continue };
         if i % 25 == 0 {
             report(&format!("unpacking ({written} files)"));
         }
@@ -486,7 +531,14 @@ fn unpack_zip(
 
 /// Unpack an (uncompressed) tar into `dest`. Only regular files are written: folders are made as
 /// needed, and symlinks, hard links and device nodes are skipped.
-fn unpack_tar(data: &[u8], dest: &Path, strip_prefix: Option<&str>, cancel: Option<&Cancel>, report: &dyn Fn(&str)) -> Result<usize, ToolError> {
+fn unpack_tar(
+    data: &[u8],
+    dest: &Path,
+    strip_prefix: Option<&str>,
+    filter: &MemberFilter<'_>,
+    cancel: Option<&Cancel>,
+    report: &dyn Fn(&str),
+) -> Result<usize, ToolError> {
     use craft_anything_formats::tarcpio::{self, MemberKind, StopReason};
     let listing = tarcpio::tar(data, MAX_ENTRIES).ok_or_else(|| ToolError::new(ErrorCode::GarbledOutput, "The archive is not a tar file."))?;
     if listing.truncated {
@@ -511,7 +563,7 @@ fn unpack_tar(data: &[u8], dest: &Path, strip_prefix: Option<&str>, cancel: Opti
         if m.kind != MemberKind::File {
             continue;
         }
-        let Some(path) = member_path(dest, &m.name, strip_prefix) else { continue };
+        let Some(path) = member_path(dest, &m.name, strip_prefix, filter) else { continue };
         if m.size > MAX_ENTRY_BYTES {
             return Err(ToolError::new(ErrorCode::OverLimit, format!("A file in the archive is larger than {MAX_ENTRY_BYTES} bytes.")));
         }
@@ -531,7 +583,7 @@ fn unpack_tar(data: &[u8], dest: &Path, strip_prefix: Option<&str>, cancel: Opti
 
 /// Turn an archive member name into safe relative components (no `..`, absolute or drive-letter
 /// paths, no NUL).
-fn safe_components(name: &str) -> Result<Vec<String>, &'static str> {
+pub(crate) fn safe_components(name: &str) -> Result<Vec<String>, &'static str> {
     if name.contains('\0') {
         return Err("name contains a NUL byte");
     }
@@ -552,13 +604,13 @@ fn safe_components(name: &str) -> Result<Vec<String>, &'static str> {
 }
 
 #[cfg(unix)]
-fn set_executable(path: &Path) {
+pub(crate) fn set_executable(path: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
 }
 
 #[cfg(not(unix))]
-fn set_executable(_path: &Path) {}
+pub(crate) fn set_executable(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -576,7 +628,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("bin")).unwrap();
         let installed = dir.path().join("bin/tool");
         std::fs::write(&installed, b"installed").unwrap();
-        let error = unpack_tar(&data, dir.path(), Some("pkg/"), None, &|_| {}).unwrap_err();
+        let error = unpack_tar(&data, dir.path(), Some("pkg/"), &MemberFilter::default(), None, &|_| {}).unwrap_err();
         assert_eq!(error.code, ErrorCode::OverLimit);
         assert!(error.message.contains("inherited PAX names"));
         assert_eq!(std::fs::read(installed).unwrap(), b"installed");
@@ -597,7 +649,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("bin")).unwrap();
         let installed = dir.path().join("bin/tool");
         std::fs::write(&installed, b"installed").unwrap();
-        let result = unpack_tar(&tar, dir.path(), Some("pkg/"), None, &|_| {});
+        let result = unpack_tar(&tar, dir.path(), Some("pkg/"), &MemberFilter::default(), None, &|_| {});
         let retained = std::fs::read(&installed).unwrap();
         assert!(result.is_err() && retained == b"installed", "{kind:?}, cut short: {cut_short}, result: {result:?}, retained: {retained:?}");
         assert_eq!(result.unwrap_err().code, expected);
@@ -631,7 +683,7 @@ mod tests {
         tar.truncate(2 * 512);
         assert!(!craft_anything_formats::tarcpio::tar(&tar, 100).unwrap().complete);
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(unpack_tar(&tar, dir.path(), Some("pkg/"), None, &|_| {}).unwrap(), 1);
+        assert_eq!(unpack_tar(&tar, dir.path(), Some("pkg/"), &MemberFilter::default(), None, &|_| {}).unwrap(), 1);
         assert_eq!(std::fs::read(dir.path().join("bin/tool")).unwrap(), b"tool");
     }
 
@@ -642,7 +694,7 @@ mod tests {
         name.resize(4200, 0);
         let tar = fx::tar_entries(&[("././@LongLink", b'L', &name, ""), ("fallback", b'0', b"tool", "")]);
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(unpack_tar(&tar, dir.path(), Some("pkg/"), None, &|_| {}).unwrap(), 1);
+        assert_eq!(unpack_tar(&tar, dir.path(), Some("pkg/"), &MemberFilter::default(), None, &|_| {}).unwrap(), 1);
         assert_eq!(std::fs::read(dir.path().join("bin/tool")).unwrap(), b"tool");
     }
 
@@ -730,7 +782,7 @@ mod tests {
     #[test]
     fn unknown_manual_and_guided_engines_are_unsupported() {
         let dir = tempfile::tempdir().unwrap();
-        for id in ["nope", "gdb", "ghidra", "java"] {
+        for id in ["nope", "binwalk", "ghidra", "java"] {
             let err = install(id, dir.path(), None, None, &|_| {}).unwrap_err();
             assert_eq!(err.code, ErrorCode::NotSupported, "{id}");
             assert!(err.remediation.is_some(), "{id}");
@@ -799,7 +851,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("bin")).unwrap();
         let installed = dir.path().join("bin/tool");
         std::fs::write(&installed, b"installed").unwrap();
-        let result = unpack_tar(&tar, dir.path(), Some("pkg/"), None, &|_| {});
+        let result = unpack_tar(&tar, dir.path(), Some("pkg/"), &MemberFilter::default(), None, &|_| {});
         let retained = std::fs::read(&installed).unwrap();
         assert!(result.is_err() && retained == b"installed", "{kind:?}, overflow: {overflow}, result: {result:?}, retained: {retained:?}");
         assert_eq!(result.unwrap_err().code, ErrorCode::GarbledOutput);
@@ -831,7 +883,7 @@ mod tests {
         let mut tar = fx::tar_entries(&[("pkg/bin/tool", b'0', b"tool", "")]);
         tar.truncate(512 + 4);
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(unpack_tar(&tar, dir.path(), Some("pkg/"), None, &|_| {}).unwrap(), 1);
+        assert_eq!(unpack_tar(&tar, dir.path(), Some("pkg/"), &MemberFilter::default(), None, &|_| {}).unwrap(), 1);
         assert_eq!(std::fs::read(dir.path().join("bin/tool")).unwrap(), b"tool");
     }
 
@@ -853,6 +905,42 @@ mod tests {
 
     /// A ustar archive compressed with xz (CRC64 check), built with Python's tarfile and lzma.
     const TAR_XZ: &str = "fd377a585a000004e6d6b4460200210116000000742fe5a3e027ff00b95d00381ac91598acd1b234b7cf2f9dad0e287d129d13e5581d0f65aacbc6993ed65c623bb34f1cec998f414b193ae8d64e266bd6a04145e33d28c8b0f03106162354da1e0244e42f3bfa05dce43926c9b28039e5719c8a26e70d04b2ed7073f11a50f3f0e4679408db9327796c40719e04310e15eb36b3663fe42e616563e2ffbe3ccca4ceda11b6140a97d1412818e287480942a93c90ef60056a8a2f34f413d850e4add9e54f0541ac9ac93abcafdaaabdb075c3e49ce4a1f60000000000f2d8b968b3c5292a0001d501805000007ae8233db1c467fb020000000004595a";
+
+    #[test]
+    fn an_unpack_filter_keeps_only_what_it_names_and_never_what_it_excludes() {
+        use craft_anything_testkit::firmware as fx;
+        let tar = fx::tar_entries(&[
+            ("pkg/bin/tool.exe", b'0', b"tool", ""),
+            ("pkg/bin/rz-bin.exe", b'0', b"helper", ""),
+            ("pkg/lib/libx.a", b'0', b"link library", ""),
+            ("pkg/share/doc/a.txt", b'0', b"doc", ""),
+            ("pkg/share/data/b.txt", b'0', b"data", ""),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let filter = MemberFilter { include: &["bin", "share"], exclude: &["bin/rz-*", "share/doc"] };
+        let n = unpack_tar(&tar, dir.path(), Some("pkg/"), &filter, None, &|_| {}).unwrap();
+        assert_eq!(n, 2);
+        assert!(dir.path().join("bin/tool.exe").is_file() && dir.path().join("share/data/b.txt").is_file());
+        assert!(!dir.path().join("bin/rz-bin.exe").exists() && !dir.path().join("lib").exists() && !dir.path().join("share/doc").exists());
+        // A filter that keeps nothing is an error, not an empty engine.
+        let none = MemberFilter { include: &["nothing-like-this"], exclude: &[] };
+        let other = tempfile::tempdir().unwrap();
+        assert!(unpack_tar(&tar, other.path(), Some("pkg/"), &none, None, &|_| {}).is_err());
+    }
+
+    #[test]
+    fn unpacks_a_zstd_compressed_tar_like_an_msys2_package() {
+        use craft_anything_testkit::{firmware as fx, packages};
+        let tar = fx::tar_entries(&[(".PKGINFO", b'0', b"pkgname = x", ""), ("ucrt64/bin/x.dll", b'0', b"dll", ""), ("ucrt64/link", b'2', b"", "/etc/passwd")]);
+        let data = packages::zstd_raw(&tar);
+        let dir = tempfile::tempdir().unwrap();
+        let n = unpack(&data, ArchiveFormat::TarZst, dir.path(), None, None, &|_| {}).unwrap();
+        assert_eq!(n, 2, "the link is skipped");
+        assert_eq!(std::fs::read(dir.path().join("ucrt64/bin/x.dll")).unwrap(), b"dll");
+        assert_eq!(unpack(b"not zstd", ArchiveFormat::TarZst, dir.path(), None, None, &|_| {}).unwrap_err().code, ErrorCode::GarbledOutput);
+        // 7z and MSI come from files, never from memory.
+        assert_eq!(unpack(&data, ArchiveFormat::SevenZ, dir.path(), None, None, &|_| {}).unwrap_err().code, ErrorCode::NotSupported);
+    }
 
     #[test]
     fn safe_components_rejects_traversal() {
@@ -879,10 +967,10 @@ mod tests {
         // Build a tiny stored (uncompressed) zip with one file under platform-tools/.
         let data = make_stored_zip("platform-tools/adb", b"#!/bin/sh\necho adb\n");
         let dir = tempfile::tempdir().unwrap();
-        let n = unpack_zip(&data, dir.path(), Some("platform-tools/"), MAX_ENTRY_BYTES, None, &|_| {}).unwrap();
+        let n = unpack_zip(&data, dir.path(), Some("platform-tools/"), &MemberFilter::default(), MAX_ENTRY_BYTES, None, &|_| {}).unwrap();
         // A file over the limit stops the unpack instead of being read into memory.
         let small = tempfile::tempdir().unwrap();
-        assert!(unpack_zip(&data, small.path(), Some("platform-tools/"), 4, None, &|_| {}).is_err());
+        assert!(unpack_zip(&data, small.path(), Some("platform-tools/"), &MemberFilter::default(), 4, None, &|_| {}).is_err());
         assert_eq!(n, 1);
         let adb = dir.path().join("adb");
         assert!(adb.is_file());
@@ -946,4 +1034,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "install_download_tests.rs"]
-mod download_tests;
+pub(crate) mod download_tests;

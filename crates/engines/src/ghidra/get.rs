@@ -430,6 +430,17 @@ pub fn install(
     Ok(exe)
 }
 
+/// The Java 25 Ghidra needs, from the engine store if it is there, else downloaded into it (the
+/// `java` engine of [`crate::installer`]). Returns the Java home.
+pub fn install_java(store: &Path, cancel: Option<Cancel>, progress: &dyn Fn(&str, u64, Option<u64>)) -> Result<PathBuf, ToolError> {
+    ensure_java(store, cancel, progress)
+}
+
+/// The Java 25 home already in the engine store, if there is one.
+pub fn java_in_store(store: &Path) -> Option<PathBuf> {
+    managed_java(store, JAVA_MAJOR)
+}
+
 /// An install already on this computer that "Get Ghidra" uses as it is rather than download the
 /// same release again (#740): the folder set in Settings first — a person who pointed at a copy
 /// that already holds this release keeps it, and the setting that selects it — then anything

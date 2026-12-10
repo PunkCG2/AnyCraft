@@ -83,6 +83,20 @@ impl ProjectClock {
         self.saved.priced.then(|| cost_stat(&self.saved))
     }
 
+    /// What API keys were billed for the project's builds: "$1.20", or "at least $1.20" for a
+    /// record started again (rounded down, as [`ProjectClock::cost`] does), or Unknown when the
+    /// record can't be read, never $0.
+    pub fn api_billed_words(&self) -> String {
+        if self.unreadable {
+            return tr("Unknown");
+        }
+        if self.saved.restarted {
+            let cents = (self.saved.api_billed_usd * 100.0 + 1e-9).floor() / 100.0;
+            return trf("at least {n}", &[("n", &format!("${cents:.2}"))]);
+        }
+        format!("${:.2}", self.saved.api_billed_usd)
+    }
+
     /// The token count, if there's one to show. An unreadable record is an unknown count, never 0.
     pub fn tokens(&self) -> Option<String> {
         if self.unreadable {

@@ -1408,6 +1408,8 @@ mod launch_tests {
         if std::env::var_os("PIPE_TEST_DIR").is_none() {
             return;
         }
+        // What the CLI's and the desktop app's `main` do first.
+        crate::win_handles::keep_std_handles_out_of_children();
         let exe = std::env::current_exe().unwrap();
         let launch = Launch::new(exe).args(["--ignored", "--exact", "process::launch_tests::pipe_sleeper_stand_in"]).hide_console();
         let launch = if std::env::var_os("PIPE_TEST_LOG").is_some() { launch.log_to("run.log") } else { launch };
@@ -1426,11 +1428,11 @@ mod launch_tests {
         std::fs::write("finished", b"done").unwrap();
     }
 
-    // Documents a known gap (#207): a started program inherits the caller's output pipes, so the
-    // caller's command doesn't return until the program exits. Run it with `--ignored` to see it fail.
+    /// Guards #207: a program the CLI starts and leaves running must not inherit the CLI's own
+    /// output pipes, or the caller reading them waits until that program exits. The launcher
+    /// stand-in is this test binary run with piped output, doing what the CLI's `main` does.
     #[cfg(windows)]
     #[test]
-    #[ignore = "known gap, see #207: started programs inherit the caller's output pipes"]
     fn launch_does_not_hold_callers_output_pipes() {
         use std::os::windows::process::CommandExt;
 
@@ -1451,7 +1453,12 @@ mod launch_tests {
                 cmd.env("PIPE_TEST_LOG", "1");
             }
             let started = Instant::now();
-            let mut launcher = cmd.spawn().unwrap();
+            // Started as `Process` starts programs, so it can't inherit a console a capture test is
+            // opening (that would keep the console open for the stand-in's six seconds).
+            let mut launcher = {
+                let _starting = STARTING.read().unwrap_or_else(PoisonError::into_inner);
+                cmd.spawn().unwrap()
+            };
             let stdout = launcher.stdout.take().unwrap();
             let stderr = launcher.stderr.take().unwrap();
             let mut receivers = Vec::new();
@@ -1493,6 +1500,42 @@ mod launch_tests {
             held_open |= !child_still_running;
         }
         assert!(!held_open, "caller pipe held open after launcher returned");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "stand-in invoked by a_child_meant_to_share_our_output_still_writes_to_it"]
+    fn inherit_launcher_stand_in() {
+        if std::env::var_os("INHERIT_TEST").is_none() {
+            return;
+        }
+        crate::win_handles::keep_std_handles_out_of_children();
+        let status = std::process::Command::new("cmd").args(["/C", "echo shared-output-marker"]).stdout(Stdio::inherit()).status().unwrap();
+        assert!(status.success());
+    }
+
+    /// With our standard handles kept out of children, a child started with `Stdio::inherit()`
+    /// still writes to our output: std gives it its own inheritable copy of the handle.
+    #[cfg(windows)]
+    #[test]
+    fn a_child_meant_to_share_our_output_still_writes_to_it() {
+        use std::os::windows::process::CommandExt;
+
+        let stand_in = {
+            let _starting = STARTING.read().unwrap_or_else(PoisonError::into_inner);
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "process::launch_tests::inherit_launcher_stand_in"])
+                .env("INHERIT_TEST", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap()
+        };
+        let out = stand_in.wait_with_output().unwrap();
+        assert!(out.status.success(), "stand-in failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("shared-output-marker"), "{}", String::from_utf8_lossy(&out.stdout));
     }
 
     #[test]

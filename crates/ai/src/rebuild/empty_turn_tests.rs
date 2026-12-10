@@ -179,8 +179,14 @@ fn a_paused_turn_is_never_sent_again() {
     let (tx, rx) = std::sync::mpsc::channel();
     worker.tx = tx;
     let stop = worker.stop.clone();
+    // Pause once the stand-in has started, not after a fixed delay: on a busy machine the turn's
+    // own setup took longer than the delay, so it was stopped before it was sent (no attempt).
+    let started = ws.root.join("attempts");
     let pause = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        let give_up = std::time::Instant::now() + Duration::from_secs(15);
+        while !started.exists() && std::time::Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         stop.cancel();
     });
     let mut fingerprints = AppFingerprintCache::default();

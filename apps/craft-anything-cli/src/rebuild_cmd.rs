@@ -310,6 +310,12 @@ fn prompt_answer(r: &Request) -> Answer {
                 None => Answer { text: Some(line), ..Default::default() },
             }
         }
+        // An approval with no kind of action (going past a spending limit) is only allowed once.
+        RequestKind::Approval if r.action.is_none() => {
+            print!("Allow? [y]es / [n]o: ");
+            let _ = std::io::stdout().flush();
+            Answer { allow: Some(read_line().to_lowercase().starts_with('y')), ..Default::default() }
+        }
         RequestKind::Approval => {
             print!("Allow? [y]es / [a]lways for this project / [n]o: ");
             let _ = std::io::stdout().flush();

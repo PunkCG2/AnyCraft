@@ -462,6 +462,10 @@ pub enum AgentEvent {
     Status {
         text: String,
     },
+    /// A replacement for the builder's live checklist, without starting a tool call.
+    PlanUpdated {
+        steps: Vec<craft_anything_engine::feed::PlanStep>,
+    },
     /// A line a program printed outside the conversation (its stderr), for logs: never part of
     /// the answer.
     Output {

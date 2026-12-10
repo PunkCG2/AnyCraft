@@ -221,7 +221,9 @@ impl Activity {
                 AgentEvent::TextDelta { .. } | AgentEvent::Raw { .. } => {}
                 AgentEvent::Status { text } => new.push((LineKind::Note, text.clone())),
                 AgentEvent::Output { text } => new.push((LineKind::Output, text.clone())),
-                AgentEvent::ToolStarted { tool, .. } if is_checklist(tool) => new.push((LineKind::Note, "Updated its checklist".into())),
+                AgentEvent::PlanUpdated { .. } => new.push((LineKind::Note, "Updated its checklist".into())),
+                AgentEvent::ToolStarted { tool, .. } if tool == "TodoWrite" => new.push((LineKind::Note, "Updated its checklist".into())),
+                AgentEvent::ToolStarted { tool, .. } if tool == "build_checklist" => {}
                 AgentEvent::ToolStarted { call_id, tool, input } => {
                     let action = describe(tool, input, &self.roots);
                     new.push((LineKind::Started, action.words()));

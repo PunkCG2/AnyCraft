@@ -18,6 +18,8 @@ pub mod standin_server;
 pub mod sync;
 pub mod text;
 pub mod which;
+#[cfg(windows)]
+pub mod win_handles;
 pub mod window;
 
 pub use capture::{Capture, Event, EventKind, Sig, Spec as CaptureSpec};

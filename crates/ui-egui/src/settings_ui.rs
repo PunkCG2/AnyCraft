@@ -25,7 +25,7 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
     let available = ctx.content_rect().size() - Vec2::splat(2.0 * theme::space::SM) - frame.total_margin().sum();
     // A modal (dimmed backdrop, Esc or a click outside closes) with a full-size close button;
     // egui's window close box is 14 px.
-    let resp = egui::Modal::new(egui::Id::new("settings-window")).frame(frame).show(ctx, |ui| {
+    let resp = egui::Modal::new(egui::Id::unique("settings-window")).frame(frame).show(ctx, |ui| {
         let width = (ctx.content_rect().width() - 2.0 * theme::space::XXL).min(860.0).min(available.x).max(0.0);
         ui.set_width(width);
         ui.set_max_height(available.y.max(0.0));
@@ -74,7 +74,7 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
 
 fn tabs(app: &mut CraftApp, ui: &mut Ui, horizontal: bool, height: f32) {
     let t = Tokens::get(ui.ctx());
-    let id = egui::Id::new("shown-settings-tab");
+    let id = egui::Id::unique("shown-settings-tab");
     let shown = (app.state.settings_tab, horizontal, ui.ctx().content_rect().size());
     let changed = ui.data_mut(|d| {
         let previous = d.get_temp::<(SettingsTab, bool, Vec2)>(id);
@@ -94,14 +94,14 @@ fn tabs(app: &mut CraftApp, ui: &mut Ui, horizontal: bool, height: f32) {
         if !horizontal && tab == SettingsTab::About {
             ui.add_space((height - ui.min_rect().height() - ui.spacing().item_spacing.y - TAB_H).max(theme::space::SM));
         }
-        let id = egui::Id::new(("settings-tab", title));
+        let id = egui::Id::unique(("settings-tab", title));
         let title = tr(title);
         let galley = ui.painter().layout_no_wrap(title.clone(), theme::medium(theme::BODY), if app.state.settings_tab == tab { t.text } else { t.text_dim });
         let w = if horizontal { galley.size().x + theme::icon::MD + 3.0 * theme::space::MD } else { ui.available_width() };
         let on = app.state.settings_tab == tab;
         let (_, rect) = ui.allocate_space(Vec2::new(w, TAB_H));
         let r = ui.interact(rect, id, egui::Sense::click());
-        r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, &title));
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &title));
         if on {
             ui.painter().rect_filled(rect, t.radius, t.accent_soft);
         } else if r.hovered() {
@@ -151,7 +151,7 @@ fn tabs(app: &mut CraftApp, ui: &mut Ui, horizontal: bool, height: f32) {
 
 fn page(app: &mut CraftApp, ui: &mut Ui, h: f32) {
     // The page moves between responsive parents; its widgets keep the same UI identity.
-    ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new("settings-page-layout")), |ui| page_content(app, ui, h));
+    ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique("settings-page-layout")), |ui| page_content(app, ui, h));
 }
 
 fn page_content(app: &mut CraftApp, ui: &mut Ui, h: f32) {
@@ -160,7 +160,7 @@ fn page_content(app: &mut CraftApp, ui: &mut Ui, h: f32) {
     ui.set_width(w);
     let content_w = (w - ui.spacing().scroll.allocated_width() - theme::SETTINGS_CONTENT_INSET).max(0.0);
     // A new save error starts in view, even if the person was editing near the page's end.
-    let page_id = egui::Id::new("settings-page").with((app.toast_error_revision, app.state.toasts.iter().rfind(|(_, error)| *error).map(|(text, _)| text)));
+    let page_id = egui::Id::unique("settings-page").with((app.toast_error_revision, app.state.toasts.iter().rfind(|(_, error)| *error).map(|(text, _)| text)));
     // Fixed bounds across tabs, with the header outside the scrolling page.
     egui::ScrollArea::vertical().id_salt(page_id).auto_shrink([false, false]).min_scrolled_height(h).max_height(h).max_width(w).show(ui, |ui| {
         ui.set_max_width(content_w);
@@ -210,8 +210,19 @@ fn one_control_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOn
     });
 }
 
-fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn row(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
     row_with_subtitle(ui, title, &tr(sub), add);
+}
+
+fn row_label_key() -> egui::Id {
+    egui::Id::unique("settings-current-row-label")
+}
+
+fn label_from_row(resp: egui::Response, ui: &Ui) -> egui::Response {
+    match ui.data(|d| d.get_temp::<Option<egui::Id>>(row_label_key())).flatten() {
+        Some(id) => resp.labelled_by(id),
+        None => resp,
+    }
 }
 
 fn row_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut Ui)) {
@@ -220,34 +231,40 @@ fn row_with_subtitle(ui: &mut Ui, title: &str, sub: &str, add: impl FnOnce(&mut 
     // The narrow branch adds a controls container. Its descendants must keep their draft,
     // keyboard focus and cursor when moving back to the horizontal row.
     let add = |ui: &mut Ui| {
-        ui.scope_builder(egui::UiBuilder::new().id(egui::Id::new(("settings-row-controls", title))), add);
+        ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique(("settings-row-controls", title))), add);
     };
-    let labels = |ui: &mut Ui| {
+    let labels = |ui: &mut Ui| -> egui::Id {
         ui.set_width(if narrow { ui.available_width() } else { 280.0 });
         let title = RichText::new(tr(title)).font(theme::medium(theme::BODY));
-        if narrow {
-            ui.label(title);
+        let label_id = if narrow {
+            ui.label(title).id
         } else {
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), widgets::control_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(title);
-            });
-        }
+                ui.label(title).id
+            })
+            .inner
+        };
         if !sub.is_empty() {
             ui.add(egui::Label::new(RichText::new(sub).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
         }
+        label_id
     };
     if narrow {
         ui.vertical(|ui| {
-            ui.vertical(labels);
+            let id = ui.vertical(labels).inner;
+            ui.data_mut(|d| d.insert_temp(row_label_key(), Some(id)));
             controls(ui, add);
+            ui.data_mut(|d| d.remove::<Option<egui::Id>>(row_label_key()));
         });
     } else {
         ui.horizontal_top(|ui| {
-            ui.vertical(labels);
+            let id = ui.vertical(labels).inner;
             ui.add_space(theme::space::LG);
             // The title and a standard control share a line. Keep the same scope ID as on narrow rows.
             let h = widgets::control_height();
+            ui.data_mut(|d| d.insert_temp(row_label_key(), Some(id)));
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), h), egui::Layout::left_to_right(egui::Align::Center), add);
+            ui.data_mut(|d| d.remove::<Option<egui::Id>>(row_label_key()));
         });
     }
     ui.add_space(theme::space::MD);
@@ -325,7 +342,7 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     }
     one_control(ui, "When a folder you pick has files", "Whether they're the app to edit in place, or material the app starts from beside them.", |ui| {
         let current = crate::folders::EXISTING_CHOICES.iter().find(|(_, v)| *v == app.settings.existing_files).map_or("Ask each time", |(l, _)| *l);
-        widgets::dropdown("existing-files").selected_text(tr(current)).show_ui(ui, |ui| {
+        let r = widgets::dropdown("existing-files").selected_text(tr(current)).show_ui(ui, |ui| {
             for (label, value) in crate::folders::EXISTING_CHOICES {
                 if widgets::menu_item(ui, app.settings.existing_files == value, tr(label)).clicked() {
                     app.settings.existing_files = value;
@@ -333,6 +350,7 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
                 }
             }
         });
+        label_from_row(r.response, ui);
     });
     row(ui, "Theme", "", |ui| {
         // System first: it's the default, and the other two are what it picks between.
@@ -383,6 +401,10 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
             }
         });
     });
+    // Only Windows picks its renderer; elsewhere the setting is kept but changes nothing.
+    if cfg!(windows) {
+        renderer(app, ui);
+    }
     row(
         ui,
         "Raw agent stream",
@@ -401,24 +423,62 @@ fn general(app: &mut CraftApp, ui: &mut Ui) {
     });
 }
 
+/// How the window draws (R5.2), read at the next start. A choice this start set aside (a start with
+/// it never opened the window, or its mark couldn't be saved) is said under it.
+fn renderer(app: &mut CraftApp, ui: &mut Ui) {
+    use craft_anything_engine::settings::RendererChoice;
+    let label = |choice: RendererChoice| if choice == RendererChoice::Automatic { tr("Automatic (recommended)") } else { tr(choice.title()) };
+    let mut sub =
+        tr("Takes effect the next time Craft Anything starts. Change this only if the window flickers, stays blank or keeps the processor busy while idle.");
+    if let Some((chosen, why)) = app.renderer_set_aside.filter(|(c, _)| *c == app.settings.renderer) {
+        let renderer = label(chosen);
+        let said = if why == crate::RendererSetAside::NotRecorded {
+            trf(
+                "Your choice of {renderer} was set aside at this start: Craft Anything couldn't save a note beside its settings, which it needs in case the window doesn't open.",
+                &[("renderer", &renderer)],
+            )
+        } else {
+            trf(
+                "{renderer} couldn't open the window, so it draws as Automatic would until you choose another one and start Craft Anything again.",
+                &[("renderer", &renderer)],
+            )
+        };
+        sub = format!("{said} {sub}");
+    }
+    one_control_with_subtitle(ui, "Draw the window with", &sub, |ui| {
+        let r = widgets::dropdown("renderer").selected_text(label(app.settings.renderer)).show_ui(ui, |ui| {
+            for choice in RendererChoice::ALL {
+                if widgets::menu_item(ui, app.settings.renderer == choice, label(choice)).clicked() && app.settings.renderer != choice {
+                    app.settings.renderer = choice;
+                    app.settings_changed();
+                }
+            }
+        });
+        label_from_row(r.response, ui);
+    });
+}
+
 fn language(app: &mut CraftApp, ui: &mut Ui) {
     one_control(ui, "Language", "", |ui| {
         let selected = (!app.settings.language.trim().is_empty()).then(|| crate::i18n::language_from_tag(&app.settings.language).unwrap_or("en"));
         let current = LANGUAGES.iter().find(|l| Some(l.code) == selected).map(|l| l.name).unwrap_or("System");
-        widgets::dropdown("lang").selected_text(tr(current)).show_ui(ui, |ui| {
+        let r = widgets::dropdown("lang").selected_text(tr(current)).show_ui(ui, |ui| {
             if widgets::menu_item(ui, app.settings.language.trim().is_empty(), tr("System")).clicked() {
                 app.settings.language.clear();
                 crate::i18n::set_language("");
+                crate::theme::install_fonts(ui.ctx());
                 app.settings_changed();
             }
             for l in LANGUAGES {
                 if widgets::menu_item(ui, selected == Some(l.code), l.name).clicked() {
                     app.settings.language = l.code.into();
                     crate::i18n::set_language(l.code);
+                    crate::theme::install_fonts(ui.ctx());
                     app.settings_changed();
                 }
             }
         });
+        label_from_row(r.response, ui);
     });
 }
 
@@ -543,8 +603,8 @@ fn billing_words(billing: Billing, tr: impl Fn(&str) -> String) -> (String, Stri
 fn model_options_loading(ui: &mut Ui, backend: &str) {
     ui.add_enabled_ui(false, |ui| {
         controls(ui, |ui| {
-            ui.label(tr("Context window"));
-            widgets::dropdown(("model-context", backend)).selected_text(tr("Default")).show_ui(ui, |_| {});
+            let label = ui.label(tr("Context window"));
+            widgets::dropdown(("model-context", backend)).selected_text(tr("Default")).show_ui(ui, |_| {}).response.labelled_by(label.id);
         });
     });
 }
@@ -588,7 +648,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
     // A saved API key being replaced or forgotten (the keychain work happens off this frame).
     let (mut save_key, mut forget_key) = (None, None);
     // The AI whose Remove was pressed once: asked again before its key is deleted.
-    let confirm_id = egui::Id::new("remove-ai");
+    let confirm_id = egui::Id::unique("remove-ai");
     let confirming: Option<String> = ui.data(|d| d.get_temp(confirm_id));
     for b in &app.backends {
         widgets::panel(&t).show(ui, |ui| {
@@ -660,7 +720,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     // account. Saved on Enter or when the field is left; empty is its usual one.
                     if craft_anything_ai::folder_var(b).is_some() {
                         let saved = app.backend_options.get(&b.name).and_then(|o| o.config_dir.clone()).unwrap_or_default();
-                        let id = egui::Id::new(("agent-folder", &b.name));
+                        let id = egui::Id::unique(("agent-folder", &b.name));
                         // What was typed stays until it's saved (or refused, so it can be fixed).
                         if folder_drafts.get(&b.name).is_some_and(|d| d.trim() == saved) && !ui.memory(|m| m.has_focus(id)) {
                             folder_drafts.remove(&b.name);
@@ -686,7 +746,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     let effort = craft_anything_ai::effort_in_use(b, app.backend_options.get(&b.name));
                     let effort_levels = craft_anything_ai::effort_levels(b);
                     if b.kind == BackendKind::AgentCli && b.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) {
-                        let id = egui::Id::new(("remote-agent-program", &b.name));
+                        let id = egui::Id::unique(("remote-agent-program", &b.name));
                         let mut program = ui
                             .data_mut(|d| d.get_temp::<String>(id))
                             .unwrap_or_else(|| app.backend_options.get(&b.name).and_then(|o| o.command.clone()).unwrap_or_default());
@@ -778,18 +838,23 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                 }
                             }
                             if !effort_levels.is_empty() {
-                                ui.label(RichText::new(tr("Effort:")).color(t.text_faint).size(theme::CAPTION));
+                                let label = ui.label(RichText::new(tr("Effort:")).color(t.text_faint).size(theme::CAPTION));
                                 let shown = effort.map_or("default", craft_anything_ai::Effort::as_str);
-                                widgets::dropdown(("effort", &b.name)).selected_text(shown).show_ui(ui, |ui| {
-                                    // Claude always has a level; an OpenAI-style API is sent none until one is chosen.
-                                    let unset = (effort_levels != craft_anything_ai::Effort::ALL).then_some(None);
-                                    for e in unset.into_iter().chain(effort_levels.iter().map(|&e| Some(e))) {
-                                        if widgets::menu_item(ui, e == effort, e.map_or("default", craft_anything_ai::Effort::as_str)).clicked() && e != effort
-                                        {
-                                            chosen_effort = Some((b.name.clone(), e));
+                                widgets::dropdown(("effort", &b.name))
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        // Claude always has a level; an OpenAI-style API is sent none until one is chosen.
+                                        let unset = (effort_levels != craft_anything_ai::Effort::ALL).then_some(None);
+                                        for e in unset.into_iter().chain(effort_levels.iter().map(|&e| Some(e))) {
+                                            if widgets::menu_item(ui, e == effort, e.map_or("default", craft_anything_ai::Effort::as_str)).clicked()
+                                                && e != effort
+                                            {
+                                                chosen_effort = Some((b.name.clone(), e));
+                                            }
                                         }
-                                    }
-                                });
+                                    })
+                                    .response
+                                    .labelled_by(label.id);
                             }
                         });
                     }
@@ -799,18 +864,22 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                 let mut changed = false;
                                 ui.add_enabled_ui(!draft.saving, |ui| {
                                     controls(ui, |ui| {
-                                        ui.label(tr("Context window"));
+                                        let ctx_label = ui.label(tr("Context window"));
                                         let label = draft
                                             .context
                                             .and_then(|value| choices.context.iter().find(|choice| choice.value == value))
                                             .map(|choice| tr(&choice.label))
                                             .unwrap_or_else(|| tr("Default"));
-                                        widgets::dropdown(("model-context", &b.name)).selected_text(label).show_ui(ui, |ui| {
-                                            changed |= widgets::menu_choice(ui, &mut draft.context, None, tr("Default"));
-                                            for choice in &choices.context {
-                                                changed |= widgets::menu_choice(ui, &mut draft.context, Some(choice.value), tr(&choice.label));
-                                            }
-                                        });
+                                        widgets::dropdown(("model-context", &b.name))
+                                            .selected_text(label)
+                                            .show_ui(ui, |ui| {
+                                                changed |= widgets::menu_choice(ui, &mut draft.context, None, tr("Default"));
+                                                for choice in &choices.context {
+                                                    changed |= widgets::menu_choice(ui, &mut draft.context, Some(choice.value), tr(&choice.label));
+                                                }
+                                            })
+                                            .response
+                                            .labelled_by(ctx_label.id);
                                     });
                                 });
                                 if changed {
@@ -844,7 +913,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 };
                 // One change at a time: jobs finish in any order, so a second change's refresh could land before the
                 // first's and Settings would show the older choice. The row waits for the saving job, as the rate does.
-                let job_id = egui::Id::new(("settings-tool-list-job", &b.name));
+                let job_id = egui::Id::unique(("settings-tool-list-job", &b.name));
                 let pending_job = ui.data(|data| data.get_temp::<u64>(job_id));
                 let pending = app.jobs.running().any(|job| Some(job.id) == pending_job);
                 if !pending && pending_job.is_some() {
@@ -870,7 +939,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 let saved = app.backend_options.get(&b.name).and_then(|o| o.requests_per_minute).unwrap_or_default();
                 // Drafts and pending jobs belong to this backend, independently of the
                 // responsive parent UI or a new error's scroll-area identity.
-                let id = egui::Id::new(("settings-request-rate", &b.name));
+                let id = egui::Id::unique(("settings-request-rate", &b.name));
                 let saved_text = if saved == 0 { String::new() } else { saved.to_string() };
                 let (mut text, pending_job) = ui.data(|data| data.get_temp::<(String, Option<u64>)>(id)).unwrap_or((saved_text.clone(), None));
                 let pending = app.jobs.running().any(|job| Some(job.id) == pending_job);
@@ -1459,12 +1528,12 @@ fn server_form_body(app: &mut CraftApp, ui: &mut Ui) {
 /// A number field; true when it changed.
 /// A number box drawn like the other controls: control height and font, and one width, so a
 /// column of them lines up.
-fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, prefix: &str, suffix: &str) -> bool {
+pub(crate) fn number<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, prefix: &str, suffix: &str) -> bool {
     let h = widgets::control_height();
     ui.scope(|ui| {
         ui.style_mut().text_styles.insert(egui::TextStyle::Button, theme::medium(widgets::CONTROL_TEXT));
         ui.spacing_mut().interact_size = Vec2::new(NUMBER_W, h);
-        ui.add(egui::DragValue::new(value).range(range).prefix(prefix).suffix(suffix)).changed()
+        label_from_row(ui.add(egui::DragValue::new(value).range(range).prefix(prefix).suffix(suffix)), ui).changed()
     })
     .inner
 }
@@ -1505,6 +1574,41 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
     row(ui, "Builds at once", "How many projects may build at the same time. More wait their turn.", |ui| {
         changed |= number(ui, &mut b.parallel, 1..=8, "", "");
     });
+    row(
+        ui,
+        "Command time limit",
+        "A builder's command that asks for no time limit stops after 20 minutes, or this limit if it is lower; it may ask for up to this, at most 8 hours (480 minutes). New and existing projects use it unless the project sets its own.",
+        |ui| {
+            let minutes = format!(" {}", tr("min"));
+            changed |= number(ui, &mut b.command_limit_minutes, craft_anything_engine::settings::COMMAND_LIMIT_MINUTES, "", &minutes);
+        },
+    );
+    row(
+        ui,
+        "Spending limit for new projects",
+        "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. Each project keeps its own once created.",
+        |ui| {
+            let mut on = b.spending_limit_usd.is_some();
+            if widgets::toggle(ui, &mut on, "Stop at a limit").changed() {
+                b.spending_limit_usd = on.then_some(craft_anything_engine::workspace::BUILD_BUDGET_USD);
+                changed = true;
+            }
+            match &mut b.spending_limit_usd {
+                Some(v) => changed |= number(ui, v, 0.0..=10_000.0, "$", ""),
+                None => {
+                    ui.label(RichText::new(tr("No limit")).color(Tokens::get(ui.ctx()).text_dim));
+                }
+            }
+        },
+    );
+    row(
+        ui,
+        "Show the limits before a new project's first build",
+        "A card names the limits a new project will use, and its build starts when you pick Start. Off, the build's feed names them instead.",
+        |ui| {
+            changed |= widgets::toggle(ui, &mut b.limits_before_first_build, "Show the card").changed();
+        },
+    );
     ui.add_space(theme::space::SM);
     if let Some(bytes) = app.pinned_copy_bytes {
         row(ui, "Pinned builds", "Size", |ui| {
@@ -1524,7 +1628,7 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
     let table = craft_anything_engines::assets::Catalogue::built_in();
     one_control(ui, "Picture model", "What pictures and textures are made with.", |ui| {
         let current = table.image_model(a.image_model.as_deref()).or_else(|_| table.image_model(None)).map(|m| m.name.clone()).unwrap_or_default();
-        widgets::dropdown("image-model").selected_text(current).show_ui(ui, |ui| {
+        let r = widgets::dropdown("image-model").selected_text(current).show_ui(ui, |ui| {
             for m in table.images() {
                 let cost = m.cost(craft_anything_engines::assets::Shape::Square);
                 let label = if cost > 0.0 {
@@ -1539,6 +1643,7 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
                 }
             }
         });
+        label_from_row(r.response, ui);
     });
     if table.image_model(app.settings.assets.image_model.as_deref()).is_ok_and(|m| m.id == craft_anything_engines::assets::comfyui::ID) {
         changed |= comfy_rows(app, ui);
@@ -1983,6 +2088,45 @@ mod tests {
         // Korean, the language this was found in, has the line.
         let ko = crate::i18n::LANGUAGES.iter().find(|l| l.code == "ko").unwrap();
         assert!(ko.source.contains("Couldn't save your settings.\t설정을 저장하지 못했습니다."));
+    }
+
+    /// R5.2: a renderer chosen in Settings that the start set aside is said beside the choice, and
+    /// only while it is still the choice (another one is tried at the next start).
+    #[test]
+    fn renderer_choice_set_aside_is_said_only_while_it_is_the_choice() {
+        use craft_anything_engine::settings::RendererChoice;
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let context = egui::Context::default();
+        theme::install_fonts(&context);
+        let text = |app: &mut CraftApp| {
+            let mut output = context.run_ui(Default::default(), |ui| renderer(app, ui));
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        app.settings.renderer = RendererChoice::Gl;
+        let shown = text(&mut app);
+        assert!(shown.contains("OpenGL") && !shown.contains("couldn't open"), "{shown}");
+        app.renderer_choice_set_aside(RendererChoice::Gl, crate::RendererSetAside::Failed);
+        assert!(app.state.toasts.is_empty(), "only the start right after the failure says it at once");
+        assert!(text(&mut app).contains("OpenGL couldn't open the window"));
+        app.settings.renderer = RendererChoice::Vulkan;
+        let other = text(&mut app);
+        assert!(other.contains("Vulkan") && !other.contains("couldn't open"), "another choice is tried: {other}");
+        app.renderer_choice_set_aside(RendererChoice::Gl, crate::RendererSetAside::JustFailed);
+        assert_eq!(app.state.toasts.len(), 1, "said at once after the start that failed");
+        // A choice whose mark couldn't be saved says that, not that it failed.
+        app.renderer_choice_set_aside(RendererChoice::Vulkan, crate::RendererSetAside::NotRecorded);
+        assert_eq!(app.state.toasts.len(), 2, "said at once at every start it isn't used");
+        let unsaved = text(&mut app);
+        assert!(unsaved.contains("Your choice of Vulkan was set aside") && !unsaved.contains("couldn't open the window"), "{unsaved}");
     }
 
     #[test]

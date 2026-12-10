@@ -230,3 +230,28 @@ licence in its folder
 Installation cancelled. What was finished stays installed.
 Engines selected: {n} · about {download} to download
 Craft Anything can download the engines it uses into its own folder. Each download is checked against its publisher's checksum first.
+Automatic (recommended)
+Takes effect the next time Craft Anything starts. Change this only if the window flickers, stays blank or keeps the processor busy while idle.
+{renderer} couldn't open the window, so it draws as Automatic would until you choose another one and start Craft Anything again.
+Your choice of {renderer} was set aside at this start: Craft Anything couldn't save a note beside its settings, which it needs in case the window doesn't open.
+The window couldn't open with {renderer}, the renderer chosen in Settings, so Craft Anything draws it as Automatic would until you choose another one in Settings › General and start Craft Anything again.
+Your choice of {renderer} in Settings was set aside at this start: Craft Anything couldn't save a note beside its settings, which it needs in case the window doesn't open. The window draws as Automatic would until that note can be saved.
+Set a project's build spending limit
+Build limits
+Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.
+From Settings ({time})
+No limit
+Set a project's command time limit
+Stop at a limit
+What API keys were billed isn't known: the usage record can't be read.
+{n} h
+{n} min
+{time}, from Settings
+Billed to API keys so far: {amount}
+Craft Anything doesn't count {builder}'s charges against this limit: it can't see what the agent's own account is billed.
+Saving the last change…
+{builder} isn't billed to an API key, so its builds don't count against this limit.
+{builder} runs on a server of your own, so its builds aren't billed and don't count against this limit.
+A build {builder} is already running keeps the limit it started with; a change here applies from the next build.
+Show the card
+Craft Anything counts only builds it bills to an API key itself, so {builder}'s builds aren't counted against a spending limit.

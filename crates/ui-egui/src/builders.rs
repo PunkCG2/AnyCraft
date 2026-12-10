@@ -130,7 +130,12 @@ impl CraftApp {
     /// What builds when the person doesn't choose: the default from Settings → AI, else an agent
     /// app found on this computer.
     pub fn default_builder(&self) -> Option<String> {
-        craft_anything_ai::default_builder(&self.backends, self.builder.as_deref()).or_else(|| self.found_agents().next()).map(|b| b.name.clone())
+        self.default_builder_config().map(|b| b.name.clone())
+    }
+
+    /// The settings of [`Self::default_builder`], for what depends on its kind (how it is billed).
+    pub(crate) fn default_builder_config(&self) -> Option<&BackendConfig> {
+        craft_anything_ai::default_builder(&self.backends, self.builder.as_deref()).or_else(|| self.found_agents().next())
     }
 
     /// Something can build.

@@ -1,7 +1,6 @@
-# egui-wgpu 0.36.2, patched for Craft Anything
+# egui-wgpu 0.37.0, patched for Craft Anything
 
-This is a copy of `egui-wgpu` 0.36.2 (MIT OR Apache-2.0, see `LICENSE-*`) with one change, used through
-`[patch.crates-io]` in the workspace `Cargo.toml`.
+This is a copy of `egui-wgpu` 0.37.0 (from `storytold/egui` `399fc6e`, MIT OR Apache-2.0, see `LICENSE-*`) with one change, used through `[patch."https://github.com/storytold/egui.git"]` in the workspace `Cargo.toml`.
 
 ## The change
 
@@ -11,12 +10,8 @@ shader filters textures by hand and never reads a sampler.
 - `src/lib.rs`: `RenderState::create` turns on `predictable_texture_filtering` for WARP (`is_warp`).
 - `src/egui.wgsl`: the choice between hardware and manual filtering is the pipeline constant
   `HARDWARE_FILTERING` instead of a uniform, so with manual filtering the compiled shader contains no
-  sampler access at all.
+  sampler access at all. Nearest and wrap modes are handled in the shader via `r_tex_flags`.
 - `src/renderer.rs`: the fragment stage sets `HARDWARE_FILTERING` from `predictable_texture_filtering`.
-  Manual filtering is bilinear and clamps to the edge, so with it on, a second pipeline with hardware
-  filtering draws the textures it can't (`Nearest`, a wrap mode other than clamp, mipmaps, a sampler
-  of the texture's own, or one swapped in later): `manual_filtering_draws`, `replaced_samplers`.
-  Craft Anything's own textures are all linear and clamped, so on WARP they all take the fast pipeline.
 
 On every other adapter nothing changes: hardware filtering, as upstream. Everything else in this
 directory is upstream's code as published, including its `unsafe` (window handles for surfaces, and

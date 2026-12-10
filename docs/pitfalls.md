@@ -363,6 +363,13 @@ browser outlived the CLI (the job isn't killed when closed) and held the shell's
 the command hung and old browsers piled up. Start programs that hand off with `.hands_off()`, and
 after a live run check that the command returned and nothing it started is still running.
 
+**A started program held our caller's pipe whatever its stdio was.** On Windows, std starts every
+child with handle inheritance on and no handle list, so the child inherits every inheritable
+handle we hold, including the output pipes our caller gave us, even when its own stdio is null or a
+log file; `project_play` left a game running and the CLI's command didn't return until it closed
+(#207). The CLI and the desktop app clear the inherit flag on their standard handles at start
+(`win_handles`); std still gives a child meant to share our output its own copy.
+
 **A live browser test that died on a line about crashpad.** On Ubuntu with
 `kernel.apparmor_restrict_unprivileged_userns=1`, a Chromium that has no AppArmor profile (Playwright's
 copy, Chrome for Testing) can't build its sandbox and exits at once; the only stderr line we kept was a
@@ -519,6 +526,15 @@ for `metal3.2`, the compiler stopped at 3.1, every shader failed and the window 
 upstream #10687). Our `[patch]` of wgpu-hal probes the compiler (`vendor/wgpu-hal/CRAFT_ANYTHING.md`).
 The advice on a lost device named `CRAFT_ANYTHING_RENDERER`, which only Windows reads: check that
 advice names only settings the platform actually reads. Not run on the reporter's Mac.
+
+**Indirect-call validation compute shaders failing on older Intel Macs.** `egui-wgpu` uses
+`wgpu::InstanceFlags::from_build_config()`, which turns on `VALIDATION_INDIRECT_CALL` even in
+release builds. `wgpu-core` then compiles internal indirect-validation compute pipelines at device
+creation; on older Intel Macs the Metal compiler aborts with `Compiler encountered an internal
+error` and loses the device before the window opens (#2752). Turn off wgpu features the app never
+uses rather than paying for them at device creation (`egui-wgpu` only draws indexed triangles), and
+apply `.with_env()` afterwards so `WGPU_VALIDATION_INDIRECT_CALL=1` still opts back in. Not run on
+the reporter's Mac.
 
 **A Mac app that couldn't find Claude Code, and offered a GitHub key instead.** An app opened from
 the Dock gets the system's short `PATH`, not the shell's, so `claude` in `~/.local/bin` wasn't
@@ -1278,6 +1294,14 @@ past it, the root through `.`/`./` and a link, the temp folder, a link out, a qu
 spaces, a link swapped before a `cd`, ordinary separator deletes, a shell name as an operand, an
 unexpanded `$VAR`/`%VAR%` target, a `CDPATH` assignment, an attached `&`, a grouped command, a
 relative delete after each mover, and each spelling of `cd` and of the delete command.
+
+**A lexical check on an untrusted path.** The asset tools checked a builder's `save_as` (and a
+picture to read) only with `resolve` and `inside`, which compare text: a link inside app/ led out
+of it, `Reference/x.png` reached the project's `reference/` on macOS and Windows, and Windows reads
+`reference./`, `x.png:stream` and `REFERE~1` as other spellings of a name. For a path a builder or
+agent gives, also compare real paths (`real_path`, `really_inside`), compare Craft Anything's own
+names ignoring case, and refuse parts that end in a dot or space, contain `:` or look like a short
+name, on every system.
 
 **A filter written for one kind of text, run on another.** The stand-in's secret scan was written for
 API answers, then also ran on recorded scripts: `this.token=t` became `[dropped]` and the scripts

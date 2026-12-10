@@ -236,8 +236,6 @@ impl Default for RendererOptions {
 /// Renderer for a egui based GUI.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
-    /// Craft Anything: with manual filtering, the pipeline for textures it can't draw (see `new`).
-    hardware_pipeline: Option<wgpu::RenderPipeline>,
 
     index_buffer: SlicedBuffer,
     vertex_buffer: SlicedBuffer,
@@ -247,15 +245,17 @@ pub struct Renderer {
     uniform_bind_group: wgpu::BindGroup,
     texture_bind_group_layout: wgpu::BindGroupLayout,
 
+    /// Uniform buffers each holding a single `u32` of texture flags
+    /// (see [`texture_flags`]), indexed by that flag value.
+    /// Read by the shader when `predictable_texture_filtering` is on.
+    texture_flag_buffers: [wgpu::Buffer; NUM_TEXTURE_FLAGS],
+
     /// Map of egui texture IDs to textures and their associated bindgroups (texture view +
     /// sampler). The texture may be None if the `TextureId` is just a handle to a user-provided
     /// sampler.
     textures: HashMap<epaint::TextureId, Texture>,
     next_user_texture_id: u64,
     samplers: HashMap<epaint::textures::TextureOptions, wgpu::Sampler>,
-    /// Craft Anything: textures whose sampler was replaced after they were made; their `options`
-    /// no longer describe the bound sampler, so they're drawn with hardware filtering.
-    replaced_samplers: ahash::HashSet<epaint::TextureId>,
 
     options: RendererOptions,
 
@@ -352,9 +352,30 @@ impl Renderer {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(
+                                (core::mem::size_of::<u32>() * 4) as _,
+                            ),
+                            ty: wgpu::BufferBindingType::Uniform,
+                        },
+                        count: None,
+                    },
                 ],
             })
         };
+
+        let texture_flag_buffers = core::array::from_fn::<_, NUM_TEXTURE_FLAGS, _>(|flag| {
+            let flag = flag as u32;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("egui_texture_flags_{flag}")),
+                contents: bytemuck::bytes_of(&[flag, 0, 0, 0]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("egui_pipeline_layout"),
@@ -375,8 +396,7 @@ impl Renderer {
                 bias: wgpu::DepthBiasState::default(),
             });
 
-        // Craft Anything: `hardware_filtering` sets `HARDWARE_FILTERING` in egui.wgsl.
-        let create_pipeline = |hardware_filtering: bool| {
+        let pipeline = {
             profiling::scope!("create_render_pipeline");
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("egui_pipeline"),
@@ -403,7 +423,7 @@ impl Renderer {
                     polygon_mode: wgpu::PolygonMode::default(),
                     strip_index_format: None,
                 },
-                depth_stencil: depth_stencil.clone(),
+                depth_stencil,
                 multisample: wgpu::MultisampleState {
                     alpha_to_coverage_enabled: false,
                     count: options.msaa_samples.max(1),
@@ -436,7 +456,7 @@ impl Renderer {
                     })],
                     // Craft Anything: see `HARDWARE_FILTERING` in egui.wgsl.
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("HARDWARE_FILTERING", if hardware_filtering { 1.0 } else { 0.0 })],
+                        constants: &[("HARDWARE_FILTERING", if options.predictable_texture_filtering { 0.0 } else { 1.0 })],
                         ..Default::default()
                     },
                 }),
@@ -445,10 +465,6 @@ impl Renderer {
             }
         )
         };
-        let pipeline = create_pipeline(!options.predictable_texture_filtering);
-        // Craft Anything: manual filtering is bilinear and clamps to the edge. Textures with other
-        // options, or with a sampler of their own, are drawn with hardware filtering.
-        let hardware_pipeline = options.predictable_texture_filtering.then(|| create_pipeline(true));
 
         const VERTEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
             (core::mem::size_of::<Vertex>() * 1024) as _;
@@ -457,7 +473,6 @@ impl Renderer {
 
         Self {
             pipeline,
-            hardware_pipeline,
             vertex_buffer: SlicedBuffer {
                 buffer: create_vertex_buffer(device, VERTEX_BUFFER_START_CAPACITY),
                 slices: Vec::with_capacity(64),
@@ -473,10 +488,10 @@ impl Renderer {
             previous_uniform_buffer_content: UniformBuffer::zeroed(),
             uniform_bind_group,
             texture_bind_group_layout,
+            texture_flag_buffers,
             textures: HashMap::default(),
             next_user_texture_id: 0,
             samplers: HashMap::default(),
-            replaced_samplers: Default::default(),
             options,
             callback_resources: CallbackResources::default(),
         }
@@ -506,8 +521,6 @@ impl Renderer {
         // Whether or not we need to reset the render pass because a paint callback has just
         // run.
         let mut needs_reset = true;
-        // Craft Anything: whether `hardware_pipeline` is the one set.
-        let mut on_hardware = false;
 
         let mut index_buffer_slices = self.index_buffer.slices.iter();
         let mut vertex_buffer_slices = self.vertex_buffer.slices.iter();
@@ -527,7 +540,6 @@ impl Renderer {
                     1.0,
                 );
                 render_pass.set_pipeline(&self.pipeline);
-                on_hardware = false;
                 render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
                 needs_reset = false;
             }
@@ -561,15 +573,7 @@ impl Renderer {
                         .next()
                         .expect("You must call .update_buffers() before .render()");
 
-                    if let Some(Texture { bind_group, options, .. }) = self.textures.get(&mesh.texture_id) {
-                        if let Some(hardware) = &self.hardware_pipeline {
-                            let wants_hardware = self.replaced_samplers.contains(&mesh.texture_id)
-                                || !options.is_some_and(manual_filtering_draws);
-                            if wants_hardware != on_hardware {
-                                render_pass.set_pipeline(if wants_hardware { hardware } else { &self.pipeline });
-                                on_hardware = wants_hardware;
-                            }
-                        }
+                    if let Some(Texture { bind_group, .. }) = self.textures.get(&mesh.texture_id) {
                         render_pass.set_bind_group(1, bind_group, &[]);
                         render_pass.set_index_buffer(
                             self.index_buffer.buffer.slice(
@@ -735,11 +739,10 @@ impl Renderer {
             (texture, origin, None)
         };
 
-        if bind_group.is_none() {
-            // Craft Anything: a fresh bind group uses the sampler for `options` again.
-            self.replaced_samplers.remove(&id);
-        }
         let bind_group = bind_group.unwrap_or_else(|| {
+            let nearest =
+                image_delta.options.magnification == epaint::textures::TextureFilter::Nearest;
+            let wrap_mode = wrap_mode_flag(image_delta.options.wrap_mode);
             let sampler = self
                 .samplers
                 .entry(image_delta.options)
@@ -757,6 +760,11 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)]
+                            .as_entire_binding(),
                     },
                 ],
             })
@@ -784,7 +792,6 @@ impl Renderer {
     }
 
     pub fn free_texture(&mut self, id: &epaint::TextureId) {
-        self.replaced_samplers.remove(id);
         if let Some(texture) = self.textures.remove(id).and_then(|t| t.texture) {
             texture.destroy();
         }
@@ -861,6 +868,8 @@ impl Renderer {
     ) -> epaint::TextureId {
         profiling::function_scope!();
 
+        let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
+        let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -877,6 +886,11 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)]
+                        .as_entire_binding(),
                 },
             ],
         });
@@ -917,6 +931,8 @@ impl Renderer {
             .get_mut(&id)
             .expect("Tried to update a texture that has not been allocated yet.");
 
+        let nearest = sampler_descriptor.mag_filter == wgpu::FilterMode::Nearest;
+        let wrap_mode = address_mode_wrap_flag(sampler_descriptor.address_mode_u);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: None,
             ..sampler_descriptor
@@ -934,11 +950,15 @@ impl Renderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.texture_flag_buffers[texture_flags(nearest, wrap_mode)]
+                        .as_entire_binding(),
+                },
             ],
         });
 
         *user_texture_binding = bind_group;
-        self.replaced_samplers.insert(id);
     }
 
     /// Uploads the uniform, vertex and index data used by the renderer.
@@ -1113,14 +1133,47 @@ impl Renderer {
     }
 }
 
-/// Craft Anything: whether egui.wgsl's manual filtering (bilinear, clamped to the edge, no mipmaps)
-/// draws a texture with these options as its sampler would.
-fn manual_filtering_draws(options: epaint::textures::TextureOptions) -> bool {
-    use epaint::textures::{TextureFilter, TextureWrapMode};
-    options.magnification == TextureFilter::Linear
-        && options.minification == TextureFilter::Linear
-        && options.wrap_mode == TextureWrapMode::ClampToEdge
-        && options.mipmap_mode.is_none()
+/// Set in bit 0 of the texture flags if the sampler uses nearest filtering.
+///
+/// Must match `TEX_FLAG_NEAREST` in `egui.wgsl`.
+const TEX_FLAG_NEAREST: u32 = 1;
+
+/// Wrap modes, stored in bits 1+ of the texture flags.
+///
+/// Must match the `WRAP_MODE_*` constants in `egui.wgsl`.
+const WRAP_MODE_CLAMP_TO_EDGE: u32 = 0;
+const WRAP_MODE_REPEAT: u32 = 1;
+const WRAP_MODE_MIRRORED_REPEAT: u32 = 2;
+
+/// Number of distinct values [`texture_flags`] can return.
+const NUM_TEXTURE_FLAGS: usize = 6;
+
+fn wrap_mode_flag(wrap_mode: epaint::textures::TextureWrapMode) -> u32 {
+    match wrap_mode {
+        epaint::textures::TextureWrapMode::ClampToEdge => WRAP_MODE_CLAMP_TO_EDGE,
+        epaint::textures::TextureWrapMode::Repeat => WRAP_MODE_REPEAT,
+        epaint::textures::TextureWrapMode::MirroredRepeat => WRAP_MODE_MIRRORED_REPEAT,
+    }
+}
+
+fn address_mode_wrap_flag(address_mode: wgpu::AddressMode) -> u32 {
+    match address_mode {
+        wgpu::AddressMode::Repeat => WRAP_MODE_REPEAT,
+        wgpu::AddressMode::MirrorRepeat => WRAP_MODE_MIRRORED_REPEAT,
+        wgpu::AddressMode::ClampToEdge | wgpu::AddressMode::ClampToBorder => {
+            WRAP_MODE_CLAMP_TO_EDGE
+        }
+    }
+}
+
+/// Index into [`Renderer::texture_flag_buffers`]: the texture flags
+/// read by the shader when `predictable_texture_filtering` is on.
+///
+/// Bit 0: [`TEX_FLAG_NEAREST`].
+/// Bits 1+: one of the `WRAP_MODE_*` constants.
+fn texture_flags(nearest: bool, wrap_mode: u32) -> usize {
+    let nearest = if nearest { TEX_FLAG_NEAREST } else { 0 };
+    (nearest | (wrap_mode << 1)) as usize
 }
 
 fn create_sampler(
@@ -1209,13 +1262,18 @@ impl ScissorRect {
     }
 }
 
-// Look at the feature flag for an explanation.
-#[cfg(not(all(
-    target_arch = "wasm32",
-    not(feature = "fragile-send-sync-non-atomic-wasm"),
-)))]
-#[test]
-fn renderer_impl_send_sync() {
-    fn assert_send_sync<T: Send + Sync>() {}
+// Compile-time check that `Renderer` is `Send + Sync`.
+// Deliberately not a `#[test]`: tests never run on wasm, but `cargo check` does.
+// On wasm this only holds with `fragile-send-sync-non-atomic-wasm` and without threads;
+// look at the feature flag for an explanation.
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    all(
+        feature = "fragile-send-sync-non-atomic-wasm",
+        not(target_feature = "atomics")
+    ),
+))]
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Renderer>();
-}
+};

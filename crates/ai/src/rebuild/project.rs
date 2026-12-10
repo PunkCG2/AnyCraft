@@ -3,7 +3,7 @@
 
 use super::*;
 use craft_anything_engine::Settings;
-use craft_anything_engine::workspace::{ExistingFiles, suggest_name};
+use craft_anything_engine::workspace::{ExistingFiles, Manifest, suggest_name};
 
 /// Where a new project goes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -45,28 +45,30 @@ pub fn attached_request(attached: bool, request: &str) -> Option<String> {
     attached.then(|| request.to_string())
 }
 
-/// What a created project starts with: its stack, the asset budget from settings, whether its
-/// pictures and models may be generated, and its builder. A folder that already held a project
-/// keeps all of them; attaching never rewrites what the person set.
-pub fn apply_new_project_fields(
-    ws: &mut Workspace,
-    attached: bool,
-    stack: Option<&str>,
-    budget: f64,
-    generate_assets: bool,
-    builder: Option<&str>,
-) -> Result<(), ToolError> {
-    if attached {
-        return Ok(());
+/// What a created project starts with: its stack, the asset budget and build spending limit from
+/// settings, whether its pictures and models may be generated, and its builder. They go into the
+/// project's first save ([`Workspace::create_with`]), so a project on disk never lacks them. A
+/// folder that already held a project is opened instead and keeps what the person set there.
+pub struct NewProjectFields<'a> {
+    pub stack: Option<&'a str>,
+    pub budget: f64,
+    pub build_budget: Option<f64>,
+    pub generate_assets: bool,
+    pub builder: Option<&'a str>,
+}
+
+impl NewProjectFields<'_> {
+    pub fn fill(&self, m: &mut Manifest) {
+        if let Some(name) = self.stack {
+            m.stack = name.to_string();
+        }
+        m.asset_budget_usd = self.budget;
+        m.build_budget_usd = self.build_budget;
+        m.generate_assets = self.generate_assets;
+        m.builder = self.builder.map(str::to_string);
+        // Its first build names the limits it will use first (R5.3).
+        m.limits_to_tell = Some(craft_anything_engine::workspace::LimitsToTell::New);
     }
-    if let Some(name) = stack {
-        ws.manifest.stack = name.to_string();
-    }
-    ws.set_person(|m| {
-        m.asset_budget_usd = budget;
-        m.generate_assets = generate_assets;
-        m.builder = builder.map(str::to_string);
-    })
 }
 
 /// A new project for `request` about `target` (a web address, an absolute path, or `-` for none),
@@ -92,17 +94,18 @@ pub fn new_project(
     // A folder that already holds a project is attached, not recreated: its saved stack and the
     // fields the person owns stay as they are.
     let attached = matches!(&place, Place::At(folder, _) if has_project(folder));
-    let mut ws = match place {
-        Place::Projects => Workspace::create(&settings.projects_dir(), &name, request, target_ref)?,
-        Place::In(dir) => Workspace::create(dir, &name, request, target_ref)?,
-        Place::At(folder, existing) => {
-            if attached {
-                Workspace::open(folder)?
-            } else {
-                Workspace::create_at(folder, &name, request, target_ref, existing)?
-            }
-        }
+    let fields = NewProjectFields {
+        stack: stack.map(|s| s.name.as_str()),
+        budget: settings.assets.budget(),
+        build_budget: settings.build.spending_limit(),
+        generate_assets,
+        builder,
     };
-    apply_new_project_fields(&mut ws, attached, stack.map(|s| s.name.as_str()), settings.assets.budget(), generate_assets, builder)?;
-    Ok(ws)
+    let fill = |m: &mut Manifest| fields.fill(m);
+    Ok(match place {
+        Place::Projects => Workspace::create_with(&settings.projects_dir(), &name, request, target_ref, fill)?,
+        Place::In(dir) => Workspace::create_with(dir, &name, request, target_ref, fill)?,
+        Place::At(folder, _) if attached => Workspace::open(folder)?,
+        Place::At(folder, existing) => Workspace::create_at_with(folder, &name, request, target_ref, existing, fill)?,
+    })
 }

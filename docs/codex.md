@@ -118,6 +118,38 @@ Startup tool discovery was verified with Codex CLI 0.166.0, a loopback model and
 Codex received 107 Clean-room-permitted tools, including non-Core tools, while Deep-only tools stayed
 hidden. No real-account build was run.
 
+## Live checklist
+
+When Codex emits native `todo_list` snapshots, they update the build's existing
+checklist card, as Claude Code's checklist already does. Started, updated and completed snapshots
+replace the same list, and the project feed saves it for reopening. An empty list
+clears the steps. A malformed snapshot leaves the last valid list unchanged.
+
+The CLI reports only whether each step is complete. Unfinished steps stay pending;
+the app does not guess which one is active, and ending the checklist item does not
+mark unfinished steps done. These updates are checklist data, not tool calls.
+
+The adapter uses the [documented exec event shape](https://takopi.dev/reference/runners/codex/exec-json-cheatsheet/#todo_list-itemstarted-itemupdated-and-itemcompleted).
+Tests use original synthetic events and the real feed save/load path; they do not
+establish that every model or Codex version emits a checklist on every task.
+If the CLI has no native plan tool, the builder instructions ask it to use Craft
+Anything's `build_checklist` MCP tool. Builder runs approve only that additional
+tool, which reports checklist progress without executing commands or changing
+files. Other runs and other tool permissions are unchanged. This fallback can
+report the active step as well as pending and completed steps.
+The fallback replaces the card only after its matching tool call succeeds. Failed
+or unfinished calls leave the saved checklist unchanged. Native snapshots and
+successful fallback updates close the preceding text stream before updating the
+card. A failed fallback call does not close that stream; its thinking indicator
+can remain until a later event, such as `TurnDone` or `Finished`.
+
+Offline checks with official Codex binaries confirmed native `todo_list` events
+on CLI 0.80.0 and `build_checklist` MCP events on CLI 0.174.0. The latter used an
+original checklist-only MCP stand-in with `readOnlyHint: false` and the builder's
+tool-specific approval setting. Both checks used a local scripted model, without
+an account or hosted model. They verify the CLI protocol, not a complete build
+with a real model or the desktop UI.
+
 ## Continuing a Codex session
 
 The adapter saves Codex's reported thread id and uses `codex exec resume <id>` for

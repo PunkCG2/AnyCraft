@@ -76,7 +76,7 @@ Craft Anything is a native, pure-Rust app that shows anyone how a piece of softw
 ## Conventions
 
 - Branches are named `feature/`, `bugfix/`, `hotfix/`, `refactor/`, `docs/`, `test/` or `chore/`, then the roadmap id (`feature/r1.1-target-kind`). PRs are squash-merged, so the title is the commit message.
-- `unsafe_code = "forbid"` workspace-wide; no module allows `unsafe`.
+- `unsafe_code = "forbid"` workspace-wide, except one module: `crates/platform/src/win_handles.rs` (Windows only) allows `unsafe` to keep our standard handles out of the programs we start (#207). The platform crate copies the workspace lints with `unsafe_code = "deny"`; `cargo test -p xtask` keeps that copy in step and refuses `unsafe_code` in any other file.
 - External programs run through `craft_anything_platform::process`, and locks use `craft_anything_platform::sync::Mutex` (clippy refuses `std::sync::Mutex`; `cargo xtask locks` checks session reads).
 - Clean room mode: `session.clean_room()` is true unless Deep mode is on; the tools it allows are listed in `crates/engine/src/clean_room.rs`.
 - `cargo xtask secrets` checks what git would commit; `git config core.hooksPath .githooks` enables its hook.

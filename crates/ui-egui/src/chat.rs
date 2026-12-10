@@ -26,6 +26,8 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
         }
         // For logs and the Raw tab, not the conversation.
         AgentEvent::Output { .. } | AgentEvent::Raw { .. } => {}
+        // Native checklists belong to the project's plan card, not a running tool row.
+        AgentEvent::PlanUpdated { .. } => {}
         AgentEvent::Status { text } => {
             if let Some(ChatItem::Status(s)) = chat.last_mut() {
                 *s = text;
@@ -231,7 +233,7 @@ pub fn conversation(app: &mut CraftApp, ui: &mut Ui, dense: bool) {
     let pad = ((width - max_w) / 2.0).max(0.0);
     // The history gets exactly what the composer leaves (its height is measured last frame), so
     // a panel never grows to fit us.
-    let comp_id = ui.id().with(("composer-h", dense));
+    let comp_id = ui.scope_id().with(("composer-h", dense));
     // Before the first measure, a guess that isn't short: anything left over on that frame grows
     // the console's panel, and it keeps that size.
     let comp_h = ui.data(|d| d.get_temp::<f32>(comp_id)).unwrap_or(if dense { 125.0 } else { 70.0 });
@@ -402,7 +404,7 @@ fn disabled_backend_recovery(app: &mut CraftApp, ui: &mut Ui) {
     let Some(name) = app.backends.iter().find(|b| Some(&b.name) == app.state.backend.as_ref() && !b.enabled).map(|b| b.name.clone()) else {
         return;
     };
-    let pending_id = ui.id().with(("enable-chat-backend", &name));
+    let pending_id = ui.scope_id().with(("enable-chat-backend", &name));
     let pending = ui.data(|d| d.get_temp::<u64>(pending_id)).is_some_and(|id| app.jobs.list.iter().any(|j| j.id == id && j.outcome.is_none()));
     if !pending {
         ui.data_mut(|d| d.remove::<u64>(pending_id));
@@ -418,18 +420,22 @@ fn disabled_backend_recovery(app: &mut CraftApp, ui: &mut Ui) {
             ui.data_mut(|d| d.insert_temp(pending_id, job));
         }
         let enabled: Vec<_> = app.backends.iter().filter(|b| b.enabled).map(|b| b.name.clone()).collect();
-        widgets::dropdown("chat-recovery-backend").selected_text(tr("Choose another AI")).show_ui(ui, |ui| {
-            for name in enabled {
-                if widgets::menu_item(ui, false, &name).clicked() {
-                    app.choose_backend(Some(name));
+        widgets::dropdown("chat-recovery-backend")
+            .selected_text(tr("Choose another AI"))
+            .show_ui(ui, |ui| {
+                for name in enabled {
+                    if widgets::menu_item(ui, false, &name).clicked() {
+                        app.choose_backend(Some(name));
+                        ui.close();
+                    }
+                }
+                if widgets::menu_item(ui, false, tr("No AI (built-in engines only)")).clicked() {
+                    app.choose_backend(None);
                     ui.close();
                 }
-            }
-            if widgets::menu_item(ui, false, tr("No AI (built-in engines only)")).clicked() {
-                app.choose_backend(None);
-                ui.close();
-            }
-        });
+            })
+            .response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, tr("Choose another AI")));
     });
     ui.add_space(theme::space::SM);
 }

@@ -146,6 +146,9 @@ impl Cli {
 }
 
 fn main() -> ExitCode {
+    // A program we start and leave running must not hold our caller's output pipe open (#207).
+    #[cfg(windows)]
+    craft_anything_platform::win_handles::keep_std_handles_out_of_children();
     init_logging();
     let _ = ctrlc::set_handler(|| {
         if INTERRUPTED.swap(true, Ordering::SeqCst) {

@@ -47,7 +47,7 @@ fn harness(mode: Mode, size: egui::Vec2, zoom: f32, lang: &str) -> Harness<'stat
 }
 
 fn modal(h: &Harness<'_, CraftApp>) -> egui::Rect {
-    h.ctx.memory(|m| m.area_rect(egui::Id::new("settings-window"))).expect("Settings area")
+    h.ctx.memory(|m| m.area_rect(egui::Id::unique("settings-window"))).expect("Settings area")
 }
 
 fn screenshot(h: &mut Harness<'_, CraftApp>, name: &str) {
@@ -350,13 +350,13 @@ fn translated_key_rows_fit(mode: Mode, failures: &mut Vec<String>) {
                     theme::apply(ui.ctx(), app.theme_kind());
                     ui.set_width(width);
                     let bounds = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 480.0));
-                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("key-row-bounds"), bounds));
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("key-row-bounds"), bounds));
                     craft_anything_ui_egui::engine_ui::assets_settings(app, ui);
                 },
                 app,
             );
             h.run_steps(4);
-            let bounds = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("key-row-bounds"))).unwrap();
+            let bounds = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("key-row-bounds"))).unwrap();
             let save = h.get_by_label(&i18n::tr("Save")).rect();
             if !bounds.contains_rect(save) {
                 failures.push(format!("review/key/{lang}/{width}: Save {save:?} exceeds {bounds:?}"));
@@ -699,8 +699,11 @@ fn configured_model_choices_fit(mode: Mode, failures: &mut Vec<String>) {
     h.run_steps(2);
     h.key_press(egui::Key::Space);
     h.run_steps(4);
+    fn menu_choice<'a>(h: &'a Harness<'static, CraftApp>, label: &'a str) -> Option<egui_kittest::Node<'a>> {
+        h.query_all_by_label(label).find(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
+    }
     for model in [&long, &other] {
-        if let Some(choice) = h.query_by_label(model) {
+        if let Some(choice) = menu_choice(&h, model) {
             if !h.ctx.content_rect().contains_rect(choice.rect()) {
                 failures.push(format!("{mode:?}/configured-menu: full accessible model choice exceeds the viewport"));
             }
@@ -709,8 +712,8 @@ fn configured_model_choices_fit(mode: Mode, failures: &mut Vec<String>) {
         }
     }
     screenshot(&mut h, "followup-configured-menu");
-    if h.query_by_label(&other).is_some_and(|choice| h.ctx.content_rect().contains_rect(choice.rect())) {
-        h.get_by_label(&other).click();
+    if menu_choice(&h, &other).is_some_and(|choice| h.ctx.content_rect().contains_rect(choice.rect())) {
+        menu_choice(&h, &other).unwrap().click();
         h.run_steps(3);
         // The choice saves on a worker to the demo's isolated config, with no server request.
         // Wait for completion rather than assuming a fixed number of frames finishes file I/O.

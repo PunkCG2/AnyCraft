@@ -837,29 +837,37 @@ pub fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), ToolError> {
     Ok((w, h))
 }
 
-/// The decode budget: decoders refuse a pixel buffer over [`MAX_PIXELS_WORKING_SET`]. Pixels are
-/// kept as stored, not turned upright by EXIF orientation, since a screenshot comparison wants the
-/// bytes the picture holds.
-fn picture_options() -> craft_image_codecs::DecodeOptions {
-    let limits = craft_image_codecs::Limits { max_alloc: MAX_PIXELS_WORKING_SET, ..Default::default() };
+/// The decode budget: decoders refuse a pixel buffer over `max_alloc`. Pixels are kept as stored,
+/// not turned upright by EXIF orientation, since a screenshot comparison wants the bytes the
+/// picture holds.
+fn picture_options(max_alloc: u64) -> craft_image_codecs::DecodeOptions {
+    let limits = craft_image_codecs::Limits { max_alloc, ..Default::default() };
     craft_image_codecs::DecodeOptions { limits, keep_orientation: true }
 }
 
-/// `format` decoded from `bytes` and converted to 8-bit RGBA, within [`picture_options`].
-fn decode_rgba8(format: craft_image_codecs::Format, bytes: &[u8]) -> Result<Image, craft_image_codecs::CodecError> {
-    let opts = picture_options();
-    let img = craft_image_codecs::decode_as_with(format, bytes, &opts)?;
+/// `format` decoded from `bytes` (within `decode_alloc`) and converted to 8-bit RGBA (within
+/// `rgba_alloc`).
+fn decode_rgba8(format: craft_image_codecs::Format, bytes: &[u8], decode_alloc: u64, rgba_alloc: u64) -> Result<Image, craft_image_codecs::CodecError> {
+    let decode_opts = picture_options(decode_alloc);
+    let rgba_limits = picture_options(rgba_alloc).limits;
+    let img = craft_image_codecs::decode_as_with(format, bytes, &decode_opts)?;
     let (width, height) = img.dimensions();
-    let rgba = img.into_rgba8(&opts.limits)?;
+    let rgba = img.into_rgba8(&rgba_limits)?;
     Ok(Image { width, height, rgba })
 }
 
-/// Decode a picture (PNG, JPEG, WebP, or a GIF's first frame) to 8-bit RGBA, within the same
-/// memory budget as [`decode_png`].
-pub fn decode_picture(bytes: &[u8]) -> Result<Image, ToolError> {
+/// Map a codec error to `OverLimit` when a decode limit refused the image, else `GarbledOutput`.
+fn codec_error(prefix: &str, e: craft_image_codecs::CodecError) -> ToolError {
+    let code = if matches!(e, craft_image_codecs::CodecError::LimitExceeded(_)) { ErrorCode::OverLimit } else { ErrorCode::GarbledOutput };
+    ToolError::new(code, format!("{prefix}: {e}"))
+}
+
+/// Decode a picture (PNG, JPEG, WebP, or a GIF's first frame) to 8-bit RGBA, refusing anything
+/// whose working set exceeds `max_rgba_bytes`.
+fn decode_picture_within(bytes: &[u8], max_rgba_bytes: u64) -> Result<Image, ToolError> {
     use craft_image_codecs::Format;
     if bytes.starts_with(b"\x89PNG") {
-        return decode_png(bytes);
+        return decode_png_within(bytes, max_rgba_bytes);
     }
     let unreadable = |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG, JPEG, WebP or GIF picture: {e}"));
     let format = match craft_image_codecs::detect(bytes) {
@@ -867,16 +875,34 @@ pub fn decode_picture(bytes: &[u8]) -> Result<Image, ToolError> {
         Some(other) => return Err(unreadable(&format!("{other:?} is not one of them"))),
         None => return Err(unreadable(&"the format is not recognised")),
     };
-    decode_rgba8(format, bytes).map_err(|e| unreadable(&e))
+    decode_rgba8(format, bytes, max_rgba_bytes, max_rgba_bytes).map_err(|e| codec_error("not a readable PNG, JPEG, WebP or GIF picture", e))
+}
+
+/// Decode a picture (PNG, JPEG, WebP, or a GIF's first frame) to 8-bit RGBA, within the same
+/// memory budget as [`decode_png`].
+pub fn decode_picture(bytes: &[u8]) -> Result<Image, ToolError> {
+    decode_picture_within(bytes, MAX_PIXELS_WORKING_SET)
+}
+
+/// Decode a PNG to 8-bit RGBA, refusing anything whose 8-bit RGBA working set exceeds
+/// `max_rgba_bytes`. A 16-bit PNG decodes through an intermediate 16-bit buffer before conversion
+/// to 8-bit RGBA, so the decoder receives twice the 8-bit budget while the final RGBA buffer still
+/// stays within `max_rgba_bytes`.
+fn decode_png_within(bytes: &[u8], max_rgba_bytes: u64) -> Result<Image, ToolError> {
+    let (w, h) = png_dimensions(bytes)?;
+    if u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) > max_rgba_bytes {
+        return Err(ToolError::new(ErrorCode::OverLimit, format!("the image is too large to decode ({w}×{h})")));
+    }
+    let decode_alloc = match craft_image_codecs::png_probe::pixel_model(bytes) {
+        Ok(m) if m.bit_depth == 16 => max_rgba_bytes.saturating_mul(2),
+        _ => max_rgba_bytes,
+    };
+    decode_rgba8(craft_image_codecs::Format::Png, bytes, decode_alloc, max_rgba_bytes).map_err(|e| codec_error("could not decode the PNG", e))
 }
 
 /// Decode a PNG to 8-bit RGBA, refusing anything whose working set would exceed the budget.
 pub fn decode_png(bytes: &[u8]) -> Result<Image, ToolError> {
-    let (w, h) = png_dimensions(bytes)?;
-    if (w as u64).saturating_mul(h as u64).saturating_mul(4) > MAX_PIXELS_WORKING_SET {
-        return Err(ToolError::new(ErrorCode::OverLimit, format!("the image is too large to decode ({w}×{h})")));
-    }
-    decode_rgba8(craft_image_codecs::Format::Png, bytes).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("could not decode the PNG: {e}")))
+    decode_png_within(bytes, MAX_PIXELS_WORKING_SET)
 }
 
 /// Compare two decoded images. A pixel differs when any channel's absolute difference exceeds the
@@ -1563,6 +1589,57 @@ mod tests {
         let mut half = Image { width: 32, height: 32, rgba: vec![0; 32 * 32 * 4] };
         half.rgba[..32 * 16 * 4].fill(255);
         assert!((block_similarity(&black, &half, 16, 24) - 0.5).abs() < 1e-9, "top two of four tiles differ");
+    }
+
+    #[test]
+    fn sixteen_bit_png_decodes_within_eight_bit_working_set_budget() {
+        // 256×256 RGBA8 = 256 KiB, RGBA16 = 512 KiB. A 320 KiB budget fits the 8-bit RGBA output
+        // but is smaller than the intermediate 16-bit buffer (#2836).
+        let png16 = encode_rgba16_solid(256, 256, [0xc8c8, 0x2828, 0x1e1e, 0xffff]);
+        let rgba8_bytes = 256u64 * 256 * 4;
+        let budget = rgba8_bytes + (64 << 10);
+        let img = decode_png_within(&png16, budget).unwrap();
+        assert_eq!((img.width, img.height, img.rgba.len()), (256, 256, rgba8_bytes as usize));
+        assert_eq!(&img.rgba[..4], &[200, 40, 30, 255]);
+        match decode_png_within(&png16, rgba8_bytes - 1) {
+            Err(err) => assert_eq!(err.code, ErrorCode::OverLimit),
+            Ok(_) => panic!("expected OverLimit when 8-bit RGBA exceeds budget"),
+        }
+    }
+
+    #[test]
+    fn codec_limit_exceeded_maps_to_over_limit() {
+        // `decode_png_within` doubles the 16-bit decode budget so it does not hit the decoder
+        // limit itself; call `decode_rgba8` with a tight budget (below the 512 KiB 16-bit buffer)
+        // directly to exercise `codec_error` on PNG.
+        let png16 = encode_rgba16_solid(256, 256, [0xc8c8, 0x2828, 0x1e1e, 0xffff]);
+        let tight = 256u64 * 256 * 4 + (64 << 10);
+        match decode_rgba8(craft_image_codecs::Format::Png, &png16, tight, tight).map_err(|e| codec_error("could not decode the PNG", e)) {
+            Err(err) => assert_eq!(err.code, ErrorCode::OverLimit),
+            Ok(_) => panic!("expected OverLimit when PNG decoder exceeds max_alloc"),
+        }
+
+        // Non-PNG pictures through decode_picture also report codec limit refusals as OverLimit.
+        let pic = image::RgbaImage::from_fn(16, 8, |_, _| image::Rgba([200, 40, 40, 255]));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pic).into_rgb8().write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        match decode_picture_within(&jpeg.into_inner(), 100) {
+            Err(err) => assert_eq!(err.code, ErrorCode::OverLimit),
+            Ok(_) => panic!("expected OverLimit when JPEG decoder exceeds max_alloc"),
+        }
+    }
+
+    fn encode_rgba16_solid(w: u32, h: u32, px: [u16; 4]) -> Vec<u8> {
+        let data: Vec<u8> = (0..(w as usize * h as usize)).flat_map(|_| px.into_iter().flat_map(u16::to_be_bytes)).collect();
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&data).unwrap();
+        }
+        out
     }
 
     fn encode_solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {

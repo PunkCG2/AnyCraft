@@ -55,6 +55,7 @@ craft-dds = { git = "https://github.com/storytold/craft-libs", rev = "3276492224
 craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b", default-features = false, features = ["webp"] }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
+craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -65,10 +66,10 @@ bitflags = { version = "2", features = ["serde"] }
 schemars = "1"
 log = "0.4"
 toml = "0.9"
-eframe = { version = "0.36", default-features = false }
-egui = "0.36"
-egui_extras = { version = "0.36", default-features = false }
-egui_kittest = "0.36"
+eframe = { version = "0.37", default-features = false }
+egui = "0.37"
+egui_extras = { version = "0.37", default-features = false }
+egui_kittest = "0.37"
 rfd = "0.17"
 # Pictures pasted from the clipboard, including native Wayland sessions.
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
@@ -134,9 +135,22 @@ panic = "abort"
 # Remove this once the upstream wgpu release picks a Metal version the compiler accepts. See vendor/wgpu-hal/CRAFT_ANYTHING.md.
 [patch.crates-io]
 wgpu-hal = { path = "vendor/wgpu-hal" }
-# winit with upstream's Windows 11 DPI-change fix (Craft Anything #1814; upstream winit #4041, #4341).
-# Remove once eframe uses a winit with it. See vendor/winit/CRAFT_ANYTHING.md.
-winit = { path = "vendor/winit" }
-# egui-wgpu that filters textures by hand on WARP, which samples them about ten times slower than it loads them.
-# See vendor/egui-wgpu/CRAFT_ANYTHING.md.
+# storytold/winit (matching storytold/egui and craft-libs).
+winit = { git = "https://github.com/storytold/winit.git", rev = "3fd7ae64762f82a73b78bd24f453f82c4291067d" }
+# egui 0.37 from storytold/egui (HarfRust text shaping and Indic script support).
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui-wgpu = { path = "vendor/egui-wgpu" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_extras = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "399fc6e0ea65059e37de680f11ebbd177bf7d4ff" }
+
+# `eframe` and `egui_kittest` above resolve `egui-wgpu` from `storytold/egui.git`; override it
+# there so the vendored WARP filtering patch stays active on `0.37`.
+[patch."https://github.com/storytold/egui.git"]
 egui-wgpu = { path = "vendor/egui-wgpu" }

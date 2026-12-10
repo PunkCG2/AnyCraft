@@ -6,7 +6,7 @@
 //!
 //! It formats the workspace members' own targets, not every local path dependency as
 //! `cargo fmt --all` may: here the only others are the patched `vendor/wgpu-hal` and
-//! `vendor/winit`, which keep upstream's formatting and aren't held to ours. Like `cargo fmt`, it runs the rustfmt that
+//! `vendor/egui-wgpu`, which keep upstream's formatting and aren't held to ours. Like `cargo fmt`, it runs the rustfmt that
 //! `RUSTFMT` names, if set.
 
 use std::path::Path;

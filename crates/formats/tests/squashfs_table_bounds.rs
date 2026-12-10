@@ -66,8 +66,9 @@ fn export_and_xattr_tables_before_id_table_do_not_corrupt_directory_scan() {
     put_u64(&mut with_xattr, 56, xattr_table_off);
 
     let img_xattr = squashfs::read(&with_xattr, &Limits::default());
+    // The image has xattrs, so its one note says they aren't read; nothing else is reported.
     assert!(
-        img_xattr.complete && img_xattr.warnings.is_empty(),
+        img_xattr.complete && img_xattr.warnings.len() == 1 && img_xattr.warnings[0].contains("(xattrs)"),
         "xattr_id_table_start before id_table must bound directory metadata cleanly: {:?}",
         img_xattr.warnings
     );

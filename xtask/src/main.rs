@@ -825,11 +825,50 @@ mod policy_tests {
             }
         }
         assert!(manifests.len() > 10, "found the members: {manifests:?}");
+        // The platform crate copies the table instead; the test below keeps the copy in step.
+        let platform = root.join("crates/platform/Cargo.toml");
         let missing: Vec<String> = manifests
             .iter()
+            .filter(|m| **m != platform)
             .filter(|m| !std::fs::read_to_string(m).unwrap_or_default().contains("[lints]\nworkspace = true"))
             .map(|m| m.strip_prefix(&root).unwrap_or(m).display().to_string())
             .collect();
         assert!(missing.is_empty(), "these members don't use [lints] workspace = true: {missing:?}");
+    }
+
+    /// The platform crate is the one member with its own lint table, so `win_handles` (#207) can
+    /// allow `unsafe_code`: the table must be the workspace's but for `unsafe_code = "deny"`, and no
+    /// other file of the crate may allow it (everywhere else `forbid` refuses an `allow`).
+    #[test]
+    fn only_win_handles_may_use_unsafe() {
+        let root = workspace_root();
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap().parse::<toml::Table>().unwrap();
+        let mut expected = read("Cargo.toml")["workspace"]["lints"].clone();
+        let workspace_unsafe = expected["rust"]["unsafe_code"].as_str().unwrap().to_string();
+        assert_eq!(workspace_unsafe, "forbid", "the workspace no longer forbids unsafe");
+        expected["rust"].as_table_mut().unwrap().insert("unsafe_code".into(), "deny".into());
+        assert_eq!(read("crates/platform/Cargo.toml")["lints"], expected, "crates/platform's lints drifted from the workspace's");
+
+        let allowed = Path::new("crates/platform/src/win_handles.rs");
+        let mut stack = vec![root.join("crates/platform")];
+        let mut others = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && path.strip_prefix(&root).unwrap() != allowed
+                    && std::fs::read_to_string(&path).unwrap().contains("unsafe_code")
+                {
+                    others.push(path.strip_prefix(&root).unwrap().display().to_string());
+                }
+            }
+        }
+        assert!(others.is_empty(), "only {} may allow unsafe_code: {others:?}", allowed.display());
+        assert!(
+            std::fs::read_to_string(root.join(allowed)).unwrap().contains("#![allow(unsafe_code)]"),
+            "win_handles no longer allows unsafe_code: put crates/platform back on `[lints] workspace = true`"
+        );
     }
 }

@@ -841,10 +841,19 @@ laptops are covered by unit tests on fake `/sys/class/drm` folders only.
 
 On Windows the window draws with DX12 on the graphics card. A start that never opens its window
 (a driver that crashes the process, or a wgpu error such as DX12 refusing egui's pipeline, #794)
-makes the next start take the next renderer: WARP, then Vulkan, then OpenGL, then DX12 again. After a
-wgpu error the app starts again by itself with the next one; after a native crash the person starts it.
+makes the next start take the next renderer: WARP, then Vulkan, then OpenGL, then DX12 again. Each start
+writes what it draws with in its start mark (`starting`, removed once the window shows), so the next start
+reads what failed from the file that says it failed. After a wgpu error the app starts again by itself with
+the next one (only when that mark was written); after a native crash the person starts it.
 The renderer that opened the window is kept in `renderer` beside `desktop.log` for this app version,
 so an update tries DX12 first again. `WGPU_BACKEND` and `CRAFT_ANYTHING_RENDERER` still decide when set.
+Settings › General › "Draw the window with" picks a renderer by hand instead (`renderer` in config.toml:
+`automatic`, `dx12`, `warp`, `vulkan` or `gl`), from the next start; if a start with it never opens
+the window, the chain decides again (`chosen-renderer` beside `renderer`) until a start happens with
+another choice or the app updates; choosing another and then the failed one again without starting in
+between leaves it set aside. A choice is used only by a start that could write its start mark, so a
+failing one is never picked again and again; a chain start's mark also carries the choice it stands in
+for, so it stays set aside even if `chosen-renderer` couldn't be saved.
 
 Checked live on an RX 6900 XT (Windows 11): a build that turned every DX12 start
 into #794's wgpu error went DX12 → WARP → Vulkan by itself in about 2 s, opened on Vulkan, kept it at the

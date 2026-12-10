@@ -56,6 +56,15 @@ not used for modified versions.
 | `JetBrainsMono-Regular.ttf` | JetBrains Mono (code views) | © 2020 The JetBrains Mono Project Authors | https://github.com/JetBrains/JetBrainsMono | `OFL-JetBrainsMono.txt` |
 | `GeistMono-Regular.ttf`, `GeistMono-Medium.ttf` | Geist Mono (labels and buttons) | © 2024 The Geist Project Authors | https://github.com/vercel/geist-font (`fonts/GeistMono/ttf/`) | `OFL-GeistMono.txt` |
 
+## Test fonts (`crates/ui-egui/tests/fixtures/fonts/`)
+
+Used only by unit tests, never embedded in the app. Under the SIL Open Font License 1.1 (no
+reserved font names).
+
+| File | Font | Copyright | Source | Licence |
+|---|---|---|---|---|
+| `NotoSansDevanagari-test.ttf` | Noto Sans Devanagari 2.007, subset to the characters of `नमस्ते दुनिया कि` with all layout features (fontTools `pyftsubset --layout-features='*' --no-hinting`), for the HarfRust shaping test in `crates/ui-egui/src/theme.rs` | © 2022 The Noto Project Authors | storytold/craft-fonts `b076417`, `fonts/noto-sans-devanagari/NotoSansDevanagari-Regular.ttf` (sha256 `573e525d…2ff9`), from https://github.com/notofonts/devanagari/releases/tag/NotoSansDevanagari-v2.007 | `OFL-NotoSansDevanagari.txt` |
+
 ## egui default fonts (`epaint_default_fonts` crate)
 
 egui embeds these fonts through the `epaint_default_fonts` crate (crate licence:

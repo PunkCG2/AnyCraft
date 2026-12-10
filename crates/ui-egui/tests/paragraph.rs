@@ -10,10 +10,11 @@ fn a_formatted_glossary_word_after_unicode_still_has_its_hover_hint() {
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
         demo::fill_project(&mut app);
         app.state.feed = vec![FeedItem::Agent { text: "ação **IPC** e `source.rs`".into(), streaming: false }];
-        cc.egui_ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
         app
     });
     h.run_steps(3);
+    // Apply after the first frame so `theme::apply` does not reset `tooltip_delay` to 0.3s.
+    h.ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
     let text = h
         .output()
         .shapes

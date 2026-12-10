@@ -112,6 +112,9 @@ pub enum FirstRunStep {
     #[default]
     Welcome,
     Brain,
+    /// The builds' limits (R5.3): the command time limit, and the spending limit for a builder
+    /// billed to an API key.
+    Limits,
     Purpose,
     /// Installing the engines the person wants (all optional; static analysis needs none).
     Engines,
@@ -123,9 +126,10 @@ impl FirstRunStep {
         match self {
             FirstRunStep::Welcome => 0,
             FirstRunStep::Brain => 1,
-            FirstRunStep::Purpose => 2,
-            FirstRunStep::Engines => 3,
-            FirstRunStep::Done => 4,
+            FirstRunStep::Limits => 2,
+            FirstRunStep::Purpose => 3,
+            FirstRunStep::Engines => 4,
+            FirstRunStep::Done => 5,
         }
     }
 }

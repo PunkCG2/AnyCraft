@@ -26,10 +26,10 @@ pub(crate) fn label(app: &mut CraftApp, ui: &mut Ui, height: f32, scale: f32) {
     if resp.clicked() {
         app.state.modal = Some(Modal::Requests);
         ui.data_mut(|d| {
-            d.insert_temp(Id::new(FOCUS_LIST), true);
-            d.insert_temp(Id::new(FOCUS_LABEL), true);
+            d.insert_temp(Id::unique(FOCUS_LIST), true);
+            d.insert_temp(Id::unique(FOCUS_LABEL), true);
         });
-    } else if app.state.modal.is_none() && ui.data_mut(|d| d.remove_temp::<bool>(Id::new(FOCUS_LABEL))).is_some() {
+    } else if app.state.modal.is_none() && ui.data_mut(|d| d.remove_temp::<bool>(Id::unique(FOCUS_LABEL))).is_some() {
         resp.request_focus();
     }
 }
@@ -43,7 +43,7 @@ pub(crate) fn list(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
     ui.add(wrapped(RichText::new(scope).color(t.text_dim)));
     ui.add_space(theme::space::SM);
     let done = widgets::primary(ui, "Close");
-    if ui.data_mut(|d| d.remove_temp::<bool>(Id::new(FOCUS_LIST))).is_some() {
+    if ui.data_mut(|d| d.remove_temp::<bool>(Id::unique(FOCUS_LIST))).is_some() {
         done.request_focus();
     }
     if done.gained_focus() {
@@ -141,7 +141,7 @@ impl Announced {
 /// Says a new refusal or coming retry once: the text holds nothing that changes each second, and an
 /// older refusal doesn't come back when its retry starts.
 fn announce(ui: &mut Ui, live: &Live) {
-    let id = Id::new("request-announcement");
+    let id = Id::unique("request-announcement");
     let mut said: Announced = ui.data(|d| d.get_temp(id)).unwrap_or_default();
     let refusal = live
         .finished
@@ -163,7 +163,7 @@ fn announce(ui: &mut Ui, live: &Live) {
     });
     said.update(refusal, retry);
     let node = ui.interact(egui::Rect::from_min_size(ui.cursor().min, Vec2::ZERO), id, Sense::hover());
-    node.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said.text));
+    node.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &said.text));
     ui.ctx().accesskit_node_builder(node.id, |n| n.set_live(egui::accesskit::Live::Polite));
     ui.data_mut(|d| d.insert_temp(id, said));
 }
@@ -225,14 +225,14 @@ fn button(ui: &mut Ui, text: &str, height: f32, scale: f32) -> egui::Response {
     let pill = widgets::pill_size(g.size(), size);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(pill.x, height * scale), Sense::hover());
     // A fixed id: the list gives focus back to it, whatever else the bar shows.
-    let resp = ui.interact(rect, Id::new(LABEL), Sense::click());
+    let resp = ui.interact(rect, Id::unique(LABEL), Sense::click());
     let shape = egui::Rect::from_center_size(rect.center(), pill);
     let hover = widgets::hover_t(ui, &resp);
     let fill = if resp.is_pointer_button_down_on() { t.pressed } else { theme::mix(t.raised, t.hover, hover) };
     ui.painter().rect_filled(shape, pill.y / 2.0, fill);
     ui.painter().galley_with_override_text_color(shape.center() - g.size() / 2.0, g, t.text_dim);
     widgets::focus_ring(ui, &resp, shape);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

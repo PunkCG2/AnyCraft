@@ -17,7 +17,8 @@ craft-anything-engines = { workspace = true }
 craft-anything-ai = { workspace = true }
 craft-anything-setup = { workspace = true }
 craft-anything-platform = { workspace = true }
-egui = { workspace = true }
+craft-ui = { workspace = true }
+egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
 # SVG icons (Lucide) rasterised at the exact on-screen size with resvg (pure Rust).
 egui_extras = { workspace = true, features = ["svg"] }
 # `links`: without it `ctx.open_url` is a silent no-op (the workspace turns eframe's defaults off).
@@ -27,6 +28,7 @@ serde_json = { workspace = true }
 log = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-ui = { workspace = true, features = ["system_fonts"] }
 craft-update = { workspace = true }
 
 # Native open/save dialogs, always shown from a worker thread (never blocks a frame).

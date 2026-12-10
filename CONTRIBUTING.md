@@ -13,7 +13,8 @@ In short:
 - **Where things go:** [docs/extending.md](docs/extending.md) (tools, target kinds, checks, coding
   agents, engines, plugins).
 - **Never crash, safe Rust only, every external program through `craft_anything_platform::process`,
-  no secrets or personal data anywhere.** Everything is our own work: no code, names or wording copied from other projects.
+  no secrets or personal data anywhere.** The one exception to safe Rust is
+  `crates/platform/src/win_handles.rs` (AGENTS.md, Conventions). Everything is our own work: no code, names or wording copied from other projects.
 
 **Wide pull requests.** A PR with no roadmap line that changes several areas at once, or bundles a
 file format, a policy or a removed tool with a feature, isn't merged as it is. Maintainers work out

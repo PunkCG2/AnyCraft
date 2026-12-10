@@ -16,4 +16,7 @@ concurrency:
 jobs:
   sonarcloud:
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
+    with:
+      # Same craft-fonts commit as ci.yml: UI tests panic on a glyph no installed font has (#2871).
+      fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
     secrets: inherit

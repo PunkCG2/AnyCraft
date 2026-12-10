@@ -1,15 +1,17 @@
 //! What each adapter's builder gets, as typed data: our tool server, approvals from us, a session
-//! it can continue, a note during a turn, and a message of any length.
+//! it can continue, a note during a turn, a message of any length, and who holds its shell
+//! commands to the person's time limit.
 //!
 //! Two of those the adapter already answers for itself — [`AgentAdapter::resumes`], and
 //! [`AgentAdapter::prompt_on_stdin`] (or ACP, which carries the message in a session rather than in
-//! argv). The other three are spread over an adapter's arguments, its environment or its ACP
+//! argv). The other four are spread over an adapter's arguments, its environment or its ACP
 //! session, so they are declared here, one row per adapter, and tests check every declaration
 //! against what the adapter hands a builder. An adapter without a row fails them, which is the
 //! point: what a builder gets is stated in one place, and a new agent can't quietly get less.
 
 use super::adapters::Plain;
 use super::{AgentAdapter, AgentAdapters};
+use crate::{BackendConfig, BackendKind};
 
 /// Whether a builder gets one thing, and when it doesn't, why not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,41 @@ pub struct Grants {
     pub mid_turn_notes: Given,
     /// The message doesn't go through argv, so its length isn't the command line's limit.
     pub long_message: Given,
+    /// Who holds its own shell commands to the person's time limit (#2429).
+    pub shell: ShellLimit,
+}
+
+/// Who keeps a time limit on a builder's own shell commands (#2429).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellLimit {
+    /// We run every command (our own loop's `build_command_run`), so the person's ceiling holds.
+    RunByUs,
+    /// The agent runs them, but reads its limit from these environment variables, which every
+    /// builder run sets from the person's ceiling.
+    SetByUs(&'static [&'static str]),
+    /// The agent keeps a limit of its own that we don't set, with where that is known from.
+    ByItself(&'static str),
+    /// Nothing we run or set limits them, and nothing here shows that the agent limits them.
+    NotByUs,
+}
+
+impl ShellLimit {
+    /// The person's ceiling holds the builder's commands.
+    pub fn by_us(self) -> bool {
+        matches!(self, ShellLimit::RunByUs | ShellLimit::SetByUs(_))
+    }
+}
+
+/// The variables Claude Code reads for its Bash tool's default and longest time limit (#2429).
+const CLAUDE_CODE_SHELL_ENV: &[&str] = &["BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"];
+
+/// Who limits the shell commands of a builder on `config`: our own loop runs them itself; a
+/// coding agent's are as its adapter's row says.
+pub fn shell_limit(config: &BackendConfig) -> ShellLimit {
+    match config.kind {
+        BackendKind::AgentCli => grants(AgentAdapters::built_in().for_agent(&config.model).as_ref()).shell,
+        _ => ShellLimit::RunByUs,
+    }
 }
 
 /// How a run reaches the agent by default: its arguments and environment, or an ACP session.
@@ -59,35 +96,47 @@ struct Declared {
     tool_server: Given,
     approvals: Given,
     mid_turn_notes: Given,
+    /// [`ShellLimit::SetByUs`] only where a builder run's environment carries the ceiling in the
+    /// variables the agent reads (a test checks them against the run); [`ShellLimit::ByItself`]
+    /// only with evidence of the agent's own limit. No row has that yet, so the rest say
+    /// [`ShellLimit::NotByUs`].
+    shell: ShellLimit,
 }
 
 /// The table, one row per built-in adapter and the plain one. An ACP row's server and approvals
 /// ride the session; a per-message row's are checked against its arguments and environment.
 const DECLARED: &[Declared] = &[
-    Declared { id: "claude-code", path: Path::Argv, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::Yes },
+    Declared {
+        id: "claude-code",
+        path: Path::Argv,
+        tool_server: Given::Yes,
+        approvals: Given::Yes,
+        mid_turn_notes: Given::Yes,
+        shell: ShellLimit::SetByUs(CLAUDE_CODE_SHELL_ENV),
+    },
     // `codex exec` can't stop to ask anyone, so a tool is either pre-approved or refused by the
     // person's own Codex policy (#540); commands stay inside Codex's sandbox.
-    Declared { id: "codex", path: Path::Argv, tool_server: Given::Yes, approvals: Given::No, mid_turn_notes: Given::No },
+    Declared { id: "codex", path: Path::Argv, tool_server: Given::Yes, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // No server in its arguments and no environment variable for one: a Gemini CLI builder runs
     // without our tools. Its ACP mode would hand them over, but that isn't the default.
-    Declared { id: "gemini-cli", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
+    Declared { id: "gemini-cli", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // The server goes in a private `OPENCODE_CONFIG` file the run names (#481); `--auto` decides
     // what it may do by itself.
-    Declared { id: "opencode", path: Path::Argv, tool_server: Given::Yes, approvals: Given::No, mid_turn_notes: Given::No },
+    Declared { id: "opencode", path: Path::Argv, tool_server: Given::Yes, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // Run with `--dangerously-skip-permissions`, and nothing hands it our server.
-    Declared { id: "antigravity", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
-    Declared { id: "hermes", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
+    Declared { id: "antigravity", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
+    Declared { id: "hermes", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // Nothing can ask in `-p`, so its changing tools are switched off outside a build instead.
-    Declared { id: "maki", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
-    Declared { id: "aider", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
-    Declared { id: "copilot", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No },
-    Declared { id: "grok", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No },
+    Declared { id: "maki", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
+    Declared { id: "aider", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
+    Declared { id: "copilot", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
+    Declared { id: "grok", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // Its print path gets neither; ACP (`acp = true` on the backend) hands over the server and
     // its permission requests, but isn't what a run does unless the person turned it on.
-    Declared { id: "devin", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No },
+    Declared { id: "devin", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // `kimi acp` takes our server in `session/new` and asks with `session/request_permission`;
     // its print mode (`kimi -p`) has neither, so it isn't used. No live run has checked either yet.
-    Declared { id: "kimi-code", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No },
+    Declared { id: "kimi-code", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // Its headless profile takes a patch overlay that holds the server, but no run has checked
     // that what it wants to do reaches our approval policy.
     Declared {
@@ -96,6 +145,7 @@ const DECLARED: &[Declared] = &[
         tool_server: Given::Yes,
         approvals: Given::NotYet("its headless profile asks nothing of the host, and no run has checked whether an approval request reaches us"),
         mid_turn_notes: Given::No,
+        shell: ShellLimit::NotByUs,
     },
     // `zcode.cjs -p` (#1781). ZCode reads servers from `~/.zcode/cli/config.json`, where Setup can
     // register ours, but a run hands it nothing for this build's project, and nothing in `-p`
@@ -108,6 +158,7 @@ const DECLARED: &[Declared] = &[
         ),
         approvals: Given::NotYet("`-p` can't ask anyone; `--mode build` decides what it does, and no run has checked what that mode refuses"),
         mid_turn_notes: Given::No,
+        shell: ShellLimit::NotByUs,
     },
     // Any other CLI: the prompt as its last argument, its output streamed as text.
     Declared {
@@ -116,6 +167,7 @@ const DECLARED: &[Declared] = &[
         tool_server: Given::No,
         approvals: Given::NotYet("nothing asks us; an agent with no adapter of its own is driven as a plain command line"),
         mid_turn_notes: Given::No,
+        shell: ShellLimit::NotByUs,
     },
 ];
 
@@ -138,6 +190,8 @@ pub fn grants(adapter: &dyn AgentAdapter) -> Grants {
         // ACP hands the message over in the session, so no command line is involved either way. A
         // message file is written only on this computer: over SSH it still goes in argv.
         long_message: if adapter.prompt_on_stdin() || adapter.reads_message_file() || path == Path::Acp { Given::Yes } else { Given::No },
+        // An adapter that left the table claims no limit of ours.
+        shell: declared(id).map_or(ShellLimit::NotByUs, |d| d.shell),
     }
 }
 
@@ -206,6 +260,35 @@ mod tests {
             }
         }
         assert!(declared("plain").is_some(), "the plain adapter, for an agent with none of its own, has a row");
+    }
+
+    /// #2429: a row says the person's ceiling holds an agent's commands only where a builder
+    /// run's environment carries that ceiling in the variables the row names; only our own loop
+    /// runs the commands itself.
+    #[test]
+    fn a_shell_limit_of_ours_is_declared_only_where_a_builder_run_sets_it() {
+        let ceiling = std::time::Duration::from_secs(17 * 60);
+        let env = crate::cli_agents::agent_env(Some(ceiling), false, None);
+        let set = |name: &str| env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone());
+        let mut ours = Vec::new();
+        for row in DECLARED {
+            match row.shell {
+                ShellLimit::SetByUs(names) => {
+                    assert!(!names.is_empty() && names.iter().all(|n| set(n).is_some()), "{}: a builder run doesn't set {names:?}", row.id);
+                    let ms = (ceiling.as_millis()).to_string();
+                    assert!(names.iter().any(|n| set(n).as_deref() == Some(ms.as_str())), "{}: none of {names:?} carries the person's ceiling", row.id);
+                    ours.push(row.id);
+                }
+                ShellLimit::ByItself(why) => assert!(!why.trim().is_empty(), "{}: say where its own limit is known from", row.id),
+                ShellLimit::RunByUs => panic!("{}: we run no coding agent's commands ourselves", row.id),
+                ShellLimit::NotByUs => {}
+            }
+        }
+        assert!(!ours.is_empty(), "the agent whose shell limit we set has its row");
+        let config = |kind, model: &str| crate::BackendConfig { name: "x".into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true };
+        assert_eq!(shell_limit(&config(BackendKind::Anthropic, "claude-sonnet")), ShellLimit::RunByUs, "our own loop runs every command");
+        assert!(ours.iter().all(|id| shell_limit(&config(BackendKind::AgentCli, id)).by_us()));
+        assert!(!shell_limit(&config(BackendKind::AgentCli, "some-other-agent")).by_us(), "an agent nobody stated claims no limit of ours");
     }
 
     #[test]
@@ -283,7 +366,14 @@ mod tests {
         let claude = rows.iter().find(|(id, _)| *id == "claude-code").map(|(_, g)| *g).expect("Claude Code's row");
         assert_eq!(
             claude,
-            Grants { tool_server: Given::Yes, approvals: Given::Yes, resume: Given::Yes, mid_turn_notes: Given::Yes, long_message: Given::Yes },
+            Grants {
+                tool_server: Given::Yes,
+                approvals: Given::Yes,
+                resume: Given::Yes,
+                mid_turn_notes: Given::Yes,
+                long_message: Given::Yes,
+                shell: ShellLimit::SetByUs(CLAUDE_CODE_SHELL_ENV)
+            },
             "Claude Code gets everything today; the other rows are what to bring up to it"
         );
     }

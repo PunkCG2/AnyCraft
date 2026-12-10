@@ -831,6 +831,23 @@ mod tests {
         assert!(with_setting(&s, "", json!(1)).is_err());
     }
 
+    /// R5.2: the renderer is chosen without the app, by the word the app's start reads; a word the
+    /// app doesn't know is refused, and a config from before the choice draws as it always did.
+    #[test]
+    fn the_renderer_is_chosen_by_its_word_and_older_configs_draw_automatically() {
+        use crate::settings::RendererChoice;
+        let old = crate::settings::read_settings("version = 3\ntheme = \"studio\"\n").unwrap();
+        assert_eq!(old.renderer, RendererChoice::Automatic);
+        for choice in RendererChoice::ALL {
+            let set = with_setting(&old, "renderer", json!(choice.name())).unwrap();
+            assert_eq!(set.renderer, choice);
+            assert_eq!(serde_json::to_value(&set).unwrap()["renderer"], json!(choice.name()), "settings_show shows the same word");
+            let saved = crate::settings::read_settings(&toml::to_string(&set).unwrap()).unwrap();
+            assert_eq!(saved.renderer, choice, "config.toml keeps it");
+        }
+        assert!(with_setting(&old, "renderer", json!("metal")).is_err());
+    }
+
     /// Changing a setting rebuilds the settings from their saved form, which has no room for why
     /// config.toml wasn't loaded; dropping that would let defaults be saved over the unread file.
     #[test]

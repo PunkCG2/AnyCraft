@@ -175,7 +175,7 @@ pub fn show(ui: &mut Ui, text: &mut String, attachments: &[PathBuf], b: PromptBo
                                 let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(TILE), egui::Sense::hover());
                                 egui::Image::new((tex.id(), rect.size())).uv(middle(tex.size_vec2())).corner_radius(t.r_lg()).paint_at(ui, rect);
                                 ui.painter().rect_stroke(rect, t.r_lg(), egui::Stroke::new(1.0, t.card_border), egui::StrokeKind::Inside);
-                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &name));
+                                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &name));
                                 resp.on_hover_ui(|ui| {
                                     ui.add(egui::Image::new((tex.id(), fit(tex.size_vec2(), PREVIEW_HOVER))));
                                     ui.label(RichText::new(p.display().to_string()).size(theme::CAPTION));
@@ -401,7 +401,7 @@ fn send_button(ui: &mut Ui, ready: bool) -> egui::Response {
     ui.painter().rect_filled(rect, t.radius, fill);
     icons::paint(ui, rect, "send", theme::icon::MD, if ready { t.on_accent } else { t.text_faint });
     widgets::focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr("Send (Enter)")));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr("Send (Enter)")));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Send (Enter)"))
 }
 

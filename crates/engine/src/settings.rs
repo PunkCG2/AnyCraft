@@ -14,6 +14,51 @@ pub enum Mode {
     Experienced,
 }
 
+/// How the desktop app draws its window, as the person chose in Settings. Only Windows reads it;
+/// elsewhere it is kept but changes nothing. `Automatic` tries DX12 first and moves on to the next
+/// renderer after a start that failed (the app's `renderer` module); the others always start with
+/// that renderer, unless a start with it failed to open the window. The words in config.toml are
+/// the app's own names for the renderers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RendererChoice {
+    #[default]
+    Automatic,
+    /// DX12 on the graphics card.
+    Dx12,
+    /// DX12 with Windows' software renderer.
+    Warp,
+    Vulkan,
+    Gl,
+}
+
+impl RendererChoice {
+    /// Every choice, in the order Settings lists them.
+    pub const ALL: [RendererChoice; 5] = [RendererChoice::Automatic, RendererChoice::Dx12, RendererChoice::Warp, RendererChoice::Vulkan, RendererChoice::Gl];
+
+    /// Its word in config.toml and `settings_set`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RendererChoice::Automatic => "automatic",
+            RendererChoice::Dx12 => "dx12",
+            RendererChoice::Warp => "warp",
+            RendererChoice::Vulkan => "vulkan",
+            RendererChoice::Gl => "gl",
+        }
+    }
+
+    /// What people read: in Settings, and in the app's start-failure dialog.
+    pub fn title(self) -> &'static str {
+        match self {
+            RendererChoice::Automatic => "Automatic",
+            RendererChoice::Dx12 => "DirectX 12",
+            RendererChoice::Warp => "Windows' software renderer",
+            RendererChoice::Vulkan => "Vulkan",
+            RendererChoice::Gl => "OpenGL",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GhidraSettings {
@@ -100,6 +145,8 @@ pub struct Settings {
     /// App zoom, independent of the OS display scale. Absent until explicitly set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_scale: Option<f32>,
+    /// How the desktop app draws its window on Windows; read when it starts.
+    pub renderer: RendererChoice,
     /// UI language (BCP 47), empty = system.
     pub language: String,
     pub first_run_done: bool,
@@ -167,7 +214,61 @@ pub struct BuildSettings {
     /// when the original has them too. Off by default: then only what the build makes worse
     /// than the original is flagged.
     pub a11y_floor: bool,
+    /// The spending limit a new project's builds start with (US dollars): what builds billed to an
+    /// API key may spend before the build stops and asks. `"none"` starts new projects with no
+    /// limit. Each project keeps its own once created; read it through
+    /// [`BuildSettings::spending_limit`].
+    #[serde(with = "limit_or_none")]
+    pub spending_limit_usd: Option<f64>,
+    /// The most minutes one of the builder's own shell commands may run when it asks for longer
+    /// (#2429). Read through [`BuildSettings::command_limit`], which holds it to 1 minute to 8 hours.
+    pub command_limit_minutes: u32,
+    /// A new project's first build waits on a card that names the limits it will use, with Start
+    /// and Change (R5.3). Turned off by that card's "use these for every new project"; then the
+    /// build's feed names them instead.
+    pub limits_before_first_build: bool,
 }
+
+/// An amount of dollars, or no limit. TOML has no null, so no limit is kept as the word `"none"`
+/// (a missing key is the default limit); null is read as no limit too, for a JSON caller.
+mod limit_or_none {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Amount(f64),
+        Word(String),
+        Nothing(()),
+    }
+
+    /// A damaged amount (negative, or not a number) is saved as the default limit: JSON has no
+    /// NaN, and the null it would become reads as no limit.
+    pub fn serialize<S: Serializer>(limit: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+        match limit {
+            Some(amount) if amount.is_finite() && *amount >= 0.0 => s.serialize_f64(*amount),
+            Some(_) => s.serialize_f64(crate::workspace::BUILD_BUDGET_USD),
+            None => s.serialize_str("none"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        match Stored::deserialize(d)? {
+            Stored::Amount(amount) => Ok(Some(amount)),
+            Stored::Word(w) if w.trim().eq_ignore_ascii_case("none") => Ok(None),
+            Stored::Word(w) => Err(serde::de::Error::custom(format!("{w:?} isn't an amount of dollars or \"none\""))),
+            Stored::Nothing(()) => Ok(None),
+        }
+    }
+}
+
+/// How long one of the builder's own shell commands runs when it names no limit, unless the
+/// person's ceiling ([`BuildSettings::command_limit`]) is lower (#2429).
+pub const COMMAND_DEFAULT_LIMIT: Duration = Duration::from_secs(20 * 60);
+
+/// The minutes [`BuildSettings::command_limit_minutes`], or a project's own, may be: 1 minute to 8
+/// hours.
+pub const COMMAND_LIMIT_MINUTES: std::ops::RangeInclusive<u32> = 1..=480;
 
 impl Default for BuildSettings {
     fn default() -> Self {
@@ -179,6 +280,9 @@ impl Default for BuildSettings {
             picture_good_enough: None,
             parallel: 2,
             a11y_floor: false,
+            spending_limit_usd: Some(crate::workspace::BUILD_BUDGET_USD),
+            command_limit_minutes: 120,
+            limits_before_first_build: true,
         }
     }
 }
@@ -190,6 +294,30 @@ impl BuildSettings {
         let w: Vec<u32> = self.web_widths.iter().copied().filter(|w| (320..=3840).contains(w)).take(4).collect();
         if w.is_empty() { BuildSettings::default().web_widths } else { w }
     }
+
+    /// The spending limit for a new project; none: no limit. An amount that isn't a sensible
+    /// number (negative, or too large to be one) gives the built-in default, never no limit.
+    pub fn spending_limit(&self) -> Option<f64> {
+        self.spending_limit_usd.map(|l| if l.is_finite() && l >= 0.0 { l } else { crate::workspace::BUILD_BUDGET_USD })
+    }
+
+    /// The ceiling for one of the builder's own shell commands: `command_limit_minutes`, held to
+    /// 1 minute to 8 hours.
+    pub fn command_limit(&self) -> Duration {
+        command_ceiling(self.command_limit_minutes)
+    }
+
+    /// The ceiling for one of the builder's own shell commands in `project`: its own minutes when
+    /// it set them, else [`BuildSettings::command_limit`]; held to 1 minute to 8 hours either way.
+    /// Every place that runs or sets up a builder's shell takes its ceiling from here.
+    pub fn command_limit_for(&self, project: &crate::workspace::Manifest) -> Duration {
+        project.command_limit_minutes.map_or_else(|| self.command_limit(), command_ceiling)
+    }
+}
+
+/// `minutes` held to [`COMMAND_LIMIT_MINUTES`], as a time.
+fn command_ceiling(minutes: u32) -> Duration {
+    Duration::from_secs(u64::from(minutes.clamp(*COMMAND_LIMIT_MINUTES.start(), *COMMAND_LIMIT_MINUTES.end())) * 60)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -250,6 +378,7 @@ impl Default for Settings {
             deep_mode: false,
             theme: "system".into(),
             ui_scale: None,
+            renderer: RendererChoice::Automatic,
             language: String::new(),
             first_run_done: false,
             engines: EngineSettings::default(),
@@ -435,6 +564,17 @@ impl Settings {
 
     pub fn path() -> PathBuf {
         config_dir().join("config.toml")
+    }
+
+    /// The settings saved in `dir`'s config.toml now, as the next session started there would
+    /// read them, without changing anything (a broken file isn't set aside): the defaults when
+    /// there is none. `None` when it is there but can't be read or understood.
+    pub fn saved_in(dir: &Path) -> Option<Settings> {
+        match std::fs::read(dir.join("config.toml")) {
+            Ok(bytes) => std::str::from_utf8(&bytes).ok().and_then(|text| read_settings(text).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && link_without_target(&dir.join("config.toml")).is_none() => Some(Settings::default()),
+            Err(_) => None,
+        }
     }
 
     /// Defaults standing in for a config.toml that is there but wasn't loaded; never saved over it.
@@ -740,6 +880,10 @@ mod tests {
         let b = BuildSettings { web_widths: vec![10, 1280, 99_999, 375, 200], ..BuildSettings::default() };
         assert_eq!(b.widths(), [1280, 375], "widths a capture can't take are dropped");
         assert_eq!(BuildSettings { web_widths: vec![], ..BuildSettings::default() }.widths(), [1440, 768, 390]);
+        // A command ceiling of none, or of a week, is held to 1 minute to 8 hours.
+        let limit = |command_limit_minutes| BuildSettings { command_limit_minutes, ..BuildSettings::default() }.command_limit();
+        assert!(limit(0) >= Duration::from_secs(60) && limit(0) <= limit(1), "{:?}", limit(0));
+        assert!(limit(10_000) <= Duration::from_secs(8 * 3600) && limit(10_000) >= limit(480), "{:?}", limit(10_000));
         let old: Settings = toml::from_str(
             "version = 1
 auto_mode = true
@@ -1323,6 +1467,28 @@ default = "Claude Code"
         assert_eq!(Settings::load_from(&path), s);
         let odd: Settings = toml::from_str("[assets]\nbudget_usd = -3.0\n").unwrap();
         assert_eq!(odd.assets.budget(), 5.0, "a negative budget isn't used");
+    }
+
+    /// #399: new projects' build spending limit is on unless the person turned it off, and "no
+    /// limit" survives a save, though TOML has no null.
+    #[test]
+    fn the_build_spending_limit_is_on_by_default_and_no_limit_is_kept() {
+        let old: Settings = toml::from_str("mode = \"experienced\"\n").unwrap();
+        assert!(old.build.spending_limit().is_some(), "a config from before the setting gets a limit");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let off = crate::tools::setup_tools::with_setting(&Settings::default(), "build.spending_limit_usd", serde_json::Value::Null).unwrap();
+        off.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).build.spending_limit(), None, "no limit is kept");
+        let raised = crate::tools::setup_tools::with_setting(&off, "build.spending_limit_usd", serde_json::json!(25)).unwrap();
+        raised.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path).build.spending_limit(), Some(25.0));
+        let odd: Settings = toml::from_str("[build]\nspending_limit_usd = -3.0\n").unwrap();
+        assert!(odd.build.spending_limit().is_some_and(|l| l >= 0.0), "a damaged amount is never no limit");
+        // Changing any setting goes through JSON, which has no NaN: a damaged amount stays a limit.
+        let nan: Settings = toml::from_str("[build]\nspending_limit_usd = nan\n").unwrap();
+        let changed = crate::tools::setup_tools::with_setting(&nan, "auto_mode", serde_json::json!(false)).unwrap();
+        assert!(changed.build.spending_limit().is_some_and(|l| l >= 0.0), "{:?}", changed.build.spending_limit_usd);
     }
 
     #[test]

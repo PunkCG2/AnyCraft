@@ -41,7 +41,6 @@ fn render_then(
 ) {
     let mut harness =
         egui_kittest::Harness::builder().with_size(egui::vec2(w, h)).with_pixels_per_point(scale).with_max_steps(64).wgpu().build_eframe(move |cc| {
-            CraftApp::setup_context(&cc.egui_ctx);
             let mut app = make();
             // A made-up folder: the default names the account of whoever renders the pictures.
             app.settings.projects_dir = Some(PathBuf::from("~/Documents/Craft Anything"));
@@ -50,6 +49,7 @@ fn render_then(
             }
             app.settings.language = LANG.get().cloned().unwrap_or_else(|| "en".into());
             craft_anything_ui_egui::i18n::set_language(&app.settings.language);
+            CraftApp::setup_context(&cc.egui_ctx);
             app
         });
     // Let fonts, SVG icons and fades settle.

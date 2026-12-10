@@ -894,6 +894,7 @@ impl StreamParser {
         for e in events {
             match e {
                 AgentEvent::TextDelta { text } => self.did_work |= !text.trim().is_empty(),
+                AgentEvent::PlanUpdated { steps } => self.did_work |= !steps.is_empty(),
                 AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } | AgentEvent::ConsentNeeded { .. } => self.did_work = true,
                 AgentEvent::Error { .. } => self.said_error = true,
                 _ => {}
@@ -967,6 +968,9 @@ pub struct CliSpec {
     /// Where Claude Code's session costs are kept, so a resumed turn's cost is what it added
     /// ([`claude_cost`]). None: a resumed turn has no cost.
     pub cost_totals: Option<PathBuf>,
+    /// A builder's ceiling for one of its own shell commands (`build.command_limit_minutes`);
+    /// Claude Code is told it. Unused without `builder`.
+    pub command_limit: std::time::Duration,
 }
 
 /// What a building run needs besides the working folder.
@@ -1016,6 +1020,7 @@ impl CliSpec {
             adapters: AgentAdapters::built_in(),
             question: false,
             key: None,
+            command_limit: craft_anything_engine::settings::BuildSettings::default().command_limit(),
         }
     }
 }
@@ -1209,9 +1214,19 @@ impl CliConversation {
 
 /// The environment an agent program runs with: Claude Code's limits raised for a long build, and
 /// the effort it thinks with. Other agents ignore these names. Ours carries the run's mode, so our
-/// CLI the agent runs stays in Clean room unless the run is `deep`.
-fn agent_env(builder: bool, deep: bool, effort: Option<crate::model::Effort>) -> Vec<(&'static str, String)> {
-    let (tool, shell) = if builder { (24 * 3600, 8 * 3600) } else { (40 * 60, 10 * 60) };
+/// CLI the agent runs stays in Clean room unless the run is `deep`. `command_limit` is a builder's
+/// ceiling for one shell command; `None` is not a builder.
+fn agent_env(command_limit: Option<std::time::Duration>, deep: bool, effort: Option<crate::model::Effort>) -> Vec<(&'static str, String)> {
+    let builder = command_limit.is_some();
+    // A builder's background subagents may work for hours (#2428), longer than any one command.
+    let (tool, shell, background) = match command_limit {
+        Some(ceiling) => (24 * 3600, ceiling.as_secs(), 8 * 3600),
+        None => (40 * 60, 10 * 60, 10 * 60),
+    };
+    let default_shell = match command_limit {
+        Some(ceiling) => ceiling.min(craft_anything_engine::settings::COMMAND_DEFAULT_LIMIT).as_secs(),
+        None => (shell / 2).min(20 * 60),
+    };
     let ms = |secs: u64| (secs * 1000).to_string();
     vec![
         ("MCP_TOOL_TIMEOUT", ms(tool)),
@@ -1219,13 +1234,15 @@ fn agent_env(builder: bool, deep: bool, effort: Option<crate::model::Effort>) ->
         ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0".into()),
         // A builder waits for every tool result (Ghidra above all) instead of carrying on without it.
         ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", if builder { "0" } else { "120000" }.into()),
-        // A command that names no timeout stops at 20 minutes; a stuck `find /` or an app left on its
-        // title screen held a builder for hours (#2429). A long build still asks for up to `shell`.
-        ("BASH_DEFAULT_TIMEOUT_MS", ms((shell / 2).min(20 * 60))),
+        // A command that names no timeout stops at 20 minutes (or the builder's ceiling, if lower);
+        // a stuck `find /` or an app left on its title screen held a builder for hours (#2429). A
+        // long build still asks for up to `shell`, the person's ceiling: the same limit
+        // `build_command_run` keeps.
+        ("BASH_DEFAULT_TIMEOUT_MS", ms(default_shell)),
         ("BASH_MAX_TIMEOUT_MS", ms(shell)),
         // After its last turn `claude -p` waits for the background subagents it started, but stops
         // them after 10 quiet minutes by default (#2428); a builder's may work for hours.
-        ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", ms(shell)),
+        ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", ms(background)),
         // High effort for Claude Code unless chosen. An environment variable rather than
         // `--effort`: it ranks highest, and an older Claude Code that doesn't know it ignores it.
         ("CLAUDE_CODE_EFFORT_LEVEL", crate::prompt::choose_effort(effort).as_str().into()),
@@ -1420,7 +1437,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     // raised to match, so nothing cuts a long clone short (its defaults stop a quiet tool call at
     // 30 minutes and a background build at 10).
     let (turn, quiet) = if builder { (24 * 3600, 8 * 3600) } else { (30 * 60, 15 * 60) };
-    let mut env = agent_env(builder, spec.deep, spec.options.effort);
+    let mut env = agent_env(builder.then_some(spec.command_limit), spec.deep, spec.options.effort);
     let tool_env = match &remote {
         None => adapter.mcp_env(&mcp, access),
         Some(host) => adapter.remote_tool_server(host, &mcp, access),
@@ -1870,9 +1887,13 @@ mod tests {
             enabled: true,
         };
         let chosen = |p: &Path| BackendOptions { command: Some(p.display().to_string()), ..Default::default() };
-        assert_eq!(program_of(&config(None), &chosen(&gone)).unwrap(), new.display().to_string(), "the same file in the newer build folder");
-        assert_eq!(program_of(&config(None), &chosen(&new)).unwrap(), new.display().to_string(), "a path that's there is used as it is");
-        let program = program_of(&config(None), &chosen(&gone)).unwrap();
+        // Look up with an empty search path and no desktop app, as on a machine with no agent
+        // installed: the expectations below must not depend on the developer's own (a Codex
+        // bundled with the ChatGPT app was found as "the usual name").
+        let lookup = |c: &BackendConfig, o: &BackendOptions| program_in_with_desktop(c, o, Some(std::ffi::OsString::new()), |_| None);
+        assert_eq!(lookup(&config(None), &chosen(&gone)).unwrap(), new.display().to_string(), "the same file in the newer build folder");
+        assert_eq!(lookup(&config(None), &chosen(&new)).unwrap(), new.display().to_string(), "a path that's there is used as it is");
+        let program = lookup(&config(None), &chosen(&gone)).unwrap();
         assert_eq!(replaced_program(&chosen(&gone), &program), Some(gone.display().to_string()), "the gone path is named");
         assert_eq!(replaced_program(&chosen(&new), &new.display().to_string()), None, "nothing replaced");
         assert_eq!(replaced_program(&BackendOptions::default(), "codex"), None, "nothing saved");
@@ -1880,16 +1901,16 @@ mod tests {
         assert_eq!(replaced_program(&bare, "claude"), None, "a bare name found as the same agent");
         let folder = new.parent().unwrap();
         assert_eq!(replaced_program(&chosen(folder), &new.display().to_string()), None, "a saved folder that's there isn't gone");
-        assert_eq!(program_of(&config(Some("box")), &chosen(&gone)).unwrap(), gone.display().to_string(), "another computer's path isn't checked here");
-        assert_eq!(program_of(&config(None), &BackendOptions::default()).unwrap(), "codex", "nothing chosen: the usual name");
+        assert_eq!(lookup(&config(Some("box")), &chosen(&gone)).unwrap(), gone.display().to_string(), "another computer's path isn't checked here");
+        assert_eq!(lookup(&config(None), &BackendOptions::default()).unwrap(), "codex", "nothing chosen: the usual name");
         // #467: a saved app bundle is never started; the usual name is looked up instead.
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("Codex.app");
         std::fs::create_dir_all(&bundle).unwrap();
-        assert_eq!(program_of(&config(None), &chosen(&bundle)).unwrap(), "codex", "an app bundle is not the program");
-        assert_eq!(program_of(&config(Some("box")), &chosen(&bundle)).unwrap(), bundle.display().to_string(), "another computer's path isn't checked here");
+        assert_eq!(lookup(&config(None), &chosen(&bundle)).unwrap(), "codex", "an app bundle is not the program");
+        assert_eq!(lookup(&config(Some("box")), &chosen(&bundle)).unwrap(), bundle.display().to_string(), "another computer's path isn't checked here");
         let bare = BackendOptions { command: Some("my-codex".into()), ..Default::default() };
-        assert_eq!(program_of(&config(None), &bare).unwrap(), "my-codex", "a bare name is left to PATH");
+        assert_eq!(lookup(&config(None), &bare).unwrap(), "my-codex", "a bare name is left to PATH");
     }
 
     /// The Claude desktop app's older installer names its app `claude.exe`; with its folder on
@@ -2351,13 +2372,27 @@ mod tests {
     /// Code's raised limits) go in the remote command itself.
     #[test]
     fn an_agent_over_ssh_gets_its_effort_on_the_other_computer() {
-        let env = agent_env(true, false, Some(crate::model::Effort::Max));
+        let env = agent_env(Some(std::time::Duration::from_secs(7200)), false, Some(crate::model::Effort::Max));
         assert!(env.contains(&("CLAUDE_CODE_EFFORT_LEVEL", "max".to_string())));
         assert!(env.contains(&("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0".to_string())));
         let line = remote_command("claude", vec!["-p".into(), "it's".into()], &env);
         assert!(line.starts_with("env ") && line.contains(" CLAUDE_CODE_EFFORT_LEVEL=max ") && line.ends_with(" claude -p 'it'\\''s'"), "{line}");
         assert_eq!(crate::ssh::ssh_line_args("box", line.clone()).pop(), Some(line));
-        assert!(agent_env(false, false, None).contains(&("CLAUDE_CODE_EFFORT_LEVEL", "high".to_string())), "high unless chosen");
+        assert!(agent_env(None, false, None).contains(&("CLAUDE_CODE_EFFORT_LEVEL", "high".to_string())), "high unless chosen");
+    }
+
+    /// #2429: Claude Code's shell is held to the person's command ceiling, as `build_command_run`
+    /// is. A ceiling under 20 minutes lowers the default too; a higher one lets a command ask for more.
+    #[test]
+    fn a_builders_shell_follows_the_command_ceiling() {
+        let limits = |minutes: u64| {
+            let env = agent_env(Some(std::time::Duration::from_secs(minutes * 60)), false, None);
+            let ms = |name: &str| env.iter().find(|(n, _)| *n == name).and_then(|(_, v)| v.parse::<u64>().ok()).unwrap();
+            (ms("BASH_DEFAULT_TIMEOUT_MS"), ms("BASH_MAX_TIMEOUT_MS"))
+        };
+        let (default, max) = limits(10);
+        assert!(default <= max && max == 10 * 60 * 1000, "{default} {max}");
+        assert!(limits(240).1 > limits(120).1, "raising the ceiling raises the most a command may ask for");
     }
 
     /// A folder under `~/` is in the other computer's home: its shell expands it, which it won't
@@ -2838,6 +2873,13 @@ mod tests {
         assert!(a.contains(&"mcp_servers.craft-anything.tools.rebuild_start.approval_mode=\"approve\"".to_string()));
         assert!(a.contains(&"mcp_servers.craft-anything.tools.assets_image_generate.approval_mode=\"approve\"".to_string()), "#1464");
         assert!(!a.iter().any(|x| x.contains("default_tools_approval_mode")));
+        // #2854: only builders need the MCP checklist fallback; no blanket tool approval.
+        for access in [Access::Analyse, Access::Question, Access::Build, Access::CleanRoomBuild] {
+            let args = build_args(adapter_for("codex").as_ref(), &BackendOptions::default(), "q", "P:", &mcp(), None, access);
+            let approved = args.iter().any(|arg| arg == "mcp_servers.craft-anything.tools.build_checklist.approval_mode=\"approve\"");
+            assert_eq!(approved, matches!(access, Access::Build | Access::CleanRoomBuild), "{access:?}");
+            assert!(!args.iter().any(|arg| arg.contains("default_tools_approval_mode") || arg.contains("tools.build_command_run.approval_mode")));
+        }
         let g = build_args(adapter_for("gemini-cli").as_ref(), &BackendOptions::default(), "q", "", &mcp(), None, Access::Analyse);
         assert!(g.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json"));
         let o = BackendOptions { args: vec!["run".into()], ..Default::default() };
@@ -4297,11 +4339,15 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             }
         }
         for builder in [false, true] {
-            let ours: Vec<&str> = agent_env(builder, false, None).iter().map(|(name, _)| *name).filter(|name| name.starts_with("CRAFT_")).collect();
+            let ours: Vec<&str> = agent_env(builder.then_some(std::time::Duration::from_secs(7200)), false, None)
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| name.starts_with("CRAFT_"))
+                .collect();
             assert_eq!(ours, [craft_anything_engine::AGENT_ENV]);
             // The value is the run's mode: only a Deep run lets our CLI inside the agent go Deep.
             for deep in [false, true] {
-                let env = agent_env(builder, deep, None);
+                let env = agent_env(builder.then_some(std::time::Duration::from_secs(7200)), deep, None);
                 let value = env.iter().find(|(name, _)| *name == craft_anything_engine::AGENT_ENV).map(|(_, v)| std::ffi::OsString::from(v));
                 let mode = craft_anything_engine::cli_run_mode(value.as_deref(), Some(true));
                 assert_eq!(mode.deep_for_run, Some(deep), "{builder} {deep}: {value:?}");

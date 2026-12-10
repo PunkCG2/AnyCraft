@@ -246,6 +246,9 @@ impl RawLog {
             AgentEvent::Status { text } => {
                 self.push(RawKind::Note, None, None, text);
             }
+            AgentEvent::PlanUpdated { steps } => {
+                self.push(RawKind::Note, None, None, &scrub_json(&serde_json::json!({"checklist": steps})));
+            }
             AgentEvent::ToolStarted { call_id, tool, input } => {
                 let text = scrub_json(input);
                 self.push(RawKind::ToolCall, Some(tool.clone()), Some(call_id.clone()), &text);

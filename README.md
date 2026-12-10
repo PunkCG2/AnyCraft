@@ -286,14 +286,28 @@ Installers and executables are code-signed. The portable zip keeps its settings 
 | Build | File | Notes |
 |---|---|---|
 | App, universal (Apple silicon + Intel) | `craft-anything-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `craft-anything-cli-<ver>-macos-universal.zip` | Signed and notarized; see below if macOS blocks it |
+| Command-line tool, universal | `craft-anything-cli-<ver>-macos-universal.zip` | Signed and notarized; needs an online check, so prefer the copy inside the app (below) |
 
 Versions after 0.2.0 include the command-line tool in the app, so builds don't need the separate
-zip. You only need it to use the command line without the app.
+zip. To use the command line, link to the copy inside the app. It is covered by the app's own
+notarization, so macOS opens it without an online check:
 
-A browser download of the zip can stop with "Apple could not verify craft-anything-cli" (a lone
-program can't carry its notarization with it, so macOS has to look it up online). A download from
-the terminal isn't checked this way, so use this instead:
+```sh
+mkdir -p ~/.local/bin
+ln -sf "/Applications/Craft Anything.app/Contents/MacOS/craft-anything-cli" ~/.local/bin/craft-anything-cli
+~/.local/bin/craft-anything-cli --version
+```
+
+This expects the app in `/Applications`; if yours is somewhere else, put that path in
+the command (write your home folder as `$HOME`, as in `"$HOME/Applications/Craft Anything.app/…"`:
+`~` isn't expanded inside quotes). `ln -sf` replaces a `craft-anything-cli` already at `~/.local/bin`, such as one from the
+zip. The link stops working if you move or rename the app; run the command again with the new
+place.
+
+You only need the separate zip to use the command line without the app. A browser download of the
+zip can stop with "Apple could not verify craft-anything-cli" (a lone program can't carry its
+notarization with it, so macOS has to look it up online). A download from the terminal isn't
+checked this way, so use this instead:
 
 ```sh
 ver=0.2.0   # change this to the version you want

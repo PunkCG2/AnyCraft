@@ -248,9 +248,12 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
       read as relative; drive-relative `D:foo` and root-relative `\foo` paths, and junctions, are
       also uncovered by the Linux tests. Treat them as outside and test them with a live `cmd /C`
       and PowerShell
-- [ ] **decision** First-time contributors' CI: GitHub holds their runs for approval, so their PRs
-      show no `gate` run (#490 and #413 were among them). Approve each push, or
-      change the repository's approval setting
+- [x] **decision** First-time contributors' CI: GitHub holds their runs for approval, so their PRs
+      show no `gate` run (#490 and #413 were among them). Decided: the approval setting stays on,
+      because a held run can't spend runner time or reach anything on a stranger's first push. A
+      maintainer reads the change and approves each push; a PR with no `gate` run is usually
+      waiting for that, not failing (its Actions page says so; a `[skip ci]` commit also gives
+      no run)
 - [ ] #193 changes the language list that #486 (merged) changed too: it needs a rebase. #468 looks
       redundant with #500: ask its author
 - [x] **decision** Wide PRs with no roadmap line: #416 (project goals) and #503 (asset providers).
@@ -363,6 +366,17 @@ only when it's green and a maintainer has fully reviewed it, code as well as wor
 - [x] Limit the decision line above to what was measured (one RX 6900 XT, one driver, one Windows
       build) and say other Radeons and drivers aren't checked (#912 review)
       — claimed: 00xJS, branch docs/r5.2-radeon-idle-scope
+- [x] Let people choose how the window draws without an environment variable (owner's decision
+      on the Radeon line above): Settings › General › "Draw the window with" on Windows
+      (Automatic, DirectX 12, Windows' software renderer, Vulkan, OpenGL; `settings_set renderer
+      gl` without the app). `WGPU_BACKEND` and `CRAFT_ANYTHING_RENDERER` still win; a chosen
+      renderer whose start never opens the window is set aside for the Automatic chain until a
+      start happens with another choice (or the app updates): choosing another and then the
+      failed one again before restarting leaves it set aside. Each start writes what it draws with
+      in its start mark (`starting`), so a failure is blamed on the renderer that start used; a
+      start that can't write it sets the choice aside and doesn't relaunch. The app says which.
+      Unit-tested only, not tried on a real GPU
+      — claimed: Claude, branch feature/r5.2-renderer-choice
 - [x] Without a GPU (a VM over RDP, WARP) every frame cost about 0.3 s on all cores, so moving the
       mouse or clicking kept the CPU at 100% for as long as it lasted: WARP samples a texture about
       ten times slower than it loads one (likely, not confirmed inside WARP: wgpu's DX12 sampler
@@ -517,12 +531,14 @@ Every round spends the person's money or quota. One that can't do anything shoul
       builds don't count against it (their estimates still show in the usage line). It stays
       separate from the asset budget. Nobody's limit changes unseen: see "Choosing the limits"
       below. R2.12's limits per asset type (from #503) now go ahead on this basis
-- [ ] The spending limit: `build_budget_usd` on the project (a manifest version step), a ToolSpec
-      to read and set it (an agent may only lower it, as with the asset budget), and a check
-      before each turn against what API keys were billed. At the limit, a card asks to raise it
-      or stop; under Auto mode the build stops and says why. With a limit set, a turn whose price
-      can't be known, or a key-billed turn that reported no use, stops and asks: it never counts
-      as money left
+- [x] The spending limit: `build_budget_usd` on the project (craft.json version 8; existing
+      projects keep no limit, new ones take `build.spending_limit_usd`, $10 by default), read and
+      set with `project_build_budget` (an agent may only read or lower it; removing it is a raise),
+      and checked before each builder turn against what API keys were billed. At the limit an
+      approval card asks to raise it or stop; under Auto mode the build stops and says why. With
+      a limit set, a key-billed turn with no price or no usage, or an unreadable usage.json,
+      stops and asks: it never counts as money left. Only our own loop on a paid service is
+      key-billed here; a coding agent's cost is an estimate, held by the next line
 - [ ] Hold the limit in each backend: the built-in API loop reserves each request's worst case
       (estimated input plus `max_tokens`, compaction and retries included) in a per-project
       ledger under a file lock (builds run in their own process, #1972), and settles it against
@@ -601,24 +617,45 @@ Every round spends the person's money or quota. One that can't do anything shoul
       Claude Code's ceiling drops from 8 hours to 2, which is announced (see "Choosing the
       limits" below). Agents whose shell we don't run get the feed notice only, and the app says
       so
-- [ ] The command limit: the ceiling feeds `build_command_run`'s clamp (default 10 min becomes
-      20) and Claude Code's `BASH_DEFAULT_TIMEOUT_MS` / `BASH_MAX_TIMEOUT_MS`. A command that
-      times out tells the builder how long it ran, that it may ask for up to the ceiling if the
-      work is real, and that a search of the whole disk, a watcher or a server never ends.
-      `grants.rs` records, for each agent, whether its shell is limited by us, by itself, or not
-      at all
-- [ ] **Choosing the limits** (both limits, a default each changes for people already using
-      the app):
-      the first-run screens get a Limits step after "Who builds" (the spending limit only for an
-      API-key builder), which sets the Settings defaults. A new project shows a card before its
-      first build with the limits it will use, **Start** and **Change**, on every new project
-      until "Use these for every new project" is ticked; Settings › Builds has the same choice
-      ("Show the limits before a new project's first build"), so ticking it can be undone. Under
-      Auto mode a feed line names them instead. An existing project gets a one-time card on its
-      first build after the update: whatever pays for the builder, it says the command ceiling is
-      now 2 hours and where to raise it; for an API-key builder it also offers the spending limit
-      (**$10**, **Another amount**, **No limit**). Both limits show on the project page. English
-      strings only
+- [x] The command limit: a ceiling in Settings (`build.command_limit_minutes`, default 120, held
+      to 1-480; set by key with `settings_set`) feeds `build_command_run`'s clamp (default 10 min
+      becomes 20, or the ceiling if lower) and Claude Code's `BASH_DEFAULT_TIMEOUT_MS` /
+      `BASH_MAX_TIMEOUT_MS` (8 hours becomes the ceiling; the background-subagent wait keeps its
+      8 hours). A command that times out tells the builder how long it ran, that it may ask for
+      up to the ceiling if the work is real, and that a search of the whole disk, a watcher or a
+      server never ends
+- [x] The rest of the command limit: `grants.rs` records, for each agent, who limits its shell
+      (`ShellLimit`: our own loop runs every command; Claude Code reads the `BASH_*` variables a
+      builder run sets, which a test checks against the run's environment; no agent here has
+      evidence of a limit of its own, so the rest say we don't limit them). A project may set its
+      own ceiling (`command_limit_minutes`, craft.json version 9; none uses Settings), read and set
+      with `project_command_limit` (an agent may only lower the ceiling in effect), and
+      `BuildSettings::command_limit_for` gives both `build_command_run` and the builder's
+      `agent_spec` their ceiling. Settings › Builds has "Command time limit"
+- [x] **Choosing the limits** (both limits, a default each changes for people already using
+      the app): the first-run screens have a Limits step after "Who builds" ("Limits on builds",
+      `first_run::limits`) with Settings › Builds' "Command time limit" and, only when the builder
+      is billed to an API key, "Spending limit for new projects"; for another builder it says its
+      builds aren't counted against one, and for one whose commands we don't run, that the time
+      limit doesn't reach them. What it sets is the Settings default (`settings_set` sets the same
+      keys); "No AI for now" skips it. English strings only
+- [x] The limits cards, asked like the spending card (a question in the project's inbox, so the
+      app, `rebuild` in the CLI and `project_inbox_answer` over MCP all answer it; 30 minutes
+      with no answer stops the build before it starts, and the next build asks again).
+      `craft.json` version 10 keeps what a project still has to be told (`limits_to_tell`: `new`
+      for a project made by the app, CLI or MCP, `changed` for one from before). A new project's
+      first build names the limits that hold its builder, with **Start**, **Start, and use these
+      for every new project** and **Change** (then a card with only Start says to set them on the project's page; on Start the feed names the limits as saved);
+      Settings › Builds has "Show the limits before a new project's first build". A project from
+      before says once that the command time limit is now the one in effect and where to raise
+      it, and offers a builder on an API key with no spending limit the Settings amount,
+      **Another amount** or **No limit**; a project that has a limit is only told it, so no answer
+      raises one. Under Auto mode, with the card turned off, or for a builder no limit of ours
+      holds, the feed names them instead (`rebuild/limits.rs`)
+- [x] Both limits show on the project page ("Build limits": the spending limit with what API keys
+      were billed, and the command time limit in effect, each changed through its tool, with a
+      note when the chosen builder isn't billed to an API key or its commands aren't limited by
+      us) and in Settings › Builds ("Command time limit", "Spending limit for new projects")
 - [x] Notes on changes people will notice: a `docs/changes/` fragment per behaviour change (what
       changed, why, how to change it back), `cargo xtask changes` to gather them into a "Changes
       you'll notice" section at the top of a release's notes, and a check that fails a PR
@@ -627,7 +664,8 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `cargo xtask changes --check <base>`, which `cargo xtask ci` runs on pull requests; it
       compares `impl Default` fields, `default*` functions, `#[default]` variants,
       `#[serde(default)]` and the constants they use
-- [ ] Both limits ship with a `docs/changes/` note
+- [x] Both limits ship with a `docs/changes/` note (`r5.3-one-command-limit.md`,
+      `r5.3-build-spending-limit.md`, and `r5.3-limit-cards.md` for the cards)
 - [ ] Watch a real long build step (a Claude Code subagent's `find /` on Windows, as in #2429) and
       check the note appears once, names the command, and stops after Pause
 
@@ -1366,6 +1404,9 @@ Owner: maintainers · Status: in progress
 
 ### R2.2 More coding agents
 Owner: open · Status: in progress
+- [x] Show Codex's native checklist snapshots in the existing plan card, preserving completion
+      flags and the saved feed without inventing an active step (#2854).
+      — claimed: dodgydave67, branch bugfix/r2.2-codex-live-checklist
 - [x] Insert a missing YAML server table before an explicit document end marker.
       — claimed: Plastic-time, branch rrfz/bugfix-r2.2-yaml-document-end
 - [x] Find Codex bundled with ChatGPT.app/Codex.app after a macOS Dock launch, and
@@ -2076,6 +2117,10 @@ Owner: maintainers · Status: in progress
       and then writes it, and a save from another process between the two is lost: an agent
       lowering the asset budget could replace a still lower one the person saved in that moment.
       Every writer takes one project file lock for the read and the write (review of #2773)
+- [x] A builder can't save a generated picture or model over Craft Anything's own records or
+      outside app/ through another spelling of a name (a trailing dot or space, `:`, a short name
+      like `NAME~1`), another letter case or a link, nor over a folder; a picture a 3D model is
+      made from can't be read through a link out of the project. Ideas from PR #503
 
 ### R2.9 Everyday use: typing, projects, settings
 Owner: maintainers · Status: in progress
@@ -2335,10 +2380,11 @@ Gaps found while using the app for real projects.
       the window and pushed the feed left; the header title can't wrap in egui, so it's the note's
       first line now, cut at 90 characters, and the full note wraps in the body — claimed: claude,
       branch bugfix/r2.9-feed-text-overflow
-- [ ] **decision** A program started from the CLI (`project_play`) keeps the shell's output pipe
-      open, so the command doesn't return until it closes (#207). Every fix found needs `unsafe` or
-      an unstable API: an exception to rule 9, or a limit we document. Meanwhile a reproducing test
-      marked `#[ignore]` and a line in the CLI docs are welcome
+- [x] A program started from the CLI (`project_play`) kept the shell's output pipe open, so the
+      command didn't return until it closed (#207). On Windows the CLI and the desktop app now
+      clear the inherit flag on their standard handles first thing, in
+      `crates/platform/src/win_handles.rs`, the one module allowed `unsafe`; the reproducing test
+      runs again
 - [x] macOS: the window drew Windows-style controls at the top right, since the app turned off the
       system's title bar (`with_decorations(false)`); it now keeps the system's buttons, frame and
       resize edges under a see-through title bar, which is 32 pt there so the buttons sit centred
@@ -4562,6 +4608,8 @@ Owner: open · Status: in progress
 
 - [x] Directory nodes in Electron ASAR archives now carry the header's optional `unpacked` flag instead of always `false`, so an `asar pack --unpack-dir nat` header with `{"files":{"nat":{"unpacked":true,"files":{...}}}}` yields `AsarEntry { path: "nat", kind: Directory, unpacked: true }`.
       — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
+- [x] A SquashFS image with extended attributes (mksquashfs keeps SELinux labels by default) lists its complete tree and file contents, with one note, taken from the superblock's xattr table, that the xattrs on any entry aren't read. It is no longer marked incomplete with a warning per extended file inode. It is not a restore that keeps the xattrs.
+      — claimed: Agapenordev, branch bugfix/r3.12-squashfs-xattrs-complete
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.
@@ -4629,8 +4677,12 @@ Owner: open · Status: in progress
 
 ### R4.1 A macOS CLI that opens
 Owner: maintainers · Status: todo
-- [ ] **decision** A standalone macOS CLI that can carry its ticket, such as a stapled `.pkg`; that
-      needs a Developer ID Installer certificate in the release secrets
+- [x] **decision** A standalone macOS CLI that can carry its ticket, such as a stapled `.pkg`; that
+      needs a Developer ID Installer certificate in the release secrets. Decided: the copy inside
+      the app is the supported macOS command-line tool (the README gives the link to make first,
+      the zip second). A stapled `.pkg` waits for the whole suite, in craft-common-actions
+- [ ] An "Install the command-line tool" action (CLI and app, a registered tool) that makes the
+      link to the copy inside the app in a `bin` folder the person can write to
 
 ---
 

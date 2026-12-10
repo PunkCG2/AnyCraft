@@ -66,6 +66,14 @@
       "description": "The builder finished its turn and the run's checks haven't reported on it yet, so a run\nthat picks this up only needs to check: nothing is left to build.",
       "type": "boolean"
     },
+    "build_budget_usd": {
+      "description": "What builds billed to an API key may spend in this project before the build stops and asks\n(US dollars); none: no limit. Subscription and local-model builds don't count against it.\nThe person's, like the asset budget: read it through [`Manifest::build_budget`].",
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
+    },
     "builder": {
       "description": "The AI the person chose to build this project (a backend's name); none: the default\nbuilder. The person's, like the budget.",
       "type": [
@@ -87,6 +95,15 @@
         "$ref": "#/$defs/CheckResult"
       }
     },
+    "command_limit_minutes": {
+      "description": "The most minutes one of the builder's own shell commands may run in this project; none:\nthe ceiling in Settings (`build.command_limit_minutes`). The person's, like the spending\nlimit: read it through [`crate::settings::BuildSettings::command_limit_for`].",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
     "created_ms": {
       "type": "integer",
       "format": "uint64",
@@ -105,6 +122,17 @@
       "description": "The agent's last plain-words summary, shown when the project is reopened.",
       "type": "string",
       "default": ""
+    },
+    "limits_to_tell": {
+      "description": "What the project's next build first tells the person about its build limits; none once\nthey were told. A new project starts with `new` (set where the app, CLI and MCP make one), a\nproject from before version 10 with `changed`. The person's, like the spending limit.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/LimitsToTell"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "name": {
       "type": "string"
@@ -316,6 +344,21 @@
       "required": [
         "title",
         "passed"
+      ]
+    },
+    "LimitsToTell": {
+      "description": "What a project still has to be told about its build limits before its next build (R5.3).",
+      "oneOf": [
+        {
+          "description": "A new project: the limits it will use, before its first build.",
+          "type": "string",
+          "const": "new"
+        },
+        {
+          "description": "A project from before the limits' defaults changed: the command time limit's new ceiling,\nand a spending limit offered when it has none.",
+          "type": "string",
+          "const": "changed"
+        }
       ]
     },
     "PageLikeness": {

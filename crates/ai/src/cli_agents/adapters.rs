@@ -1059,6 +1059,11 @@ impl AgentAdapter for Codex {
         for tool in craft_anything_engine::AGENT_APP_PREAPPROVED_TOOLS {
             v.extend(["-c".into(), format!("mcp_servers.{MCP_NAME}.tools.{tool}.approval_mode=\"approve\"")]);
         }
+        // Some Codex versions have no native plan tool. Builders can still update our checklist;
+        // this tool only reports plan progress, without running commands or changing files.
+        if cx.builder {
+            v.extend(["-c".into(), format!("mcp_servers.{MCP_NAME}.tools.build_checklist.approval_mode=\"approve\"")]);
+        }
         if let Some(m) = &cx.options.cli_model {
             v.extend(["-m".into(), m.clone()]);
         }
@@ -1093,6 +1098,11 @@ impl AgentAdapter for Codex {
         let it = item.get("type").and_then(Value::as_str).unwrap_or_default();
         let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         match (t, it) {
+            ("item.started" | "item.updated" | "item.completed", "todo_list") => {
+                if let Some(steps) = codex_plan(&item) {
+                    out.push(AgentEvent::PlanUpdated { steps });
+                }
+            }
             ("item.completed", "agent_message") => {
                 out.push(AgentEvent::TextDelta { text: format!("{}\n", item.get("text").and_then(Value::as_str).unwrap_or_default()) })
             }
@@ -1143,6 +1153,23 @@ impl AgentAdapter for Codex {
         }
         out
     }
+}
+
+/// Exec checklist snapshots carry only text and a completion flag, not an active step.
+/// Even `item.completed` must preserve each flag: ending the item need not finish its steps.
+/// Reject a malformed snapshot as a whole so it cannot erase part of the previous checklist.
+/// Wire format: <https://takopi.dev/reference/runners/codex/exec-json-cheatsheet/#todo_list-itemstarted-itemupdated-and-itemcompleted>.
+fn codex_plan(item: &Value) -> Option<Vec<craft_anything_engine::feed::PlanStep>> {
+    use craft_anything_engine::feed::{PlanStatus, PlanStep};
+    item.get("items")?
+        .as_array()?
+        .iter()
+        .map(|step| {
+            let text = step.get("text")?.as_str()?.to_string();
+            let completed = step.get("completed")?.as_bool()?;
+            Some(PlanStep { doing: text.clone(), text, status: if completed { PlanStatus::Done } else { PlanStatus::Todo } })
+        })
+        .collect()
 }
 
 /// The models `codex debug models` lists for people to pick (`visibility: "list"`), in its own

@@ -6,8 +6,15 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[lints]
-workspace = true
+# The workspace lints, except that `unsafe_code` is "deny" instead of "forbid", so the one module
+# `win_handles` can allow it (#207). `cargo test -p xtask` checks this table stays the workspace's
+# in every other lint and that no other file allows `unsafe_code`.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
 
 [dependencies]
 craft-anything-evidence = { workspace = true }
@@ -43,8 +50,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 nix = { version = "0.31", default-features = false, features = ["signal", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-# Only for the creation-flags type process-wrap takes (already in the tree through it).
-windows = { version = "0.62", default-features = false, features = ["Win32_System_Threading"] }
+# The creation-flags type process-wrap takes (already in the tree through it), and the handle
+# flag `win_handles` clears (#207).
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_System_Threading"] }
 # The keep-behind helper's script goes to PowerShell as -EncodedCommand.
 base64 = "0.22"
 

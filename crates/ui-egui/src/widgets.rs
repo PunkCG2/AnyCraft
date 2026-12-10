@@ -79,7 +79,7 @@ pub fn field<'t>(ui: &Ui, text: &'t mut dyn egui::TextBuffer, hint: &str) -> egu
     egui::TextEdit::singleline(text)
         .font(font.clone())
         .hint_text(RichText::new(tr(hint)).font(font))
-        .vertical_align(egui::Align::Center)
+        .align(egui::Align2::LEFT_CENTER)
         .min_size(Vec2::new(0.0, control_height() - 2.0))
         .frame(text_field_frame_compact(&Tokens::get(ui.ctx())))
 }
@@ -107,13 +107,13 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     }
     focus_ring(ui, &resp, sw);
     let state = *on;
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, state, tr(label)));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, state, tr(label)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Every dropdown field: egui's combo box with our arrow, and a list whose rows are
 /// [`menu_item`]s sitting close together.
-pub fn dropdown(id_salt: impl egui::AsIdSalt) -> egui::ComboBox {
+pub fn dropdown(id_salt: impl egui::AsIdSalt) -> egui::ComboBox<'static> {
     egui::ComboBox::from_id_salt(id_salt).icon(combo_icon).popup_style(egui::style::StyleModifier::from(|s: &mut egui::Style| {
         s.spacing.item_spacing.y = theme::space::XXS;
     }))
@@ -122,7 +122,7 @@ pub fn dropdown(id_salt: impl egui::AsIdSalt) -> egui::ComboBox {
 /// A drop-down with the shared control size, bounded by its caller's slot.
 pub fn combo<R>(
     ui: &mut Ui,
-    combo: egui::ComboBox,
+    combo: egui::ComboBox<'_>,
     width: f32,
     selected: impl Into<egui::WidgetText>,
     add: impl FnOnce(&mut Ui) -> R,
@@ -164,7 +164,7 @@ const POPUP_FADE: f64 = 0.12;
 /// wasn't drawn on the frame before (by frame, not by the clock: frames can be far apart).
 fn popup_fade(ui: &Ui) -> f32 {
     let (now, frame) = (ui.input(|i| i.time), ui.ctx().cumulative_frame_nr());
-    let id = ui.id().with("popup-fade");
+    let id = ui.scope_id().with("popup-fade");
     let (since, seen) = ui.data(|d| d.get_temp::<(f64, u64)>(id)).unwrap_or((now, frame));
     let since = if frame.saturating_sub(seen) > 1 { now } else { since };
     ui.data_mut(|d| d.insert_temp(id, (since, frame)));
@@ -226,7 +226,7 @@ fn menu_item_layout(ui: &mut Ui, selected: bool, text: String, truncate: bool) -
         icons::paint(ui, at, "check", size.icon(), t.accent_ink);
     }
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &text));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &text));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -247,7 +247,7 @@ pub fn action_row(ui: &mut Ui, icon: &str, label: &str, danger: bool) -> Respons
     icons::paint(ui, at, icon, size.icon(), if danger { t.danger } else { theme::mix(t.icon, t.text, h) });
     ui.painter().galley_with_override_text_color(egui::pos2(at.right() + theme::space::SM, rect.center().y - galley.size().y / 2.0), galley, ink);
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr(label)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr(label)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -299,7 +299,7 @@ pub fn suggestion(ui: &mut Ui, text: &str) -> Response {
     let pos = egui::pos2(rect.left() + 13.0, rect.center().y - g.size().y / 2.0);
     ui.painter().galley_with_override_text_color(pos, g, theme::mix(t.text_dim, t.text, h));
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr(text)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr(text)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -415,7 +415,7 @@ fn paint_tile(ui: &mut Ui, size: Vec2, tile: &Tile, title_h: f32, text_h: f32) -
     }
     focus_ring(ui, &resp, rect);
     let (on, label) = (tile.on, tr(tile.label));
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, resp.enabled(), on, label.clone()));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, resp.enabled(), on, label.clone()));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -448,7 +448,7 @@ pub fn text_box_menu(ctx: &egui::Context) {
     if cfg!(target_arch = "wasm32") {
         return;
     }
-    let (key, kept) = (egui::Id::new("text-box-menu"), egui::Id::new("text-box-selection"));
+    let (key, kept) = (egui::Id::unique("text-box-menu"), egui::Id::unique("text-box-selection"));
     // egui moves a box's cursor on any press, the right button's too, so the selection the menu
     // acts on is the one the focused box had before: kept from each frame the right button is left alone.
     let right = egui::PointerButton::Secondary;
@@ -456,7 +456,7 @@ pub fn text_box_menu(ctx: &egui::Context) {
         && let Some(id) = ctx.memory(|m| m.focused())
         && let Some(range) = TextEditState::load(ctx, id).and_then(|s| s.cursor.char_range())
     {
-        let password = ctx.output(|o| o.ime.is_some_and(|ime| ime.purpose == egui::IMEPurpose::Password));
+        let password = ctx.output(|o| o.ime.as_ref().is_some_and(|ime| ime.purpose == egui::IMEPurpose::Password));
         ctx.data_mut(|d| d.insert_temp(kept, (id, range, password)));
     }
     if ctx.input(|i| i.pointer.secondary_clicked())
@@ -506,7 +506,7 @@ fn text_box_under_pointer(ctx: &egui::Context) -> Option<egui::Id> {
 /// [`focus_ring`], faded in and out. Drawn once a frame, after the screens, because a field's
 /// own frame can't know it has focus.
 pub fn text_focus_ring(ctx: &egui::Context) {
-    let key = egui::Id::new("text-focus-ring");
+    let key = egui::Id::unique("text-focus-ring");
     let focused =
         ctx.memory(|m| m.focused()).filter(|id| ctx.text_edit_focused() && !ctx.data(|d| d.get_temp::<bool>(id.with("frameless-field")).unwrap_or(false)));
     // The field that had it last fades out.
@@ -624,7 +624,7 @@ impl egui::Widget for Button<'_> {
         }
         ui.painter().galley_with_override_text_color(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
         focus_ring(ui, &resp, rect);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tr(label)));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, tr(label)));
         if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
     }
 }
@@ -710,16 +710,16 @@ pub fn segmented_scaled(ui: &mut Ui, options: &[&str], selected: usize, height: 
     for (i, w) in widths.iter().enumerate() {
         let seg = egui::Rect::from_min_size(egui::pos2(x, rect.top() + pad), Vec2::new(*w, height - 2.0 * pad));
         let name = options.get(i).copied().unwrap_or_default();
-        let resp = ui.interact(seg, ui.id().with(("seg", name)), Sense::click());
+        let resp = ui.interact(seg, ui.scope_id().with(("seg", name)), Sense::click());
         let on = i == selected;
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, tr(name)));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tr(name)));
         segments.push((seg, resp));
         x += w;
     }
     // The row scopes its controls with push_id. Keep the same animation as the layout moves,
     // while letting rows with identical options slide independently.
     let before: f32 = widths.iter().take(selected).sum();
-    let slide = |part: &str, to: f32| ui.ctx().animate_value_with_time(ui.id().with(("seg-slide", part, options)), to, SLIDE);
+    let slide = |part: &str, to: f32| ui.ctx().animate_value_with_time(ui.scope_id().with(("seg-slide", part, options)), to, SLIDE);
     let (card_x, card_w) = (slide("x", before), slide("w", widths.get(selected).copied().unwrap_or_default()));
     let card = egui::Rect::from_min_size(egui::pos2(rect.left() + pad + card_x, rect.top() + pad), Vec2::new(card_w, height - 2.0 * pad));
     ui.painter().rect(card, t.radius_sm, t.field, Stroke::new(scale, t.card_border), egui::StrokeKind::Inside);
@@ -773,7 +773,7 @@ pub fn pill_sized(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, text_size: 
     ui.painter().rect_filled(rect, rect.height() / 2.0, bg);
     ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, fg);
     // Painted text: say it to screen readers too.
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &label));
     resp
 }
 
@@ -788,7 +788,7 @@ pub fn status_chip(ui: &mut Ui, label: &str, fg: Color32, bg: Color32) -> Respon
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, t.radius, bg);
     ui.painter().galley_with_override_text_color(rect.center() - g.size() / 2.0, g, fg);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
     resp
 }
 
@@ -886,7 +886,7 @@ pub fn big_card(ui: &mut Ui, size: Vec2, icon: &str, title: &str, blurb: &str, b
     let wrap = ui.painter().layout(tr(blurb), egui::FontId::proportional(theme::SMALL), t.text_dim, rect.width() - 44.0);
     ui.painter().galley(title_pos + Vec2::new(0.0, title_h + 8.0), wrap, t.text_dim);
     focus_ring(ui, &resp, rect);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr(title)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr(title)));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -964,7 +964,7 @@ impl egui::Widget for ProgressBar {
         let (rect, response) = ui.allocate_exact_size(self.size, Sense::hover());
         let fraction = self.fraction.filter(|f| f.is_finite()).map(|f| f.clamp(0.0, 1.0));
         response.widget_info(|| {
-            let mut info = egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator);
+            let mut info = egui::WidgetInfo::new(egui::Role::ProgressIndicator);
             info.value = fraction.map(|f| f64::from(f) * 100.0);
             info
         });
@@ -1021,7 +1021,7 @@ impl egui::Widget for Spinner {
     fn ui(self, ui: &mut Ui) -> Response {
         let size = self.size.unwrap_or_else(|| ui.style().spacing.interact_size.y);
         let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-        response.widget_info(|| egui::WidgetInfo::new(egui::WidgetType::ProgressIndicator));
+        response.widget_info(|| egui::WidgetInfo::new(egui::Role::ProgressIndicator));
         if ui.is_rect_visible(rect) {
             let color = self.color.unwrap_or_else(|| ui.visuals().strong_text_color());
             let radius = (rect.height().min(rect.width()) / 2.0) - 2.0;
@@ -1090,7 +1090,7 @@ pub fn working_since(ui: &mut Ui, title: &str, detail: Option<&str>, began: Opti
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
     // The clock restarts when the row wasn't on screen a moment ago.
-    let id = ui.id().with("working-since");
+    let id = ui.scope_id().with("working-since");
     let (since, seen) = ui.data(|d| d.get_temp::<(f64, f64)>(id)).unwrap_or((now, now));
     let since = if now - seen > 1.0 { now } else { since };
     ui.data_mut(|d| d.insert_temp(id, (since, now)));
@@ -1150,7 +1150,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 300.0)).build_ui_state(
             |ui, text: &mut String| {
                 ui.label("Not a box");
-                ui.add(egui::TextEdit::singleline(text).id(egui::Id::new("key")).hint_text("Key"));
+                ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique("key")).hint_text("Key"));
                 text_box_menu(ui.ctx());
             },
             String::new(),
@@ -1168,7 +1168,7 @@ mod tests {
             asked |= h.output().viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::RequestPaste));
         }
         assert!(asked, "the window is asked for the clipboard's text");
-        assert!(h.ctx.memory(|m| m.has_focus(egui::Id::new("key"))), "the box has the focus the paste goes to");
+        assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("key"))), "the box has the focus the paste goes to");
         assert!(h.query_by_label("Paste").is_none(), "the menu closes");
     }
 
@@ -1179,15 +1179,15 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 300.0)).build_ui_state(
             |ui, (text, secret): &mut (String, String)| {
-                ui.add(egui::TextEdit::singleline(text).id(egui::Id::new("text")));
-                ui.add(egui::TextEdit::singleline(secret).id(egui::Id::new("secret")).password(true));
+                ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique("text")).hint_text("Text"));
+                ui.add(egui::TextEdit::singleline(secret).id(egui::Id::unique("secret")).hint_text("Secret").password(true));
                 text_box_menu(ui.ctx());
             },
             ("hello world".to_string(), "sk-secret".to_string()),
         );
         h.run();
         let select_all = |h: &mut egui_kittest::Harness<'_, (String, String)>, id: &str| {
-            let id = egui::Id::new(id);
+            let id = egui::Id::unique(id);
             h.ctx.memory_mut(|m| m.request_focus(id));
             h.run();
             let mut state = egui::text_edit::TextEditState::load(&h.ctx, id).unwrap();
@@ -1205,7 +1205,7 @@ mod tests {
             asked |= h.output().viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::RequestCopy));
         }
         assert!(asked, "Copy asks the window to copy");
-        let range = egui::text_edit::TextEditState::load(&h.ctx, egui::Id::new("text")).and_then(|s| s.cursor.char_range()).unwrap();
+        let range = egui::text_edit::TextEditState::load(&h.ctx, egui::Id::unique("text")).and_then(|s| s.cursor.char_range()).unwrap();
         assert!(!range.is_empty(), "the selection made before the right-click is what's copied");
 
         select_all(&mut h, "secret");

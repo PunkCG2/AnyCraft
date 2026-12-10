@@ -525,7 +525,7 @@ fn bar(ui: &mut Ui, fraction: Option<f32>, name: &str) {
         Some(f) => format!("{name}: {:.0}%", f.clamp(0.0, 1.0) * 100.0),
         None => name.to_string(),
     };
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, &label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, &label));
     if let Some(f) = fraction {
         ui.ctx().accesskit_node_builder(resp.id, |n| {
             n.set_min_numeric_value(0.0);
@@ -694,7 +694,7 @@ fn progress_view(app: &mut CraftApp, ui: &mut Ui, catalog: &CatalogView) {
                 let r = ui.label(RichText::new(&name).size(theme::SMALL));
                 ui.label(RichText::new(state.clone()).color(t.text_faint).size(theme::CAPTION));
                 // The state is part of the row's name, so it is read with it.
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{name}: {state}")));
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name}: {state}")));
             });
         }
         ui.add_space(theme::space::SM);

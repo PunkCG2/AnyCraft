@@ -82,3 +82,10 @@ Not started: the install was cancelled.	No se inició: se canceló la instalaci�
 The install was cancelled; nothing was changed.	Se canceló la instalación; no se cambió nada.
 Everything selected is already installed.	Todo lo elegido ya está instalado.
 If no Java is found, the Java runtime is installed with it.	Si no se encuentra Java, se instala también el entorno de ejecución de Java.
+.NET decompiling (a second opinion)	Descompilación de .NET (una segunda opinión)
+Debugging native programs	Depuración de programas nativos
+Decoding radio recordings	Decodificación de grabaciones de radio
+Firmware unpacking (a second opinion)	Desempaquetado de firmware (una segunda opinión)
+Reading packet captures (a second opinion)	Lectura de capturas de paquetes (una segunda opinión)
+Recording an app's network traffic	Grabación del tráfico de red de una app
+Scanning files with rules you supply	Análisis de archivos con las reglas que aportes

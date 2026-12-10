@@ -774,9 +774,16 @@ pub fn panel(app: &mut CraftApp, ui: &mut Ui, place: Place) -> bool {
 /// Overall bar, the engine and phase it is on, each engine's state, and Cancel.
 fn progress_view(app: &mut CraftApp, ui: &mut Ui, catalog: &CatalogView) {
     let t = Tokens::get(ui.ctx());
-    let Some(run) = app.engine_install.run.clone() else { return };
     let (fraction, step) = current_step(app).map_or((None, None), |(f, _, s)| (f, s));
     let current = step.as_ref().map(|s| s.engine.clone());
+    // An engine the installer added (the Java an engine runs on, first) joins the list when it
+    // starts, so it is listed and then shows as finished.
+    if let (Some(c), Some(run)) = (&current, app.engine_install.run.as_mut())
+        && !run.engines.contains(c)
+    {
+        run.engines.insert(0, c.clone());
+    }
+    let Some(run) = app.engine_install.run.clone() else { return };
     widgets::panel(&t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(theme::heading(tr("Installing engines"), theme::BODY));

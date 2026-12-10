@@ -1,4 +1,4 @@
-//! First run: Welcome → Who builds (and answers) → Purpose → Done. Four short screens, all
+//! First run: Welcome → Who builds (and answers) → Purpose → Engines → Done. Five short screens, all
 //! skippable. Making something needs a builder, so that's what the AI step sets up first.
 
 use crate::i18n::tr;
@@ -36,6 +36,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                     FirstRunStep::Welcome => welcome(app, ui),
                     FirstRunStep::Brain => brain(app, ui),
                     FirstRunStep::Purpose => purpose(app, ui, width),
+                    FirstRunStep::Engines => engines(app, ui),
                     FirstRunStep::Done => done(app, ui),
                 }
             });
@@ -54,7 +55,8 @@ fn show_footer(app: &mut CraftApp, ui: &mut Ui, footer: egui::Rect, step: FirstR
     let (mut progress_left, mut progress_right) = (row.left(), row.right());
     let navigation = match step {
         FirstRunStep::Brain => Some((FirstRunStep::Welcome, FirstRunStep::Purpose)),
-        FirstRunStep::Purpose => Some((FirstRunStep::Brain, FirstRunStep::Done)),
+        FirstRunStep::Purpose => Some((FirstRunStep::Brain, FirstRunStep::Engines)),
+        FirstRunStep::Engines => Some((FirstRunStep::Purpose, FirstRunStep::Done)),
         FirstRunStep::Welcome | FirstRunStep::Done => None,
     };
     if let Some((prev, next)) = navigation {
@@ -73,8 +75,8 @@ fn show_footer(app: &mut CraftApp, ui: &mut Ui, footer: egui::Rect, step: FirstR
     }
 
     // The progress pips and label use only the space left by the fixed buttons.
-    let names = ["Welcome", "AI", "Purpose", "Ready"];
-    let label = format!("{:02} / 04   {}", step.index() + 1, tr(names[step.index()]));
+    let names = ["Welcome", "AI", "Purpose", "Engines", "Ready"];
+    let label = format!("{:02} / {:02}   {}", step.index() + 1, names.len(), tr(names[step.index()]));
     let galley = widgets::label_galley(ui, &label, theme::LABEL, t.text_dim);
     let fits = |width: f32| row.center().x - width / 2.0 >= progress_left && row.center().x + width / 2.0 <= progress_right;
     if !fits(galley.size().x) {
@@ -241,6 +243,26 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
     if r.clicked() {
         app.choose_backend(None);
         app.state.first_run = FirstRunStep::Purpose;
+    }
+}
+
+/// Engines: pick what to install now, or skip. The app works without any of it.
+fn engines(app: &mut CraftApp, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    widgets::pill(ui, "Engines", t.text_dim, t.raised);
+    ui.add_space(theme::space::MD);
+    header(
+        ui,
+        "Add engines now?",
+        "Engines are the programs Craft Anything uses for deeper looks: Ghidra, Android and network tools and more. Looking at a file's structure needs none of them. Add them now or later in Settings → Engines.",
+    );
+    ui.set_width(ui.available_width());
+    let mut left_align = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).layout(egui::Layout::top_down(egui::Align::Min)));
+    let skip = crate::engine_install::panel(app, &mut left_align, crate::engine_install::Place::FirstRun);
+    let used = left_align.min_rect();
+    ui.allocate_rect(used, egui::Sense::hover());
+    if skip {
+        app.state.first_run = FirstRunStep::Done;
     }
 }
 

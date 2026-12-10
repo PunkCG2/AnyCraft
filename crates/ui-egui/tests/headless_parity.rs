@@ -98,6 +98,9 @@ const ACTIONS: &[Action] = &[
     a("refresh_game_engines","which game engines are on this computer",        Tool(&["engines_list"])),
     a("get_engine",          "download or install a game engine",              Tool(&["engines_install"])),
     a("get_ghidra",          "download Ghidra for Deep mode",                  Tool(&["engines_install"])),
+    a("load_engine_catalog", "what engines and profiles can be installed here, with sizes and licences", Tool(&["engines_profiles_list"])),
+    a("install_engines",     "install picked engines or profiles (first run, Settings, or when a tool needs one)", Tool(&["engines_install"])),
+    a("cancel_engine_install", "stop an install that is running",              UiOnly("cancelling belongs to the caller: Ctrl-C in the CLI, notifications/cancelled over MCP")),
     a("detect_game_engine",  "find the engine the original game was made with", Cli("rebuild <target> <request>")),
     a("set_deep",            "Clean room or Deep mode (Ghidra)",               Tool(&["settings_set"])),
     a("check_asset_keys",    "which asset providers have a key set up",        Tool(&["assets_key_status"])),
@@ -195,6 +198,13 @@ const ACTIONS: &[Action] = &[
 /// `CraftApp` methods that aren't person-facing actions: callbacks, polling, drawing, helpers.
 #[rustfmt::skip]
 const PLUMBING: &[(&str, &str)] = &[
+    ("engine_catalog_loaded", "shows the engines_profiles_list result for load_engine_catalog"),
+    ("engines_installed", "shows the engines_install result for install_engines"),
+    ("engine_install_job_failed", "shows a crashed install worker for install_engines"),
+    ("finish_install", "settles the screens after install_engines, and refreshes the engine lists"),
+    ("ghidra_installed_path", "reads where Ghidra is after install_engines"),
+    ("rerun", "runs the tool again that waited for an engine installed by install_engines"),
+    ("offer_install_for", "offers install_engines when a tool failed with engine_missing"),
     ("approval_set", "shows the project_approvals_set result for set_approval"),
     ("load_asked", "loads kept questions for open_workspace and ask_about_build"),
     ("question_done", "shows the rebuild_question_ask result for ask_about_build"),

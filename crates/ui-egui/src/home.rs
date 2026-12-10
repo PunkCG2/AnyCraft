@@ -208,6 +208,7 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
                                 app.ghidra.upgrade = false;
                             }
                         }
+                        Modal::InstallEngines => crate::engine_install::offer_modal(app, ui, &mut close),
                         Modal::GamePermission => crate::game_files::permission_modal(app, ui, &mut close),
                         Modal::DeepMode => crate::engine_ui::deep_modal(app, ui, &mut close),
                         Modal::ExistingFiles => crate::folders::existing_modal(app, ui, &mut close),
@@ -242,7 +243,7 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
 fn modal_width(modal: &Modal) -> f32 {
     match modal {
         Modal::ExistingFiles | Modal::Pin | Modal::Requests => 560.0,
-        Modal::Engine(_) | Modal::Assets | Modal::Ghidra | Modal::NeedBuilder { .. } => 520.0,
+        Modal::Engine(_) | Modal::Assets | Modal::Ghidra | Modal::InstallEngines | Modal::NeedBuilder { .. } => 520.0,
         _ => 440.0,
     }
 }
@@ -257,6 +258,10 @@ pub fn dismiss(app: &mut CraftApp) {
     }
     if app.engine_flow.job.is_none() {
         app.engine_flow.start_after = false;
+    }
+    // An install that is running keeps going (and runs the waiting tool after); one not started is dropped.
+    if !app.engine_install.running() {
+        app.engine_install.offer = None;
     }
     app.state.modal = None;
 }

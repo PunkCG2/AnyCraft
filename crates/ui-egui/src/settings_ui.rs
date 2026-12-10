@@ -487,6 +487,8 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
         }
     });
     ui.add_space(theme::space::MD);
+    crate::engine_install::settings_panel(app, ui);
+    ui.add_space(theme::space::MD);
     crate::engine_ui::settings_section(app, ui);
     ui.add_space(theme::space::MD);
     widgets::caption(ui, "Your own tool installs (optional)");

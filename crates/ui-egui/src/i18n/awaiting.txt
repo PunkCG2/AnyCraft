@@ -182,3 +182,51 @@ no reply {n} s
 {backend}: new HTTP 429 refusal of the request sent at {time}
 Export the observed API as OpenAPI
 Waiting for your answer: {what}
+All
+Already installed
+Can't be installed on this computer
+Cancelled
+Cancelling…
+Checking the download
+Download {download} · {disk} on disk
+Downloading
+Engines installed: {n}.
+Engines one by one
+Failed
+Finished
+I have read and accept {terms}
+In progress
+Install
+Install ({download})
+Install engines
+Install {engine}
+Install {engine}?
+Installing engines
+Installing engines…
+Licence: {licence}
+Looking at what can be installed
+Looking at what can be installed…
+Needs something else first
+Nothing was installed: accept the terms first.
+Read the terms
+Reinstall {engine}
+Retry
+Retry {engine}
+Skip for now
+Skipped: terms not accepted
+Some engines weren't installed: {names}. You can try them again.
+Testing it
+The installation didn't finish: {why}
+The list of engines couldn't be read.
+This uses {engine} ({size}, {licence}). Install now?
+This uses {engine}. Install now?
+Unpacking
+Without this, it is skipped and everything else is still installed.
+Working
+already downloaded
+licence in its folder
+{engines} is used under {terms}.
+{engine}: {phase}
+Installation cancelled. What was finished stays installed.
+Engines selected: {n} · about {download} to download
+Craft Anything can download the engines it uses into its own folder. Each download is checked against its publisher's checksum first.

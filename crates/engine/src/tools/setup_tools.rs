@@ -602,7 +602,7 @@ fn install_engines(ctx: &mut Ctx<'_>, p: InstallParams) -> Result<ToolOutput, To
             (Phase::Downloading | Phase::Verifying, Some(t)) if t >= 1 << 20 => format!(": {} of {} MB", mb(pr.done), mb(t)),
             _ => String::new(),
         };
-        ctx.report(Some(fraction), format!("{} ({}/{}): {verb} {}{bytes}", pr.engine, pr.index + 1, pr.count, pr.what));
+        ctx.report(Some(fraction), install_progress_message(&pr.engine, pr.index, pr.count, verb, &format!("{}{bytes}", pr.what)));
     };
     let report = installer::install(&selection, &options, &progress)?;
     // The release just set up is the one to use now: a folder saved in Settings that selects
@@ -634,6 +634,32 @@ fn install_engines(ctx: &mut Ctx<'_>, p: InstallParams) -> Result<ToolOutput, To
         }
     }
     Ok(ToolOutput::Value(out))
+}
+
+/// The progress line of an install: `tshark (2/5): downloading file.zip: 3 of 40 MB`. [`parse_install_progress`]
+/// reads it back, so a screen can show the engine and phase it is on.
+pub fn install_progress_message(engine: &str, index: usize, count: usize, verb: &str, what: &str) -> String {
+    format!("{engine} ({}/{count}): {verb} {what}", index + 1)
+}
+
+/// Where an install is, read from a line made by [`install_progress_message`]: the engine, its place
+/// (from 0), how many engines there are, and the phase (`downloading`, `verifying`, `unpacking`, `checking`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallStep {
+    pub engine: String,
+    pub index: usize,
+    pub count: usize,
+    pub verb: String,
+}
+
+/// The inverse of [`install_progress_message`]; `None` for any other line.
+pub fn parse_install_progress(line: &str) -> Option<InstallStep> {
+    let (engine, rest) = line.split_once(" (")?;
+    let (place, rest) = rest.split_once("): ")?;
+    let (n, count) = place.split_once('/')?;
+    let (n, count): (usize, usize) = (n.parse().ok()?, count.parse().ok()?);
+    let verb = rest.split_whitespace().next()?;
+    ((1..=count).contains(&n) && !engine.is_empty()).then(|| InstallStep { engine: engine.to_string(), index: n - 1, count, verb: verb.to_string() })
 }
 
 fn ratio(p: &craft_anything_engines::installer::Progress) -> f32 {
@@ -779,6 +805,15 @@ fn settings_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErro
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn install_progress_lines_read_back() {
+        let line = install_progress_message("tshark", 1, 5, "downloading", "tshark.zip: 3 of 40 MB");
+        let step = parse_install_progress(&line).unwrap();
+        assert_eq!((step.engine.as_str(), step.index, step.count, step.verb.as_str()), ("tshark", 1, 5, "downloading"));
+        assert!(parse_install_progress("Looking for engines").is_none());
+        assert!(parse_install_progress("x (0/2): checking").is_none());
+    }
+
     use super::*;
     use crate::{CallOptions, Caller, Engine};
 

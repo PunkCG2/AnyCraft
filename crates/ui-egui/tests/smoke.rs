@@ -78,7 +78,7 @@ fn wait_for_user(h: &mut Harness<'static, CraftApp>, text: &str) -> bool {
 
 /// First run goes from the welcome to the AI step, with the window controls there throughout.
 #[test]
-fn first_run_walks_through_four_screens() {
+fn first_run_walks_through_five_screens() {
     let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, false)));
     h.run_steps(3);
     // The window controls are there from the first screen (the native frame is off; macOS draws its own).
@@ -100,6 +100,10 @@ fn first_run_walks_through_four_screens() {
     h.get_by_label("I'm learning how things work").click();
     h.run_steps(2);
     h.get_by_label("Continue").click();
+    h.run_steps(3);
+    // Engines are optional: the step can be skipped and the app works without them.
+    assert_eq!(h.state().state.first_run, FirstRunStep::Engines);
+    h.get_by_label("Skip for now").click();
     h.run_steps(3);
     assert_eq!(h.state().state.first_run, FirstRunStep::Done);
     h.get_by_label("Let's go").click();
@@ -230,7 +234,7 @@ fn first_run_continue_is_reachable_at_the_smallest_window() {
     assert!(back.right() < next.left(), "Back and Continue overlap");
     h.get_by_label("Continue").click();
     h.run_steps(3);
-    assert_eq!(h.state().state.first_run, FirstRunStep::Done);
+    assert_eq!(h.state().state.first_run, FirstRunStep::Engines);
 }
 
 #[test]

@@ -13,6 +13,7 @@ pub mod builders;
 pub mod chat;
 pub mod demo;
 pub mod detect_tabs;
+pub mod engine_install;
 pub mod engine_ui;
 pub mod evidence_ui;
 pub mod first_run;
@@ -164,6 +165,12 @@ pub struct BackendSnapshot {
 
 /// What a worker hands back to the UI thread.
 pub enum Done {
+    /// What can be installed (`engines_profiles_list`).
+    EngineCatalog(Result<Value, ToolError>),
+    /// An install ended (`engines_install`): its value, or the error whose details hold each engine's result.
+    EnginesInstalled {
+        result: Result<ToolOutput, ToolError>,
+    },
     Tool {
         tool: String,
         params: Value,
@@ -672,6 +679,8 @@ pub struct CraftApp {
     facts_reader: project::FactsReader,
     /// Getting a game engine: downloads, installers opened, a project waiting to start.
     pub engine_flow: engine_ui::Flow,
+    /// Installing engines: the catalog, what is ticked, the running install and its result.
+    pub engine_install: engine_install::InstallFlow,
     /// Getting Ghidra for Deep mode.
     pub ghidra: engine_ui::GhidraFlow,
     /// When each toast appeared, in the same order (confirmations hide after a few seconds).
@@ -826,6 +835,7 @@ impl CraftApp {
             facts: Default::default(),
             facts_reader: Default::default(),
             engine_flow: Default::default(),
+            engine_install: Default::default(),
             ghidra: Default::default(),
             toast_at: Vec::new(),
             text_was_focused: false,
@@ -1403,7 +1413,12 @@ impl CraftApp {
             ("core_target_triage", r) => game_files::tool_done(self, job, tool, params, r),
             (_, Ok(_)) => {}
             (_, Err(e)) if clean_room::is_refusal(&e) => self.state.modal = Some(state::Modal::DeepMode),
-            (_, Err(e)) => self.toast(e.for_people(), true),
+            (t, Err(e)) => {
+                let id = self.engine.registry().get(t).map(|spec| spec.id);
+                if !id.is_some_and(|id| self.offer_install_for(&e, || engine_install::Rerun::Acted { tool: id, params: params.clone() })) {
+                    self.toast(e.for_people(), true);
+                }
+            }
         }
     }
 
@@ -2073,6 +2088,7 @@ impl CraftApp {
                         self.ghidra.upgrade = false;
                     }
                 }
+                self.engine_install_job_failed(job, &e);
                 self.toast(e, true);
                 return;
             }
@@ -2110,6 +2126,8 @@ impl CraftApp {
                 }
             }
             Done::Acted { tool, params, result } => self.acted(job, tool, &params, result),
+            Done::EngineCatalog(result) => self.engine_catalog_loaded(result),
+            Done::EnginesInstalled { result } => self.engines_installed(result),
             Done::Opened { path, result, detach_workspace } => match result {
                 Ok(v) => {
                     // Another target: a new conversation, so answers about two things don't mix. The
@@ -2355,6 +2373,10 @@ impl CraftApp {
 
     fn tool_done(&mut self, tool: String, params: Value, route: Route, result: Result<ToolOutput, ToolError>, detach: bool) {
         self.view_dirty = true;
+        // An engine the tool needs isn't here: offer to install it, and run the tool again after.
+        if let Err(e) = &result {
+            self.offer_install_for(e, || engine_install::Rerun::Tool { tool: tool.clone(), params: params.clone(), route: route.clone(), detach });
+        }
         let fill = match &result {
             Ok(ToolOutput::Evidence(e)) => Fill::Ready(e.clone()),
             Ok(ToolOutput::Value(v)) => Fill::Value(v.clone()),

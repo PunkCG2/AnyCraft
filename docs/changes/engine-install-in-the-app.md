@@ -1,0 +1,5 @@
+# Install engines from the app
+
+What changed: the first run has a new "Engines" step (before the last one) where you tick profiles (with their download and disk sizes, or "All"), press Install and watch a progress view with Cancel, or press "Skip for now". Settings → Engines has the same panel plus every engine one by one (Install or Reinstall, version, licence, size). When a tool fails because an engine it needs isn't installed, a dialog says "This uses <engine> (<size>, <licence>). Install now?", installs it, and runs the tool again. adb shows Google's Android SDK terms with a link and a box; without the tick it is left out and the rest still installs. The install runs in the background through `engines_install`, so the window stays usable and Cancel works.
+Why: engines used to come only from the portable package's script or the command line, and the adb terms refusal had no screen to answer it.
+How to change it back: nothing to change. Ghidra keeps its own dialog; Skip for now (or Skip setup) leaves the app working with no engine installed.

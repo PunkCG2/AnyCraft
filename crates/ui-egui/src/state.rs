@@ -106,13 +106,15 @@ impl Default for MakeDraft {
 
 pub use craft_anything_ai::rebuild::feed::{FeedItem, PlanStatus, PlanStep, UserItem};
 
-/// The first-run steps. Never more than four.
+/// The first-run steps. Never more than five.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FirstRunStep {
     #[default]
     Welcome,
     Brain,
     Purpose,
+    /// Installing the engines the person wants (all optional; static analysis needs none).
+    Engines,
     Done,
 }
 
@@ -122,7 +124,8 @@ impl FirstRunStep {
             FirstRunStep::Welcome => 0,
             FirstRunStep::Brain => 1,
             FirstRunStep::Purpose => 2,
-            FirstRunStep::Done => 3,
+            FirstRunStep::Engines => 3,
+            FirstRunStep::Done => 4,
         }
     }
 }
@@ -400,6 +403,8 @@ pub enum Modal {
     Assets,
     /// Getting Ghidra for Deep mode.
     Ghidra,
+    /// A tool needs an engine that isn't installed: install it now? (`engine_install::Offer`)
+    InstallEngines,
     /// "Do you have permission?" before a game's files are unpacked.
     GamePermission,
     /// Clean room refused a look inside: turn on Deep mode?

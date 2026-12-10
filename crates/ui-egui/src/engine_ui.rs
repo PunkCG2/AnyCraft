@@ -1079,7 +1079,7 @@ pub fn settings_section(app: &mut CraftApp, ui: &mut Ui) {
 
 /// The download running anywhere in the app, for the title bar: (title, fraction, message).
 pub fn global_download(app: &CraftApp) -> Option<(String, Option<f32>, String)> {
-    let id = app.engine_flow.job.map(|(_, id)| id).or(app.ghidra.job)?;
+    let id = app.engine_flow.job.map(|(_, id)| id).or(app.ghidra.job).or(app.engine_install.run.as_ref().map(|r| r.job))?;
     let j = app.jobs.running().find(|j| j.id == id)?;
     let p = j.progress();
     Some((j.title.clone(), p.as_ref().and_then(|p| p.fraction), p.map(|p| p.message).unwrap_or_default()))

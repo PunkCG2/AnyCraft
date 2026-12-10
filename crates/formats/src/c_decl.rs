@@ -750,6 +750,22 @@ pub fn parse_all(sources: &[&str]) -> Result<TypeSet, ParseError> {
     Ok(set)
 }
 
+/// Parse `src` in the context of `prior` (its typedef names and constants) and return what it
+/// declares, without refusing names `prior` already has and without checking that every type it
+/// uses is declared. For finding out what a replacement text would replace.
+pub fn declared_in(prior: &TypeSet, src: &str) -> Result<Vec<Decl>, ParseError> {
+    if src.len() > MAX_SOURCE_BYTES {
+        return Err(ParseError { message: format!("the declarations are {} bytes; the limit is {MAX_SOURCE_BYTES}", src.len()), line: 1 });
+    }
+    let toks = lex(src)?;
+    let typedefs: BTreeSet<String> = prior.decls.iter().filter(|d| d.kind == Kind::Typedef).map(|d| d.name.clone()).collect();
+    let mut p = Parser { toks, pos: 0, src, consts: prior.consts.clone(), typedefs, out: Vec::new(), depth: 0 };
+    while p.pos < p.toks.len() {
+        p.statement()?;
+    }
+    Ok(p.out)
+}
+
 impl TypeSet {
     pub fn get(&self, kind: Kind, name: &str) -> Option<&Decl> {
         self.by_key.get(&format!("{} {name}", kind.word())).and_then(|i| self.decls.get(*i))
@@ -767,6 +783,47 @@ impl TypeSet {
             }
         }
         [Kind::Typedef, Kind::Struct, Kind::Union, Kind::Enum].into_iter().find_map(|k| self.get(k, t))
+    }
+
+    /// Keys of the declarations that depend on any of `keys`, directly or through other
+    /// dependants (not including `keys` themselves), in declaration order. A struct, union or
+    /// enum depends on another by value (a pointer to one stays opaque and does not count); a
+    /// typedef name counts however it is used, since the name must exist to be written.
+    /// Constants an enum defines for array sizes are not followed.
+    pub fn dependants(&self, keys: &BTreeSet<String>) -> Vec<String> {
+        fn uses(ty: &Ty, by_value: bool, hit: &dyn Fn(&str) -> bool) -> bool {
+            match ty {
+                Ty::Named { kind, name } => (by_value || *kind == Kind::Typedef) && hit(&format!("{} {name}", kind.word())),
+                Ty::Ptr(inner) => uses(inner, false, hit),
+                Ty::Array(inner, _) => uses(inner, by_value, hit),
+                Ty::Anon(a) => a.members.iter().any(|m| uses(&m.ty, by_value, hit)),
+                _ => false,
+            }
+        }
+        let mut gone: BTreeSet<String> = keys.clone();
+        let mut out: Vec<String> = Vec::new();
+        loop {
+            let mut grew = false;
+            for d in &self.decls {
+                let key = d.key();
+                if gone.contains(&key) {
+                    continue;
+                }
+                let hit = |k: &str| gone.contains(k);
+                let depends = d.members.iter().any(|m| uses(&m.ty, true, &hit)) || d.target.iter().any(|t| uses(t, true, &hit));
+                if depends {
+                    gone.insert(key.clone());
+                    out.push(key);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let order: BTreeMap<&String, usize> = self.by_key.iter().map(|(k, i)| (k, *i)).collect();
+        out.sort_by_key(|k| order.get(k).copied().unwrap_or(usize::MAX));
+        out
     }
 
     fn check_references(&self) -> Result<(), ParseError> {

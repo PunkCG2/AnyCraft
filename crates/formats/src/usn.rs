@@ -2,11 +2,18 @@
 //!
 //! The stream is sparse: its early part is usually zeros and each record sits at the offset
 //! equal to its update sequence number when the whole stream was saved. Version 4 range records
-//! are counted, not decoded.
+//! (reference numbers, reason and the changed byte ranges; no name and no time) are decoded too.
 
 use crate::bytes::Reader;
 use crate::lnk::{filetime_iso8601, utf16};
 use serde::Serialize;
+
+/// One changed byte range of a version 4 record.
+#[derive(Debug, Clone, Serialize)]
+pub struct Extent {
+    pub offset: i64,
+    pub length: i64,
+}
 
 pub const REASONS: [(u32, &str); 22] = [
     (0x1, "DATA_OVERWRITE"),
@@ -56,6 +63,10 @@ pub struct Record {
     pub security_id: u32,
     pub file_attributes: u32,
     pub file_name: String,
+    /// Version 4 only: the changed ranges listed in this record.
+    pub extents: Vec<Extent>,
+    /// Version 4 only: records that continue this one's extent list.
+    pub remaining_extents: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -64,8 +75,6 @@ pub struct Parsed {
     /// Where a next call should start when `truncated`.
     pub next_offset: Option<u64>,
     pub truncated: bool,
-    /// Version 4 (range) records skipped.
-    pub skipped_v4: usize,
     /// Bytes read as zeros (the sparse part).
     pub zero_bytes: u64,
     /// Non-zero regions that were not a record: (offset, length).
@@ -74,7 +83,7 @@ pub struct Parsed {
     pub scanned_to: u64,
 }
 
-fn decode(r: &Reader<'_>, at: usize, len: usize) -> Option<Option<Record>> {
+fn decode(r: &Reader<'_>, at: usize, len: usize) -> Option<Record> {
     let major = r.u16_le(at + 4)?;
     let minor = r.u16_le(at + 6)?;
     match major {
@@ -87,7 +96,7 @@ fn decode(r: &Reader<'_>, at: usize, len: usize) -> Option<Option<Record>> {
             }
             let filetime = r.u64_le(at + 32)?;
             let reason = r.u32_le(at + 40)?;
-            Some(Some(Record {
+            Some(Record {
                 offset: at as u64,
                 length: len as u32,
                 major,
@@ -107,7 +116,9 @@ fn decode(r: &Reader<'_>, at: usize, len: usize) -> Option<Option<Record>> {
                 security_id: r.u32_le(at + 48)?,
                 file_attributes: r.u32_le(at + 52)?,
                 file_name: utf16(r.slice(at + name_off, name_len)?),
-            }))
+                extents: Vec::new(),
+                remaining_extents: None,
+            })
         }
         3 => {
             let frn = r.slice(at + 8, 16)?;
@@ -119,7 +130,7 @@ fn decode(r: &Reader<'_>, at: usize, len: usize) -> Option<Option<Record>> {
             }
             let filetime = r.u64_le(at + 48)?;
             let reason = r.u32_le(at + 56)?;
-            Some(Some(Record {
+            Some(Record {
                 offset: at as u64,
                 length: len as u32,
                 major,
@@ -139,9 +150,45 @@ fn decode(r: &Reader<'_>, at: usize, len: usize) -> Option<Option<Record>> {
                 security_id: r.u32_le(at + 64)?,
                 file_attributes: r.u32_le(at + 68)?,
                 file_name: utf16(r.slice(at + name_off, name_len)?),
-            }))
+                extents: Vec::new(),
+                remaining_extents: None,
+            })
         }
-        4 => Some(None),
+        4 => {
+            let hex = |b: &[u8]| format!("0x{}", b.iter().rev().map(|x| format!("{x:02x}")).collect::<String>());
+            let reason = r.u32_le(at + 48)?;
+            let (count, size) = (usize::from(r.u16_le(at + 60)?), usize::from(r.u16_le(at + 62)?));
+            if size != 16 || count.checked_mul(size)?.checked_add(64)? > len {
+                return None;
+            }
+            let mut extents = Vec::with_capacity(count);
+            for i in 0..count {
+                extents.push(Extent { offset: r.u64_le(at + 64 + i * 16)? as i64, length: r.u64_le(at + 72 + i * 16)? as i64 });
+            }
+            Some(Record {
+                offset: at as u64,
+                length: len as u32,
+                major,
+                minor,
+                file_reference: hex(r.slice(at + 8, 16)?),
+                parent_reference: hex(r.slice(at + 24, 16)?),
+                file_entry: None,
+                file_sequence: None,
+                parent_entry: None,
+                parent_sequence: None,
+                usn: r.u64_le(at + 40)? as i64,
+                filetime: 0,
+                time: None,
+                reason,
+                reasons: REASONS.iter().filter(|(b, _)| reason & b != 0).map(|(_, n)| *n).collect(),
+                source_info: r.u32_le(at + 52)?,
+                security_id: 0,
+                file_attributes: 0,
+                file_name: String::new(),
+                extents,
+                remaining_extents: Some(r.u32_le(at + 56)?),
+            })
+        }
         _ => None,
     }
 }
@@ -176,7 +223,7 @@ pub fn parse(data: &[u8], start: u64, max_records: usize) -> Parsed {
         let plausible = (60..=0x10000).contains(&len) && len.is_multiple_of(8) && p + len <= data.len();
         let decoded = if plausible { decode(&r, p, len) } else { None };
         match decoded {
-            Some(Some(rec)) => {
+            Some(rec) => {
                 close_bad(&mut out, &mut bad_start, p);
                 if out.records.len() >= max_records {
                     out.truncated = true;
@@ -185,11 +232,6 @@ pub fn parse(data: &[u8], start: u64, max_records: usize) -> Parsed {
                     return out;
                 }
                 out.records.push(rec);
-                p += len;
-            }
-            Some(None) => {
-                close_bad(&mut out, &mut bad_start, p);
-                out.skipped_v4 += 1;
                 p += len;
             }
             None => {
@@ -239,5 +281,18 @@ mod tests {
         bad[at..at + 4].copy_from_slice(&7u32.to_le_bytes());
         let p = parse(&bad, 0, 100);
         assert!(p.records.len() < 6 && p.unparsed_bytes > 0);
+    }
+
+    #[test]
+    fn version_4_records_give_references_reason_and_extents() {
+        let p = parse(&usn::journal_with_v4(), 0, 100);
+        assert_eq!(p.records.len(), 8);
+        let v4: Vec<_> = p.records.iter().filter(|r| r.major == 4).collect();
+        assert_eq!(v4.len(), 2);
+        assert!(v4[0].extents.len() == 2 && v4[1].extents.len() == 1);
+        assert!(v4[0].extents[1].offset > v4[0].extents[0].offset + v4[0].extents[0].length - 1);
+        assert!(v4[0].remaining_extents > v4[1].remaining_extents);
+        assert!(v4[0].reasons.contains(&"DATA_OVERWRITE") && v4[0].file_name.is_empty() && v4[0].time.is_none());
+        assert!(v4[1].file_reference == v4[0].file_reference && p.unparsed_bytes == 0);
     }
 }

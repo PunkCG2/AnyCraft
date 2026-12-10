@@ -63,6 +63,7 @@ pub mod md5;
 pub mod media;
 pub mod nib;
 pub mod node_sea;
+pub mod ntfs_mft;
 pub mod nuget;
 pub mod oci;
 pub mod packed;

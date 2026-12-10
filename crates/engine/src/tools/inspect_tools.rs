@@ -9,7 +9,7 @@ use super::{Detail, detailed};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{Authority, Confidence, Coverage, CoverageStatus, ErrorCode, Limitation, Location, ToolError, sha256_hex};
 use craft_anything_formats::uefi::{self, Section, Tree, Volume};
-use craft_anything_formats::{entropy_runs, firmware, lnk, pe, pe_loadcfg, uefi_nvram, usn};
+use craft_anything_formats::{entropy_runs, firmware, lnk, ntfs_mft, pe, pe_loadcfg, uefi_nvram, usn};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,7 +59,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "firmware_uefi_tree_show",
             "UEFI firmware tree",
-            "Map a BIOS/UEFI flash image: firmware volumes (header checksum, file system, name), the firmware files in each (GUID with known names, type, size, attributes, state, header and data checksums), and each file's sections (PE32, TE, dependency expressions, user-interface name, version, free-form, compressed, GUID-defined). LZMA GUID-defined sections (including the x86-filtered form) and sections using the standard EFI or Tiano compression (both variants, from the UEFI specification) are decoded and walked as a nested stream (offsets then relate to that stream); one whose stream is damaged is listed with the reason it was not decoded. Also lists AMD platform directories, byte ranges outside any volume and integrity observations. Files are paged (offset/limit) and filtered by contains.",
+            "Map a BIOS/UEFI flash image: firmware volumes (header checksum, file system, name), the firmware files in each (GUID with known names, type, size, attributes, state, header and data checksums), and each file's sections (PE32, TE, dependency expressions, user-interface name, version, free-form, compressed, GUID-defined). LZMA GUID-defined sections (including the x86-filtered form), Brotli GUID-defined sections, zlib sections behind a padded prefix (a vendor layout read from real images, not a specification) and sections using the standard EFI or Tiano compression (both variants, from the UEFI specification) are decoded and walked as a nested stream (offsets then relate to that stream); one whose stream is damaged is listed with the reason it was not decoded. Also lists AMD platform directories, byte ranges outside any volume and integrity observations. Files are paged (offset/limit) and filtered by contains.",
             "Look inside a BIOS image: its volumes, drivers and what they are called.",
             Toolset::Formats,
             e,
@@ -70,7 +70,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "firmware_uefi_files_extract",
             "Extract UEFI files",
-            "Write the files and section payloads of a UEFI image's firmware volumes into a new folder (output_directory must not exist): one folder per volume and file, leaf sections as .efi/.bin/.txt files, decoded sections (LZMA, x86-filtered LZMA, EFI and Tiano compression) walked as nested folders. Select one volume (volume_offset) or file (file_guid), which includes its descendants. Sections still compressed are written only with include_undecoded. Each output is listed in manifest.json with SHA-256, source stream and range, and how it was decoded; decoded bytes have no range in the original file. Bounded by max_output_bytes and max_output_files; never overwrites.",
+            "Write the files and section payloads of a UEFI image's firmware volumes into a new folder (output_directory must not exist): one folder per volume and file, leaf sections as .efi/.bin/.txt files, decoded sections (LZMA, x86-filtered LZMA, Brotli, prefixed zlib, EFI and Tiano compression) walked as nested folders. Select one volume (volume_offset) or file (file_guid), which includes its descendants. Sections still compressed are written only with include_undecoded. Each output is listed in manifest.json with SHA-256, source stream and range, and how it was decoded; decoded bytes have no range in the original file. Bounded by max_output_bytes and max_output_files; never overwrites.",
             "Pull the drivers and files out of a BIOS image into a folder.",
             Toolset::Formats,
             Effects::MUTATES_SESSION.union(Effects::WRITES_FILESYSTEM),
@@ -92,13 +92,24 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "formats_ntfs_journal_list",
             "NTFS change journal",
-            "Read change records from a saved NTFS change journal stream ($UsnJrnl:$J, versions 2 and 3): file name, file and parent references (entry and sequence for version 2), update sequence number, FILETIME and ISO time, reason flags by name, attributes. The sparse leading zeros are skipped; anything non-zero that is not a record is reported as unparsed with its range; version 4 records are counted, not decoded. Records are in stream order, filtered by name_contains or reason, and paged with next_offset. The master file table and $LogFile are not read.",
+            "Read change records from a saved NTFS change journal stream ($UsnJrnl:$J, versions 2, 3 and 4): file name, file and parent references (entry and sequence for version 2), update sequence number, FILETIME and ISO time, reason flags by name, attributes; version 4 range records give references, reason and the changed byte ranges (offset, length) but no name or time. The sparse leading zeros are skipped; anything non-zero that is not a record is reported as unparsed with its range. Records are in stream order, filtered by name_contains or reason, and paged with next_offset. Given a saved $LogFile instead (restart and record page headers), it only identifies it: page counts by kind and restart-area basics; log records are not replayed. The master file table is read by formats_ntfs_mft_list.",
             "See which files were created, changed, renamed or deleted in a saved change journal.",
             Toolset::Formats,
             e,
             Requires::Nothing,
             schema_of::<JournalParams>,
             formats_ntfs_journal_list,
+        ),
+        spec(
+            "formats_ntfs_mft_list",
+            "NTFS master file table",
+            "Read a saved NTFS master file table ($MFT, as exported by imaging tools) without a volume: every FILE record with its update sequence (fixup) array verified and undone (records with a mismatch are listed and flagged, not dropped), in-use and directory flags, sequence number, hard-link count, base record for extension records, $STANDARD_INFORMATION times, every $FILE_NAME (name, namespace, parent entry and sequence, times, sizes), the data streams (resident or non-resident with size, allocated size and the data runs decoded to cluster ranges, never read; alternate stream names), and whether an $ATTRIBUTE_LIST exists. Full paths are built from the parent references that are in the file; a parent that is missing, reused (sequence mismatch) or looping is marked in the path. Records are paged (offset/limit, by record) and filtered by name_contains, parent_entry, in_use or bad_fixups_only. BAAD records and empty slots are counted. Attributes that live in extension records, resident file contents and the $LogFile are not read.",
+            "See every file a saved master file table lists, deleted ones included, with paths, times and where the data sits.",
+            Toolset::Formats,
+            e,
+            Requires::Nothing,
+            schema_of::<MftParams>,
+            formats_ntfs_mft_list,
         ),
     ]
 }
@@ -1193,11 +1204,14 @@ fn formats_ntfs_journal_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     if !p.start_offset.is_multiple_of(8) || p.start_offset >= input.bytes.len() as u64 {
         return Err(ToolError::invalid("start_offset must be a multiple of 8 inside the file"));
     }
+    if let Some(view) = ntfs_mft::identify_logfile(&input.bytes) {
+        return logfile_view(ctx, &input, view);
+    }
     ctx.report(None, format!("Reading journal records from {} ({} bytes)", input.name, input.bytes.len()));
     let parsed = usn::parse(&input.bytes, p.start_offset, 2_000_000);
-    if parsed.records.is_empty() && parsed.skipped_v4 == 0 {
+    if parsed.records.is_empty() {
         return Err(ToolError::unsupported("No change-journal records were found in this file.")
-            .with_remediation("Pass the $UsnJrnl:$J stream saved from a volume (not the $Max stream, the MFT or $LogFile)."));
+            .with_remediation("Pass the $UsnJrnl:$J stream saved from a volume (not the $Max stream; formats_ntfs_mft_list reads the MFT)."));
     }
     let needle = p.name_contains.as_deref().map(str::to_lowercase);
     let matching: Vec<&usn::Record> = parsed
@@ -1252,7 +1266,7 @@ fn formats_ntfs_journal_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         "first_time": first,
         "last_time": last,
         "sparse_zero_bytes": parsed.zero_bytes,
-        "skipped_version4_records": parsed.skipped_v4,
+        "version4_records": parsed.records.iter().filter(|r| r.major == 4).count(),
         "unparsed": parsed.unparsed.iter().map(|(o, l)| json!({"offset": o, "length": l})).collect::<Vec<_>>(),
         "unparsed_bytes": parsed.unparsed_bytes,
         "next_offset": next,
@@ -1265,9 +1279,9 @@ fn formats_ntfs_journal_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
     .location(Location::new("file_offset", hex(shown.first().map_or(p.start_offset, |r| r.offset))))
     .limitation(Limitation::new("history_not_complete", "The journal is a ring: old records are discarded. Records before the first one read, and changes the journal never logged, are unknown. A missing event is not proof it did not happen."))
     .limitation(Limitation::new("names_only", "File and parent references are not resolved to paths: the master file table is not read here. Version 3 references are shown as opaque 128-bit values."))
-    .limitation(Limitation::new("log_file_not_read", "$LogFile is not read by this tool."));
-    if parsed.skipped_v4 > 0 {
-        e = e.limitation(Limitation::new("version_4", format!("{} version 4 (range) record(s) were skipped, not decoded.", parsed.skipped_v4)));
+    .limitation(Limitation::new("log_file_not_read", "$LogFile is only identified when passed in, never replayed."));
+    if parsed.records.iter().any(|r| r.major == 4) {
+        e = e.limitation(Limitation::new("version_4", "Version 4 records list changed byte ranges only: they carry no file name and no time."));
     }
     if parsed.unparsed_bytes > 0 {
         e = e.limitation(Limitation::new(
@@ -1282,6 +1296,145 @@ fn formats_ntfs_journal_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOut
         ));
     }
     detailed(ctx, e.build()?, p.detail, json!({"records_read": parsed.records.len(), "records_matching": matching.len()}))
+}
+
+fn logfile_view(ctx: &mut Ctx<'_>, input: &super::static_input::Input, view: ntfs_mft::LogView) -> Result<ToolOutput, ToolError> {
+    let summary = format!(
+        "{}: an NTFS $LogFile of {} page(s) of {} bytes: {} restart, {} record, {} blank, {} other. Log records are not replayed.",
+        input.name, view.pages, view.page_size, view.restart_pages, view.record_pages, view.blank_pages, view.other_pages
+    );
+    let pages = view.pages;
+    let e = builder(ctx, "formats_ntfs_journal_list", input.subject.clone(), json!({"path": input.path}))
+        .result(json!({"path": input.path, "size": input.bytes.len(), "kind": "ntfs_logfile", "log_file": view, "records": [], "replayed": false}))
+        .summary(summary)
+        .confidence(Confidence::Observed)
+        .authority(Authority::OriginalFiles)
+        .target_content(true)
+        .coverage(Coverage { status: CoverageStatus::Partial, examined: Some(pages), total: Some(pages), next_offset: None })
+        .location(Location::new("file_offset", "0x0"))
+        .limitation(Limitation::new("log_records_not_replayed", "Only page headers and the restart area are read. The log records inside the pages (redo and undo operations) are not decoded or replayed, so no file change can be concluded from this view."))
+        .limitation(Limitation::new("layout_from_descriptions", "The page layout follows public descriptions and a synthetic sample, not a vendor specification; restart-area fields are best effort."));
+    Ok(ToolOutput::evidence(e.build()?))
+}
+
+// ---------------------------------------------------------------------------------------------
+// NTFS master file table
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MftParams {
+    /// Absolute path of the saved $MFT; the active target when omitted.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Bytes per file record (default: read from the first record, usually 1024).
+    #[serde(default)]
+    pub record_size: Option<usize>,
+    /// Only records with a file name containing this text (case-insensitive).
+    #[serde(default)]
+    pub name_contains: Option<String>,
+    /// Only records whose $FILE_NAME has this parent directory entry number.
+    #[serde(default)]
+    pub parent_entry: Option<u64>,
+    /// true: only in-use records; false: only deleted ones.
+    #[serde(default)]
+    pub in_use: Option<bool>,
+    /// Only records whose update sequence check failed.
+    #[serde(default)]
+    pub bad_fixups_only: bool,
+    /// First matching record of the page.
+    #[serde(default)]
+    pub offset: usize,
+    /// Records per page (1..=2000, default 200).
+    #[serde(default = "d_mft_limit")]
+    pub limit: usize,
+    /// `summary` keeps the full record in the session and returns counts.
+    #[serde(default)]
+    pub detail: Detail,
+}
+
+fn d_mft_limit() -> usize {
+    200
+}
+
+fn formats_ntfs_mft_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: MftParams = parse_params(params)?;
+    if !(1..=2000).contains(&p.limit) {
+        return Err(ToolError::invalid("limit must be 1..=2000"));
+    }
+    let input = load(ctx, p.path.as_deref(), MAX_STREAM)?;
+    let size = match p.record_size {
+        Some(s) if s.is_power_of_two() && (512..=65536).contains(&s) => s,
+        Some(_) => return Err(ToolError::invalid("record_size must be a power of two from 512 to 65536")),
+        None => ntfs_mft::detect_record_size(&input.bytes).ok_or_else(|| {
+            ToolError::unsupported("This file does not start with an NTFS file record (FILE).")
+                .with_remediation("Pass an exported $MFT (for example from FTK Imager or RawCopy), or set record_size.")
+        })?,
+    };
+    ctx.report(None, format!("Reading file records from {} ({} bytes, {size} per record)", input.name, input.bytes.len()));
+    let mft = ntfs_mft::parse(&input.bytes, size, true);
+    if mft.records.is_empty() {
+        return Err(ToolError::unsupported("No NTFS file records were found in this file.").with_remediation("Pass an exported $MFT, or set record_size."));
+    }
+    let needle = p.name_contains.as_deref().map(str::to_lowercase);
+    let matching: Vec<&ntfs_mft::MftRecord> = mft
+        .records
+        .iter()
+        .filter(|r| needle.as_deref().is_none_or(|n| r.file_names.iter().any(|f| f.name.to_lowercase().contains(n))))
+        .filter(|r| p.parent_entry.is_none_or(|e| r.file_names.iter().any(|f| f.parent_entry == e)))
+        .filter(|r| p.in_use.is_none_or(|u| r.in_use == u))
+        .filter(|r| !p.bad_fixups_only || !r.fixups_ok)
+        .collect();
+    let (items, cov) = page(&matching, p.offset, p.limit);
+    let bad = mft.records.iter().filter(|r| !r.fixups_ok).count();
+    let deleted = mft.records.iter().filter(|r| !r.in_use).count();
+    let summary = format!(
+        "{}: {} file record(s) in {} slot(s) of {} bytes ({} deleted, {} with a bad update sequence, {} BAAD, {} empty); {} match the filter, {} shown.",
+        input.name,
+        mft.records.len(),
+        mft.slots,
+        size,
+        deleted,
+        bad,
+        mft.baad_slots,
+        mft.empty_slots,
+        matching.len(),
+        items.len()
+    );
+    let mut e = builder(
+        ctx,
+        "formats_ntfs_mft_list",
+        input.subject.clone(),
+        json!({"path": p.path, "record_size": p.record_size, "name_contains": p.name_contains, "parent_entry": p.parent_entry, "in_use": p.in_use, "bad_fixups_only": p.bad_fixups_only, "offset": p.offset, "limit": p.limit}),
+    )
+    .result(json!({
+        "path": input.path,
+        "size": input.bytes.len(),
+        "record_size": size,
+        "slots": mft.slots,
+        "records_parsed": mft.records.len(),
+        "records_matching": matching.len(),
+        "records_deleted": deleted,
+        "records_bad_fixups": bad,
+        "baad_slots": mft.baad_slots,
+        "empty_slots": mft.empty_slots,
+        "records": items,
+    }))
+    .summary(summary)
+    .confidence(Confidence::Observed)
+    .authority(Authority::OriginalFiles)
+    .target_content(true)
+    .coverage(cov)
+    .location(Location::new("file_offset", hex(matching.get(p.offset).map_or(0, |r| r.offset))))
+    .limitation(Limitation::new("data_not_read", "File contents are not read: non-resident data is shown as cluster ranges (runs) only, and a resident stream only by its size. Cluster numbers need the volume's cluster size and offset to become file offsets."))
+    .limitation(Limitation::new("extension_records", "Attributes held in extension records (reached through an attribute list) are not merged into their base record; a file with an attribute list may have more names and streams than shown."))
+    .limitation(Limitation::new("paths_from_this_file", "Paths use only the parent references present in this file. A deleted record's parent may have been reused; such a path is marked reused, and an unknown parent unknown. Deleted records are stale: their fields may be partly overwritten."));
+    if bad > 0 {
+        e = e.limitation(Limitation::new(
+            "bad_fixups",
+            format!("{bad} record(s) failed the update sequence check (torn write or damage); their fields are read anyway and flagged."),
+        ));
+    }
+    detailed(ctx, e.build()?, p.detail, json!({"records_parsed": mft.records.len(), "records_matching": matching.len()}))
 }
 
 #[cfg(test)]
@@ -1413,5 +1566,45 @@ mod tests {
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0]["file_name"], "b.txt");
         assert!(call_err(&e, "formats_ntfs_journal_list", json!({"path": p, "reason": "nonsense"})).message.contains("unknown reason"));
+    }
+
+    #[test]
+    fn journal_decodes_version_4_and_only_identifies_a_log_file() {
+        let e = engine();
+        let p = craft_anything_testkit::temp_file("j4.bin", &usn::journal_with_v4());
+        let r = call(&e, "formats_ntfs_journal_list", json!({"path": p}));
+        assert_eq!(r["result"]["version4_records"], 2);
+        let v4: Vec<_> = r["result"]["records"].as_array().unwrap().iter().filter(|x| x["major"] == 4).collect();
+        assert_eq!(v4[0]["extents"].as_array().unwrap().len(), 2);
+        let l = craft_anything_testkit::temp_file("lf.bin", &craft_anything_testkit::ntfs::logfile());
+        let r = call(&e, "formats_ntfs_journal_list", json!({"path": l}));
+        assert_eq!(r["result"]["replayed"], false);
+        assert!(r["result"]["log_file"]["record_pages"].as_u64().unwrap() > 0 && r["result"]["records"].as_array().unwrap().is_empty());
+        assert!(r["limitations"].to_string().contains("not decoded or replayed"));
+    }
+
+    #[test]
+    fn mft_tool_filters_by_name_and_parent_and_pages() {
+        let e = engine();
+        let p = craft_anything_testkit::temp_file("mft.bin", &craft_anything_testkit::ntfs::mft());
+        let all = call(&e, "formats_ntfs_mft_list", json!({"path": p}));
+        let total = all["result"]["records_parsed"].as_u64().unwrap();
+        let by_name = call(&e, "formats_ntfs_mft_list", json!({"path": p, "name_contains": "REPORT"}));
+        let recs = by_name["result"]["records"].as_array().unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0]["path"], "\\Docs\\report.txt");
+        let docs = recs[0]["file_names"][0]["parent_entry"].as_u64().unwrap();
+        let kids = call(&e, "formats_ntfs_mft_list", json!({"path": p, "parent_entry": docs}));
+        assert!(kids["result"]["records_matching"].as_u64().unwrap() < total && kids["result"]["records_matching"].as_u64().unwrap() >= 3);
+        let deleted = call(&e, "formats_ntfs_mft_list", json!({"path": p, "in_use": false}));
+        assert!(deleted["result"]["records"].as_array().unwrap().iter().all(|r| r["in_use"] == false));
+        let page = call(&e, "formats_ntfs_mft_list", json!({"path": p, "limit": 2}));
+        assert_eq!(page["result"]["records"].as_array().unwrap().len(), 2);
+        assert!(page["coverage"]["next_offset"].as_u64().is_some());
+        assert!(
+            call_err(&e, "formats_ntfs_mft_list", json!({"path": craft_anything_testkit::temp_file("n.bin", b"nope"), "limit": 1}))
+                .message
+                .contains("file record")
+        );
     }
 }

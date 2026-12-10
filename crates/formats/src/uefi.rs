@@ -2,8 +2,8 @@
 //!
 //! Built from the UEFI Platform Initialization specification (volume 3: firmware volumes,
 //! firmware file systems, firmware file sections). Nothing here runs code. Sections wrapped in
-//! LZMA (the custom GUID-defined form), x86-filtered LZMA and the standard EFI/Tiano
-//! compression are decoded and walked.
+//! LZMA (the custom GUID-defined form), x86-filtered LZMA, Brotli, zlib behind a padded prefix
+//! and the standard EFI/Tiano compression are decoded and walked.
 
 use crate::bytes::Reader;
 use crate::decompress;
@@ -24,6 +24,11 @@ const GUID_LZMA: &str = "ee4e5898-3914-4259-9d6e-dc7bd79403cf";
 const GUID_LZMA_X86: &str = "d42ae6bd-1352-4bfb-909a-ca72a6eae889";
 const GUID_TIANO: &str = "a31280ad-481e-41b6-95e8-127f4c984779";
 const GUID_CRC32: &str = "fc1bcdb0-7d31-49aa-936a-a4600d9dd083";
+const GUID_BROTLI: &str = "3d532050-5cda-4fd0-879e-0f7f630d5afb";
+/// Seen on real vendor images: a zlib stream behind a fixed-size zero-filled prefix.
+const GUID_ZLIB_PREFIXED: &str = "ce3233f5-2cd6-4d87-9152-4a238bb6d1c4";
+/// Most bytes of a GUID-defined payload scanned for the start of a zlib stream.
+const ZLIB_SCAN: usize = 1024;
 
 /// Names of GUIDs from the PI/UEFI specifications and the public EDK II module list.
 pub fn guid_name(g: &str) -> Option<&'static str> {
@@ -34,6 +39,8 @@ pub fn guid_name(g: &str) -> Option<&'static str> {
         GUID_LZMA_X86 => "LZMA with x86 filter (GUID-defined section)",
         GUID_TIANO => "Tiano custom compression (GUID-defined section)",
         GUID_CRC32 => "CRC-32 checked section",
+        GUID_BROTLI => "Brotli custom compression (GUID-defined section)",
+        GUID_ZLIB_PREFIXED => "zlib compression behind a padded prefix (GUID-defined section, vendor layout)",
         "8be4df61-93ca-11d2-aa0d-00e098032b8c" => "EFI_GLOBAL_VARIABLE",
         "d719b2cb-3d3a-4596-a3bc-dad00e67656f" => "EFI_IMAGE_SECURITY_DATABASE (db, dbx)",
         "aaf32c78-947b-439a-a180-2e144ec37792" => "EFI_VARIABLE_GUID (variable store)",
@@ -617,6 +624,33 @@ fn guid_defined(st: &mut State, data: &[u8], pl: Place, sec: &mut Section, notes
             // The payload carries the standard 8-byte size header, then the compressed bits.
             efi_decode_section(st, payload, EfiVariant::Tiano, Place { stream, p, size, hl, depth }, payload_start, sec, notes);
         }
+        GUID_BROTLI => {
+            if depth >= st.opts.max_depth {
+                sec.not_decoded = Some("nesting depth limit reached".into());
+                return;
+            }
+            let remaining = st.opts.max_decoded_bytes.saturating_sub(st.decoded).min(MAX_DECODED_SECTION);
+            match brotli_section(payload, remaining) {
+                Ok(bytes) => adopt_decoded(st, bytes, "Brotli", Place { stream, p, size, hl, depth }, payload_start, sec, notes),
+                Err(e) => sec.not_decoded = Some(format!("the Brotli payload could not be decoded: {e}")),
+            }
+        }
+        GUID_ZLIB_PREFIXED => {
+            if depth >= st.opts.max_depth {
+                sec.not_decoded = Some("nesting depth limit reached".into());
+                return;
+            }
+            let remaining = st.opts.max_decoded_bytes.saturating_sub(st.decoded).min(MAX_DECODED_SECTION);
+            match zlib_prefixed(payload, remaining) {
+                Ok((bytes, prefix)) => {
+                    if let Some(m) = sec.details.as_object_mut() {
+                        m.insert("zlib_prefix_bytes".into(), json!(prefix));
+                    }
+                    adopt_decoded(st, bytes, "zlib", Place { stream, p, size, hl, depth }, payload_start + prefix, sec, notes);
+                }
+                Err(e) => sec.not_decoded = Some(format!("the zlib payload could not be decoded: {e}")),
+            }
+        }
         GUID_CRC32 => {
             let stored = r.u32_le(at + 20);
             let calc = crc32(payload);
@@ -637,6 +671,61 @@ fn guid_defined(st: &mut State, data: &[u8], pl: Place, sec: &mut Section, notes
             }
         }
     }
+}
+
+/// Brotli GUID-defined payload: an 8-byte little-endian original size, then the Brotli stream.
+/// A payload whose first bytes do not give a plausible size is tried as a bare stream. The
+/// decoded length must equal the stated size when there is one.
+fn brotli_section(payload: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
+    let stated = payload.get(..8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+    if let Some(n) = stated.filter(|n| *n <= max_out)
+        && let Some(body) = payload.get(8..)
+        && let Ok(out) = brotli_capped(body, max_out)
+        && out.len() as u64 == n
+    {
+        return Ok(out);
+    }
+    brotli_capped(payload, max_out)
+}
+
+fn brotli_capped(input: &[u8], max_out: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let cap = usize::try_from(max_out).unwrap_or(usize::MAX);
+    let mut dec = brotli_decompressor::Decompressor::new(input, 64 * 1024);
+    let mut out = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match dec.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > cap {
+                    return Err("the output would exceed the size limit".into());
+                }
+                out.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("the compressed stream is damaged".into()),
+        }
+    }
+}
+
+/// Find a zlib stream near the start of the payload (the checksum must verify) and inflate it.
+/// Returns the bytes and where the stream began. Layout read from observed images, not a
+/// specification: zero padding, a 4-byte length, more padding, then the zlib stream.
+fn zlib_prefixed(payload: &[u8], max_out: u64) -> Result<(Vec<u8>, usize), String> {
+    let limit = payload.len().min(ZLIB_SCAN);
+    let mut last = None;
+    for i in 0..limit {
+        let (Some(&cmf), Some(&flg)) = (payload.get(i), payload.get(i + 1)) else { break };
+        if cmf & 0x0f != 8 || (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0 {
+            continue;
+        }
+        match crate::firmware::inflate(payload.get(i..).unwrap_or(&[]), true, max_out, true) {
+            Ok(inf) => return Ok((inf.data.unwrap_or_default(), i)),
+            Err(e) => last = Some(e.to_string()),
+        }
+    }
+    Err(last.unwrap_or_else(|| "no zlib stream header near the start of the payload".into()))
 }
 
 /// Decode a standard-compressed payload (either variant) and adopt the result as a stream.
@@ -797,6 +886,57 @@ mod tests {
         let t = tree(&image_with(uefi::section(0x01, &bad)));
         let s = first_section(&t);
         assert!(s.decoded_stream.is_none() && s.children.is_empty() && s.not_decoded.is_some());
+    }
+
+    /// A Brotli stream holding `data` in one stored (uncompressed) meta-block, built by hand from
+    /// the format's bit layout: window bits, meta-block header, raw bytes, empty last block.
+    fn brotli_stored(data: &[u8]) -> Vec<u8> {
+        assert!(!data.is_empty() && data.len() <= 0x1_0000);
+        // Bit 0: window 16. Bit 1: not last. Bits 2-3: 4 nibbles. Bits 4-19: length - 1. Bit 20: stored.
+        let head = (((data.len() - 1) as u32) << 4) | (1 << 20);
+        let mut v = head.to_le_bytes()[..3].to_vec();
+        v.extend_from_slice(data);
+        v.push(0x03);
+        v
+    }
+
+    #[test]
+    fn brotli_sections_are_decoded_with_and_without_the_size_header() {
+        let inner = inner_sections();
+        let stream = brotli_stored(&inner);
+        let mut with_size = (inner.len() as u64).to_le_bytes().to_vec();
+        with_size.extend_from_slice(&stream);
+        for payload in [with_size, stream] {
+            let t = tree(&image_with(uefi::guid_defined(GUID_BROTLI, 1, &payload)));
+            let s = first_section(&t);
+            let id = s.decoded_stream.expect("decoded");
+            assert_eq!(t.streams[id].data, inner);
+            assert_eq!(s.children.len(), 2);
+        }
+        let t = tree(&image_with(uefi::guid_defined(GUID_BROTLI, 1, &[0xff; 40])));
+        let s = first_section(&t);
+        assert!(s.decoded_stream.is_none() && s.not_decoded.is_some());
+    }
+
+    #[test]
+    fn prefixed_zlib_sections_are_decoded_and_a_bad_checksum_is_not() {
+        let inner = inner_sections();
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&inner, 6);
+        let mut payload = vec![0u8; 256];
+        payload[20..24].copy_from_slice(&(z.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&z);
+        let t = tree(&image_with(uefi::guid_defined(GUID_ZLIB_PREFIXED, 1, &payload)));
+        let s = first_section(&t);
+        let id = s.decoded_stream.expect("decoded");
+        assert_eq!(t.streams[id].data, inner);
+        assert_eq!(s.children.len(), 2);
+        assert_eq!(s.details["zlib_prefix_bytes"], 256);
+        // The checksum at the end of the stream no longer matches.
+        let last = payload.len() - 1;
+        payload[last] ^= 0xff;
+        let t = tree(&image_with(uefi::guid_defined(GUID_ZLIB_PREFIXED, 1, &payload)));
+        let s = first_section(&t);
+        assert!(s.decoded_stream.is_none() && s.not_decoded.is_some());
     }
 
     #[test]

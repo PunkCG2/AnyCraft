@@ -25,6 +25,7 @@ pub mod http;
 pub mod java;
 pub mod jni;
 pub mod managed;
+pub mod ntfs;
 pub mod packages;
 pub mod packed;
 pub mod pcap;

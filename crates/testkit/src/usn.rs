@@ -71,3 +71,33 @@ pub fn journal() -> Vec<u8> {
     v.extend(record_v3(usn, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x11, BASE_FILETIME + 100_000_000, 0x100, "v3file.dat"));
     v
 }
+
+fn record_v4(usn: u64, frn: u128, parent: u128, reason: u32, remaining: u32, extents: &[(i64, i64)]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&((64 + 16 * extents.len()) as u32).to_le_bytes());
+    v.extend_from_slice(&4u16.to_le_bytes());
+    v.extend_from_slice(&0u16.to_le_bytes());
+    v.extend_from_slice(&frn.to_le_bytes());
+    v.extend_from_slice(&parent.to_le_bytes());
+    v.extend_from_slice(&usn.to_le_bytes());
+    v.extend_from_slice(&reason.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&remaining.to_le_bytes());
+    v.extend_from_slice(&(extents.len() as u16).to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    for (o, l) in extents {
+        v.extend_from_slice(&o.to_le_bytes());
+        v.extend_from_slice(&l.to_le_bytes());
+    }
+    v
+}
+
+/// The sample journal followed by two version 4 range records (two extents, then one).
+pub fn journal_with_v4() -> Vec<u8> {
+    let mut v = journal();
+    let usn = v.len() as u64;
+    v.extend(record_v4(usn, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x11, 0x1, 1, &[(0, 4096), (8192, 512)]));
+    let usn = v.len() as u64;
+    v.extend(record_v4(usn, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x11, 0x1, 0, &[(65536, 1024)]));
+    v
+}

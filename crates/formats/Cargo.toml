@@ -46,6 +46,8 @@ sha1 = { version = "0.10", default-features = false, features = ["oid"] }
 # Firmware decompressors (pure Rust, verified wasm32-unknown-unknown-safe).
 lzma-rs = "0.3"
 bzip2-rs = "0.1"
+# Brotli (BSD-3-Clause OR MIT), for UEFI Brotli GUID-defined sections.
+brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # Unity crunched textures (pure Rust, no_std; MIT OR Apache-2.0).
 texture2ddecoder = "0.1.2"

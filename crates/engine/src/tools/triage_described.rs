@@ -8,7 +8,7 @@
 //! know them).
 
 use crate::target::{Target, TargetKind};
-use craft_anything_formats::{beam, catalog, devicetree, esp_nvs, firmware, ips, labview, lnk, media, packed, usn, v8cache, zip};
+use craft_anything_formats::{beam, catalog, devicetree, esp_nvs, firmware, ips, labview, lnk, media, ntfs_mft, packed, usn, v8cache, zip};
 use serde_json::{Value, json};
 
 /// A finished description of one file.
@@ -414,6 +414,29 @@ fn by_content(t: &Target) -> Option<Described> {
                 json!({"format": "usn-journal"}),
             ));
         }
+        if let Some(size) = ntfs_mft::detect_record_size(b)
+            && matches!(size, 1024 | 4096)
+            && ntfs_mft::parse_record(b.get(..size).unwrap_or(&[]), 0, 0).is_some_and(|r| r.fixups_ok && r.sequence != 0)
+        {
+            return Some(one(
+                format!("{n} is an NTFS master file table ($MFT): one {size}-byte record per file and directory, deleted ones included."),
+                vec!["core", "formats"],
+                "formats_ntfs_mft_list",
+                &path,
+                "list the files with paths, times and data locations",
+                json!({"format": "ntfs-mft"}),
+            ));
+        }
+        if ntfs_mft::looks_like_logfile(b) {
+            return Some(one(
+                format!("{n} is an NTFS transaction log ($LogFile): restart and record pages. Only the pages are identified; log records are not replayed."),
+                vec!["core", "formats"],
+                "formats_ntfs_journal_list",
+                &path,
+                "count its restart and record pages",
+                json!({"format": "ntfs-logfile"}),
+            ));
+        }
     }
     None
 }
@@ -432,6 +455,8 @@ mod tests {
     #[test]
     fn general_kinds_that_hide_a_known_format_are_named() {
         assert_eq!(kind_of("a.lnk", tk::shortcut::lnk()).as_deref(), Some("lnk"));
+        assert_eq!(kind_of("$MFT", tk::ntfs::mft()).as_deref(), Some("ntfs-mft"));
+        assert_eq!(kind_of("$LogFile", tk::ntfs::logfile()).as_deref(), Some("ntfs-logfile"));
         let nupkg = tk::electron::zip_stored(&[("Pkg.nuspec", b"<package/>"), ("lib/net8.0/Pkg.dll", b"MZ")]);
         assert_eq!(kind_of("p.nupkg", nupkg).as_deref(), Some("nupkg"));
         let saz = tk::electron::zip_stored(&[("raw/01_c.txt", b"GET / HTTP/1.1\r\n\r\n"), ("raw/01_s.txt", b"HTTP/1.1 200 OK\r\n\r\n")]);

@@ -313,21 +313,25 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
             subject = Subject { kind: "zip".into(), sha256: Some(sha256_hex(&bytes)), name: Some(label) };
         }
         InputFormat::File | InputFormat::Auto => {
-            input.format = "file".into();
-            let bytes = read_capped(&path, p.max_file_bytes)?;
-            subject = Subject { kind: "script".into(), sha256: Some(sha256_hex(&bytes)), name: Some(label.clone()) };
-            input.listing.push((label.clone(), bytes.len() as u64));
-            // A sibling source map is worth reading.
-            let map = path.with_file_name(format!("{label}.map"));
-            if let Ok(m) = std::fs::symlink_metadata(&map)
-                && m.is_file()
-                && m.len() <= p.max_file_bytes
-                && let Ok(mb) = std::fs::read(&map)
-            {
-                input.listing.push((format!("{label}.map"), mb.len() as u64));
-                input.files.push(AppFile { path: format!("{label}.map"), bytes: mb });
+            if let Some(program) = load_program_modules(&path, &label, p, &mut budget, &mut input)? {
+                subject = program;
+            } else {
+                input.format = "file".into();
+                let bytes = read_capped(&path, p.max_file_bytes)?;
+                subject = Subject { kind: "script".into(), sha256: Some(sha256_hex(&bytes)), name: Some(label.clone()) };
+                input.listing.push((label.clone(), bytes.len() as u64));
+                // A sibling source map is worth reading.
+                let map = path.with_file_name(format!("{label}.map"));
+                if let Ok(m) = std::fs::symlink_metadata(&map)
+                    && m.is_file()
+                    && m.len() <= p.max_file_bytes
+                    && let Ok(mb) = std::fs::read(&map)
+                {
+                    input.listing.push((format!("{label}.map"), mb.len() as u64));
+                    input.files.push(AppFile { path: format!("{label}.map"), bytes: mb });
+                }
+                input.files.push(AppFile { path: label, bytes });
             }
-            input.files.push(AppFile { path: label, bytes });
         }
     }
     for extra in &p.source_paths {
@@ -361,6 +365,65 @@ pub(crate) fn load_app_input(ctx: &Ctx<'_>, p: &AnalyzeParams) -> Result<(AppInp
         input.notes.push(format!("{} file(s) were listed but not read because of the size or count limits", budget.skipped));
     }
     Ok((input, subject, integrity, unlisted, listing_truncated))
+}
+
+/// Kinds a single-file program labels its script members with (Bun's loader names, Node's main
+/// script, Deno's files), besides what the file extension says.
+const PROGRAM_MEMBER_KINDS: &[&str] = &["loader=js ", "loader=jsx ", "loader=ts ", "loader=tsx ", "loader=json ", "loader=jsonc ", "main_script", "file"];
+
+/// A single-file program that carries a JavaScript bundle (Bun, Node single-executable, Deno): read
+/// the embedded modules through the packed readers, so the executable itself is never taken as
+/// script and the per-file limit applies to each module. `None` when the file is not such a
+/// program (a script, or an executable with no JavaScript in it), and the caller reads it as a
+/// plain file.
+fn load_program_modules(path: &Path, label: &str, p: &AnalyzeParams, budget: &mut Budget, input: &mut AppInput) -> Result<Option<Subject>, ToolError> {
+    let head = read_head(path)?;
+    let executable = head.starts_with(b"MZ")
+        || head.starts_with(b"\x7fELF")
+        || matches!(head.get(..4), Some([0xfe, 0xed, 0xfa, 0xce | 0xcf] | [0xce | 0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe]));
+    if !executable {
+        return Ok(None);
+    }
+    let bytes = read_capped(path, crate::target::MAX_TARGET_BYTES)?;
+    let Some(reader) = craft_anything_formats::packed::detect(&bytes).filter(|r| matches!(r.id(), "bun_program" | "node_sea" | "deno_program")) else {
+        return Ok(None);
+    };
+    let Ok(listing) = reader.list(&bytes) else { return Ok(None) };
+    input.format = reader.id().into();
+    input.notes.push(format!(
+        "read as a {} program: its embedded modules are analysed, not the executable ({} bytes) as one script",
+        reader.title(),
+        bytes.len()
+    ));
+    input.notes.extend(listing.notes.iter().cloned());
+    if listing.truncated {
+        input.notes.push("the member listing was cut short by a limit".into());
+    }
+    for e in &listing.entries {
+        let kind = e.kind.as_deref().unwrap_or("");
+        let script_like = wanted(&e.path, p.include_node_modules) || PROGRAM_MEMBER_KINDS.iter().any(|k| kind.starts_with(k) || kind == *k);
+        let size = e.size.unwrap_or(e.stored_size);
+        input.listing.push((e.path.clone(), size));
+        if !script_like || !budget.admit(size) {
+            continue;
+        }
+        match reader.read(&bytes, e, p.max_file_bytes) {
+            Ok(data) => {
+                let mut name = e.path.trim_start_matches('/').to_string();
+                // Bun names a module by its bundle path, often without an extension; the analyser
+                // tells scripts apart by extension, so give a script its loader's.
+                if !is_script(&name)
+                    && let Some(loader) = kind.strip_prefix("loader=").and_then(|k| k.split(' ').next())
+                    && matches!(loader, "js" | "jsx" | "ts" | "tsx")
+                {
+                    name = format!("{name}.{loader}");
+                }
+                input.files.push(AppFile { path: name, bytes: data });
+            }
+            Err(err) => input.notes.push(format!("{}: {err}", e.path)),
+        }
+    }
+    Ok(Some(Subject { kind: "js-program".into(), sha256: Some(sha256_hex(&bytes)), name: Some(label.to_string()) }))
 }
 
 fn read_head(path: &Path) -> Result<Vec<u8>, ToolError> {
@@ -807,5 +870,42 @@ mod tests {
         let r = call(&e, "js_app_map", json!({"input_path": dir.path()})).unwrap();
         assert!(r["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "facts_truncated"), "{r}");
         assert_eq!(r["coverage"]["status"], "partial", "{r}");
+    }
+
+    #[test]
+    fn a_single_file_program_is_read_through_its_modules_not_as_one_script() {
+        use craft_anything_testkit::packed as kit;
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(crate::testing::session());
+        let js = b"const fs = require('fs');
+fs.readFileSync('/etc/hosts');
+fetch('https://api.example.test/v1/items');
+";
+        let graph = kit::bun_graph(&[kit::bun_module("/$bunfs/root/server", js)], 0, "", 52, 32);
+        let mut bun = b"ELF program bytes".to_vec();
+        bun.resize(64 * 1024, 0);
+        bun.extend(&graph);
+        let sea = {
+            let mut pe = kit::pe_rcdata("NODE_SEA_BLOB", &kit::sea_sample());
+            pe.resize(pe.len() + 64 * 1024, 0);
+            pe
+        };
+        for (name, bytes, format, module) in [("app-bun.elf", bun, "bun_program", "server.js"), ("node-sea.exe", sea, "node_sea", "hello.js")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            // The program is far larger than the per-file limit, so reading it as one script cannot work.
+            let small = 4096u64;
+            assert!(bytes.len() as u64 > small);
+            let r = call(&e, "js_app_map", json!({"input_path": path, "max_file_bytes": small})).unwrap_or_else(|x| panic!("{name}: {}", x.message));
+            let result = &r["result"];
+            assert_eq!(result["input_format"], format);
+            let modules = result["modules"].as_array().unwrap();
+            assert!(modules.iter().any(|m| m["path"].as_str().is_some_and(|p| p.ends_with(module))), "{name}: {modules:?}");
+            assert!(result["modules_total"].as_u64().unwrap() >= 1);
+        }
+        // A script that happens to be big is still read as a script and still obeys the limit.
+        let big = dir.path().join("big.js");
+        std::fs::write(&big, vec![b'a'; 8192]).unwrap();
+        assert!(call(&e, "js_app_map", json!({"input_path": big, "max_file_bytes": 4096})).is_err());
     }
 }

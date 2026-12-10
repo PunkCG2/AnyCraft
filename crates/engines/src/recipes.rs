@@ -234,8 +234,10 @@ pub const PROFILES: &[Profile] = &[
     Profile {
         id: "android",
         title: "Android apps",
-        summary: "Decompile and decode Android apps, and talk to a phone.",
-        engines: &["jadx", "apktool", "vineflower", "adb"],
+        // JADX, Apktool and Vineflower run on Java: without the managed one they only work where
+        // Java is already installed.
+        summary: "Decompile and decode Android apps (with the Java they run on), and talk to a phone.",
+        engines: &["java", "jadx", "apktool", "vineflower", "adb"],
     },
     Profile { id: "firmware", title: "Firmware", summary: "The extractors unblob calls to unpack firmware images.", engines: &["unblob"] },
     Profile { id: "network", title: "Network", summary: "Read packet captures and record an app's traffic.", engines: &["tshark", "mitmdump"] },
@@ -1037,7 +1039,7 @@ mod tests {
         let engines = |id: &str| profile(id).map(|p| p.engines).unwrap_or_default();
         assert!(engines("essential").contains(&"objdump") && engines("essential").contains(&"rizin") && engines("essential").contains(&"yara"));
         assert!(engines("deep").contains(&"ghidra") && engines("deep").contains(&"java"));
-        for id in ["jadx", "apktool", "vineflower", "adb"] {
+        for id in ["java", "jadx", "apktool", "vineflower", "adb"] {
             assert!(engines("android").contains(&id));
         }
         assert_eq!(engines("firmware"), ["unblob"]);

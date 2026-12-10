@@ -301,6 +301,11 @@ pub struct InstallFlow {
     /// The catalog was asked for again while an earlier ask was still running.
     reload_again: bool,
     seeded: bool,
+    /// A Retry runs one engine again: the other engines of the results it came from that didn't
+    /// install stay in the results it ends with, so retrying one doesn't hide the others.
+    kept: Vec<Row>,
+    /// The message the last install put up, taken down when the next one ends.
+    last_toast: Option<String>,
 }
 
 impl InstallFlow {
@@ -424,6 +429,7 @@ impl CraftApp {
         let gated = |id: &String| self.engine_install.catalog.as_ref().and_then(|c| c.engine(id)).is_some_and(|e| e.terms.is_some());
         let (skipped, go): (Vec<String>, Vec<String>) = engines.into_iter().partition(|id| !accepted && gated(id));
         self.engine_install.skipped = skipped;
+        self.engine_install.kept.clear();
         self.engine_install.last = None;
         self.engine_install.choosing = false;
         if go.is_empty() {
@@ -465,7 +471,17 @@ impl CraftApp {
         }
     }
 
-    fn finish_install(&mut self, outcome: Outcome) {
+    /// Retry one engine of the results on screen; the others that didn't install stay listed.
+    fn retry_engine(&mut self, id: String) {
+        let kept: Vec<Row> = self.engine_install.last.iter().flat_map(|o| o.rows.iter()).filter(|r| r.engine != id && !r.status.ready()).cloned().collect();
+        self.install_engines(vec![id], false);
+        if self.engine_install.running() {
+            self.engine_install.kept = kept;
+        }
+    }
+
+    fn finish_install(&mut self, mut outcome: Outcome) {
+        outcome.rows.extend(std::mem::take(&mut self.engine_install.kept));
         let names = |app: &CraftApp, f: &dyn Fn(&Row) -> bool| -> String {
             let c = app.engine_install.catalog.clone().unwrap_or_default();
             outcome.rows.iter().filter(|r| f(r)).map(|r| c.name_of(&r.engine)).collect::<Vec<_>>().join(", ")
@@ -499,6 +515,10 @@ impl CraftApp {
             }
         }
         self.load_engine_catalog();
+        // The last install's message is out of date now: this one's takes its place.
+        if let Some(old) = self.engine_install.last_toast.replace(said.clone()) {
+            self.drop_toast(&old);
+        }
         self.toast(said, failed);
         // A tool was waiting for its engine: run it again now, or say why it can't be.
         if let Some(offer) = self.engine_install.offer.take() {
@@ -869,7 +889,7 @@ fn results_view(app: &mut CraftApp, ui: &mut Ui, catalog: &CatalogView) {
         });
     }
     if let Some(id) = retry {
-        app.install_engines(vec![id], false);
+        app.retry_engine(id);
     }
 }
 
@@ -1228,6 +1248,20 @@ mod tests {
         h.get_by_label("Continue").click();
         h.run_steps(3);
         assert_eq!(h.state().state.first_run, crate::state::FirstRunStep::Done);
+    }
+
+    #[test]
+    fn a_retry_keeps_the_other_engines_that_did_not_install_and_replaces_the_old_message() {
+        let mut app = app_with_catalog();
+        let failed = |id: &str| Row { engine: id.into(), status: RowStatus::Failed, message: None };
+        app.finish_install(Outcome { rows: vec![failed("jadx"), failed("apktool")], ..Outcome::default() });
+        let first = app.state.toasts.last().map(|(t, _)| t.clone()).unwrap();
+        // Retry jadx: apktool, which also failed, stays in the results.
+        app.engine_install.kept = vec![failed("apktool")];
+        app.finish_install(Outcome { rows: vec![Row { engine: "jadx".into(), status: RowStatus::Installed, message: None }], ..Outcome::default() });
+        let last = app.engine_install.last.clone().unwrap();
+        assert!(last.row("jadx").is_some_and(|r| r.status.ready()) && last.row("apktool").is_some_and(|r| !r.status.ready()), "{last:?}");
+        assert!(!app.state.toasts.iter().any(|(t, _)| *t == first), "the first install's message is taken down");
     }
 
     #[test]

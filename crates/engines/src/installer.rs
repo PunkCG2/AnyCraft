@@ -1398,13 +1398,15 @@ fn run_check(engine: &str, run: &recipes::RunCheck, stage: &Path, cancel: Option
 /// kept aside until the new one is in, and put back if that fails.
 fn swap_in(stage: &Path, folder: &Path, mode: Mode) -> Result<(), ToolError> {
     match mode {
-        Mode::Replace => swap_one(stage, folder),
+        Mode::Replace => swap_one(stage, folder, true),
         Mode::Merge(names) => {
             std::fs::create_dir_all(folder).map_err(|e| ToolError::io(folder.display(), e))?;
             for name in names.iter().copied().chain([MARKER]) {
                 let from = stage.join(name);
                 if from.exists() {
-                    swap_one(&from, &folder.join(name))?;
+                    // The parts of a folder the package ships (unblob's): replaced, they never
+                    // hold a marker of their own.
+                    swap_one(&from, &folder.join(name), false)?;
                 }
             }
             Ok(())
@@ -1412,7 +1414,9 @@ fn swap_in(stage: &Path, folder: &Path, mode: Mode) -> Result<(), ToolError> {
     }
 }
 
-fn swap_one(from: &Path, to: &Path) -> Result<(), ToolError> {
+/// Put `from` in place of `to`. With `keep_foreign`, a `to` folder without our marker is kept
+/// beside it rather than deleted.
+fn swap_one(from: &Path, to: &Path, keep_foreign: bool) -> Result<(), ToolError> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ToolError::io(parent.display(), e))?;
     }
@@ -1430,7 +1434,7 @@ fn swap_one(from: &Path, to: &Path) -> Result<(), ToolError> {
     }
     // A folder Craft Anything didn't install (no marker: an engine store pointed at a folder the
     // person uses) is kept beside the new one rather than deleted.
-    if had && aside.is_dir() && !aside.join(MARKER).exists() {
+    if keep_foreign && had && aside.is_dir() && !aside.join(MARKER).exists() {
         let kept = to.with_file_name(format!("{}.kept-{}", to.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
         if std::fs::rename(&aside, &kept).is_ok() {
             return Ok(());

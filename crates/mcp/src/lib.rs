@@ -887,21 +887,29 @@ impl Server {
         // The game engines have their own setups, which the installer doesn't list: name what runs.
         let game = match selection.engines.as_slice() {
             [one] if selection.profiles.is_empty() && !selection.all => match one.trim().to_ascii_lowercase().as_str() {
-                "godot" => Some("Godot"),
-                "unity" => Some("the Unity Hub installer, which is then opened for you"),
-                "unreal" => Some("the Epic Games Launcher installer, which is then opened for you"),
+                "godot" => Some(None),
+                "unity" => Some(Some("the Unity Hub installer")),
+                "unreal" => Some(Some("the Epic Games Launcher installer")),
                 _ => None,
             },
             _ => None,
         };
-        let what = match game {
-            Some(g) => g.to_string(),
-            None if infos.is_empty() => "the engines you asked for".to_string(),
-            None => infos.iter().map(|i| engine_text(i)).collect::<Vec<_>>().join(", "),
-        };
+        // Everything asked for is already installed at its pin (nothing is downloaded or changed),
+        // or the selection can't be read (the tool says why): there is nothing to ask about.
+        if game.is_none() && infos.is_empty() {
+            accept(&mut args, false);
+            return self.installer.install(&self.engine, args, opts(Consent::Granted));
+        }
         // The folder is named: an agent can change it in the settings, and what is there under an
         // engine's name is replaced.
-        let question = format!("Download and install {what} into {}?{}", store.display(), terms_text(terms.iter().map(|(_, t)| *t)));
+        let question = match game {
+            Some(Some(vendor)) => format!("Download {vendor} from its publisher and open it for you?"),
+            Some(None) => format!("Download and install Godot into {}?", store.display()),
+            None => {
+                let what = infos.iter().map(|i| engine_text(i)).collect::<Vec<_>>().join(", ");
+                format!("Download and install {what} into {}?{}", store.display(), terms_text(terms.iter().map(|(_, t)| *t)))
+            }
+        };
         let refused = |why: &str| {
             ToolError::new(ErrorCode::ConsentRequired, why.to_string()).with_remediation(
                 "Ask the person to install it themselves: `craft-anything-cli engines install --engine <id>` (add --accept-terms once they have read the terms), or in the Craft Anything app under Settings, Engines.",

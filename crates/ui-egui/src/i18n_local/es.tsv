@@ -60,7 +60,8 @@ Choose more engines	Elegir más motores
 Programs (Deep mode)	Programas (modo Deep)
 A second disassembler, Rizin, and YARA rule scanning.	Un segundo desensamblador, Rizin, y análisis con reglas YARA.
 Ghidra's decompiler for Deep mode, with the Java it runs on.	El decompilador de Ghidra para el modo Deep, con el Java en el que corre.
-Decompile and decode Android apps, and talk to a phone.	Decompila y decodifica apps de Android, y habla con un teléfono.
+Decompile and decode Android apps (with the Java they run on), and talk to a phone.	Decompila y decodifica apps de Android (con el Java en el que corren), y habla con un teléfono.
+Every engine Craft Anything can install on this computer.	Todos los motores que Craft Anything puede instalar en esta computadora.
 Firmware	Firmware
 The extractors unblob calls to unpack firmware images.	Los extractores que unblob usa para abrir imágenes de firmware.
 Read packet captures and record an app's traffic.	Lee capturas de paquetes y graba el tráfico de una app.

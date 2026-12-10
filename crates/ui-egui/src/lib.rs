@@ -1025,12 +1025,7 @@ impl CraftApp {
             self.toast_error_revision = self.toast_error_revision.wrapping_add(1);
         }
         // The same message again moves to the front instead of stacking up.
-        if let Some(i) = self.state.toasts.iter().position(|(t, _)| *t == text) {
-            self.state.toasts.remove(i);
-            if i < self.toast_at.len() {
-                self.toast_at.remove(i);
-            }
-        }
+        self.drop_toast(&text);
         // A confirmation takes the place of the one before it: two in a row (a switch flipped
         // and flipped back) would only pile up over the screen.
         if !error {
@@ -1046,6 +1041,16 @@ impl CraftApp {
         // The oldest confirmations go first when there are too many; errors are kept longest.
         while self.state.toasts.len() > KEPT {
             let i = self.state.toasts.iter().position(|(_, e)| !e).unwrap_or(0);
+            self.state.toasts.remove(i);
+            if i < self.toast_at.len() {
+                self.toast_at.remove(i);
+            }
+        }
+    }
+
+    /// Take down a message that is still up (one that is out of date).
+    pub fn drop_toast(&mut self, text: &str) {
+        if let Some(i) = self.state.toasts.iter().position(|(t, _)| t == text) {
             self.state.toasts.remove(i);
             if i < self.toast_at.len() {
                 self.toast_at.remove(i);

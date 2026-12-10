@@ -709,6 +709,11 @@ fn install_failure(report: &craft_anything_engines::installer::InstallReport, re
             _ => r.error.clone().unwrap_or_else(|| ToolError::new(ErrorCode::ProgramFailed, message)),
         }
     };
+    // A cancelled install is a cancel, whatever else stopped with it (the engines it never
+    // reached are "cancelled" too): said as one, so a screen shows a cancel, not failures.
+    if report.cancelled {
+        return ToolError::cancelled().with_details(details);
+    }
     match bad.as_slice() {
         [r] => one(r).with_details(details),
         _ => {

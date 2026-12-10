@@ -39,12 +39,12 @@ The installer can also be run on its own, and installs only what you need:
 ```
 craft-anything-cli engines list                          every engine and profile, with download and disk sizes
 craft-anything-cli engines install --profile essential   objdump, rizin, yara
-craft-anything-cli engines install --profile android     jadx, apktool, vineflower, adb (asks about Google's terms)
+craft-anything-cli engines install --profile android     java, jadx, apktool, vineflower, adb (asks about Google's terms)
 craft-anything-cli engines install --engine tshark,gdb
 craft-anything-cli engines install --all
 ```
 
-Profiles: `essential` (objdump, rizin, yara), `deep` (Ghidra and its Java), `android` (jadx, apktool, vineflower, adb),
+Profiles: `essential` (objdump, rizin, yara), `deep` (Ghidra and its Java), `android` (Java, jadx, apktool, vineflower, adb),
 `firmware` (unblob's extractors; Binwalk and unblob themselves ship in the folder), `network` (tshark, mitmdump),
 `debug` (gdb), `all`. Progress is on stderr, the result as JSON on stdout. A downloaded file is checked against its
 pinned SHA-256 before anything is unpacked; a download that breaks off is retried, continued where it stopped when the

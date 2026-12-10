@@ -566,6 +566,9 @@ fn a_merge_install_replaces_only_its_folders() {
     assert_eq!(only(&report).status, Status::Installed, "{report:?}");
     assert_eq!(std::fs::read(dir.join("own-program.exe")).unwrap(), b"mine", "the program beside it stays");
     assert!(!dir.join("bin/old-extractor.exe").exists(), "its own folder is replaced whole");
+    let kept: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".kept-")).collect();
+    assert!(kept.is_empty(), "the package's own folders are replaced, not kept aside: {kept:?}");
     assert_eq!(std::fs::read(dir.join("bin/extractor.exe")).unwrap(), b"new");
     assert!(dir.join(MARKER).is_file());
 }
@@ -617,7 +620,7 @@ fn sel(profile: &str) -> Selection {
 #[test]
 fn profiles_expand_to_their_engines_without_repeats() {
     assert_eq!(expand(&sel("essential")).unwrap(), ["objdump", "rizin", "yara"]);
-    assert_eq!(expand(&sel("android")).unwrap(), ["jadx", "apktool", "vineflower", "adb"]);
+    assert_eq!(expand(&sel("android")).unwrap(), ["java", "jadx", "apktool", "vineflower", "adb"]);
     assert_eq!(expand(&sel("network")).unwrap(), ["tshark", "mitmdump"]);
     assert_eq!(expand(&sel("debug")).unwrap(), ["gdb"]);
     assert_eq!(expand(&sel("firmware")).unwrap(), ["unblob"]);
@@ -627,7 +630,7 @@ fn profiles_expand_to_their_engines_without_repeats() {
     let ids = expand(&mixed).unwrap();
     assert_eq!(ids.iter().filter(|i| **i == "yara").count(), 1);
     assert_eq!(ids.iter().filter(|i| **i == "adb").count(), 1);
-    assert_eq!(ids.len(), 7, "essential (3) and android (4) share nothing: {ids:?}");
+    assert_eq!(ids.len(), 8, "essential (3) and android (5) share nothing: {ids:?}");
     // Left out of what the rest names, and only a real engine can be.
     let without = Selection { skip: vec!["ADB".into()], ..sel("android") };
     assert!(!expand(&without).unwrap().contains(&"adb"));
@@ -678,7 +681,7 @@ fn the_catalog_has_sizes_for_every_engine_and_profile() {
     }
     let android = c.profiles.iter().find(|p| p.id == "android").unwrap();
     assert!(android.terms.iter().any(|t| t.url == "https://developer.android.com/studio/terms"));
-    assert_eq!(android.engines, ["jadx", "apktool", "vineflower", "adb"]);
+    assert_eq!(android.engines, ["java", "jadx", "apktool", "vineflower", "adb"]);
     let all = c.profiles.iter().find(|p| p.id == "all").unwrap();
     assert!(all.download_bytes >= c.profiles.iter().filter(|p| p.id != "all").map(|p| p.download_bytes).max().unwrap_or(0));
 

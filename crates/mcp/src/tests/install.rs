@@ -292,6 +292,26 @@ fn engines_install_needs_the_persons_yes_and_never_passes_accept_terms_for_engin
 }
 
 #[test]
+fn the_question_names_the_folder_or_the_vendor_installer_and_nothing_is_asked_when_there_is_nothing_to_install() {
+    // An engine: the folder it goes into is named.
+    let fake = Arc::new(Fake::default());
+    let out = play(ServerOptions::default(), &fake, vec![initialize(true), install_call(2, json!({"engine": "yara"})), Step::Answer("decline"), answered(2)]);
+    let asked = questions(&out);
+    assert!(asked.len() == 1 && asked[0].contains("engines"), "{asked:?}");
+    // A game engine's vendor installer: what runs is named, not an engine folder.
+    let fake = Arc::new(Fake::default());
+    let out = play(ServerOptions::default(), &fake, vec![initialize(true), install_call(2, json!({"engine": "unity"})), Step::Answer("decline"), answered(2)]);
+    let asked = questions(&out);
+    assert!(asked.len() == 1 && asked[0].contains("Unity Hub installer") && asked[0].contains("open it"), "{asked:?}");
+    assert!(fake.calls().is_empty());
+    // A selection that names nothing installable: no question, the tool says why.
+    let fake = Arc::new(Fake::default());
+    let out = play(ServerOptions::default(), &fake, vec![initialize(true), install_call(2, json!({"engine": "nope"})), answered(2)]);
+    assert!(questions(&out).is_empty());
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[test]
 fn install_progress_reaches_the_client_under_its_token() {
     let fake = Arc::new(Fake::default());
     let out = play(ServerOptions::default(), &fake, vec![initialize(true), install_call(2, json!({"engine": "yara"})), Step::Answer("accept"), answered(2)]);

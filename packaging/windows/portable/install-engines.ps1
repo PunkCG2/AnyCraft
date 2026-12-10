@@ -23,7 +23,7 @@
 
   The same installer is available on its own, by profile:
     craft-anything-cli engines install --profile essential    (objdump, rizin, yara)
-    craft-anything-cli engines install --profile android      (jadx, apktool, vineflower, adb)
+    craft-anything-cli engines install --profile android      (java, jadx, apktool, vineflower, adb)
     craft-anything-cli engines list                           (every engine and profile, with sizes)
 
 .EXAMPLE

@@ -166,6 +166,59 @@ fn progressive_toolsets() {
     assert!(!names.contains(&"enable_toolset".to_string()));
 }
 
+/// One server process for the project at `dir` (like the app starting `craft-anything-cli mcp
+/// --project <dir>` for a question): runs `lines`, returns the replies.
+fn run_in_project(dir: &std::path::Path, deep: bool, lines: &[Value]) -> Vec<Value> {
+    use craft_anything_engine::project::{Project, Purpose};
+    let project = if dir.join("project.toml").is_file() { Project::open(dir).unwrap() } else { Project::create(dir, "t", Purpose::default()).unwrap() };
+    let mut session = craft_anything_engine::testing::session();
+    session.settings.deep_mode = deep;
+    session.open_project(project).unwrap();
+    let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let buf = Buf::default();
+    serve(Arc::new(Engine::new(session)), ServerOptions::default(), std::io::Cursor::new(input.into_bytes()), Box::new(buf.clone())).unwrap();
+    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+fn enable_native() -> Value {
+    req(1, "tools/call", json!({"name": "enable_toolset", "arguments": {"toolset": "native"}}))
+}
+
+fn first_list(out: &[Value]) -> Vec<String> {
+    tool_names(&response(out, 9))
+}
+
+/// A client that starts a new server per question (`claude -p --resume`) must still see the tools
+/// the earlier question enabled: its deferred tools are gone otherwise.
+#[test]
+fn a_new_server_for_the_same_project_lists_the_toolsets_enabled_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("a.cany");
+    let list = req(9, "tools/list", json!({}));
+    let fresh = first_list(&run_in_project(&project, true, std::slice::from_ref(&list)));
+    assert!(!fresh.contains(&"native_cursor_show".to_string()));
+    run_in_project(&project, true, &[enable_native()]);
+    let next = first_list(&run_in_project(&project, true, std::slice::from_ref(&list)));
+    assert!(next.contains(&"native_cursor_show".to_string()), "second server lists the native tools");
+    // A different project starts from the Essentials.
+    let other = first_list(&run_in_project(&dir.path().join("b.cany"), true, std::slice::from_ref(&list)));
+    assert!(!other.contains(&"native_cursor_show".to_string()));
+}
+
+#[test]
+fn remembered_toolsets_stay_hidden_in_clean_room_when_clean_room_refuses_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("a.cany");
+    run_in_project(&project, true, &[enable_native()]);
+    let list = req(9, "tools/list", json!({}));
+    let deep = first_list(&run_in_project(&project, true, std::slice::from_ref(&list)));
+    let clean = first_list(&run_in_project(&project, false, std::slice::from_ref(&list)));
+    let restricted: Vec<_> =
+        deep.iter().filter(|n| !craft_anything_engine::clean_room::allows(n) && !n.starts_with("enable_") && *n != "list_toolsets").collect();
+    assert!(!restricted.is_empty(), "native tools Clean room refuses exist");
+    assert!(restricted.iter().all(|n| !clean.contains(n)), "{clean:?}");
+}
+
 #[test]
 fn tool_call_success_and_error_shapes() {
     let out = run(&[

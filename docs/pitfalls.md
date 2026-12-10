@@ -1616,3 +1616,14 @@ with the original capture before changing the content check; do not use the rebu
 declaration to decide that translation was requested. Missing original-language evidence stays
 unknown and keeps content comparison. Saved language choices, check-cache keys and the check
 itself must use the same workspace snapshot.
+
+**A new MCP server per question forgot the toolsets the last one enabled.** The app starts a new
+`claude -p --resume` process, with a new `craft-anything-cli mcp --project <investigation>.cany`
+server, for every question in an investigation. The first question called `enable_toolset` and used
+131 tools; the second server listed only the Essentials, so Claude Code reported "131 deferred
+tools are no longer available (MCP server disconnected)" and the assistant gave up. The server had
+not crashed: its enabled set lived only in memory. With `--project`, the server now writes the
+enabled toolsets to `mcp-toolsets.json` in the project folder and reads them at startup, so every
+server for the same project lists the same tools from its first `tools/list`; Clean room still
+hides what it refuses. Any state a resumed agent conversation depends on must live in the project,
+not in a server process. Test two servers in a row on one project, and a different project.

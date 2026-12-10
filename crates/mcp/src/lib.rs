@@ -78,6 +78,14 @@ pub struct ServerOptions {
     pub budget_for_client: bool,
 }
 
+/// Where a project keeps the toolsets enabled over MCP (project root, next to `project.toml`).
+const ENABLED_TOOLSETS_FILE: &str = "mcp-toolsets.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EnabledToolsets {
+    enabled: Vec<String>,
+}
+
 /// Tools that change the machine without an effect that says so.
 const ACTS_ON_MACHINE: [&str; 3] = ["plugins_add", "engines_install", "native_cutter_command_run"];
 
@@ -269,8 +277,40 @@ impl Server {
             listing: Mutex::new(None),
             installer: Arc::new(EngineInstaller),
         };
+        server.restore_enabled();
         server.sync_listing();
         server
+    }
+
+    /// The file in the open project that keeps the toolsets enabled over MCP.
+    fn enabled_file(&self) -> Option<std::path::PathBuf> {
+        self.engine.session().project_root().map(|root| root.join(ENABLED_TOOLSETS_FILE))
+    }
+
+    /// Take the toolsets an earlier server enabled for this project, so a new process for the same
+    /// investigation lists the same tools from its first `tools/list` (a client that starts one
+    /// server per question otherwise sees the tools it used vanish). Unknown ids are skipped.
+    fn restore_enabled(&self) {
+        let Some(path) = self.enabled_file() else { return };
+        let Some(ids) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<EnabledToolsets>(&t).ok()) else { return };
+        let mut enabled = self.enabled.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in ids.enabled {
+            if let Some(set) = self.engine.registry().toolset(&id) {
+                enabled.insert(set);
+            }
+        }
+    }
+
+    /// Write the enabled toolsets into the project (if one is open). Best effort: a failure only
+    /// means the next server starts from the Essentials again.
+    fn persist_enabled(&self) {
+        let Some(path) = self.enabled_file() else { return };
+        let enabled: Vec<String> = self.enabled.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|t| t.id().to_string()).collect();
+        let Ok(text) = serde_json::to_string_pretty(&EnabledToolsets { enabled }) else { return };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     /// Tell the client when the tool list it holds is out of date: Deep mode, Clean room or an
@@ -606,6 +646,7 @@ impl Server {
         }
         let added = self.enabled.lock().unwrap_or_else(PoisonError::into_inner).insert(set);
         if added {
+            self.persist_enabled();
             self.sync_listing();
         }
         added
@@ -683,6 +724,9 @@ impl Server {
                 self.enabled.lock().unwrap_or_else(PoisonError::into_inner).insert(s);
                 added.push(s.id());
             }
+        }
+        if !added.is_empty() {
+            self.persist_enabled();
         }
         // Also covers a change that did not come from here (Deep mode) since the last call.
         self.sync_listing();

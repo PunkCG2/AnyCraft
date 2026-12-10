@@ -325,6 +325,26 @@ fn installable_in(env: &Env) -> Vec<&'static str> {
     ids
 }
 
+/// Engines that run on Java, and so can't run where there is none.
+const RUN_ON_JAVA: &[&str] = &["jadx", "apktool", "vineflower"];
+
+/// What an install of `selection` into `store` installs: [`expand`], with the Java runtime first
+/// when an engine that runs on Java is named and no Java is set (`java_home`) or found (the store,
+/// PATH, the usual install folders). Ask a person about this list, not about [`expand`]'s.
+pub fn expand_with_needs(selection: &Selection, store: &Path, java_home: Option<&Path>) -> Result<Vec<&'static str>, ToolError> {
+    let env = Env::production();
+    let ids = expand_in(&env, selection)?;
+    Ok(with_java(ids, installable_in(&env).contains(&"java"), || java_home.is_some() || crate::locate("java", &crate::Unset, store).is_some()))
+}
+
+/// `ids` with Java put first when one of them runs on it and `has_java` says there is none.
+fn with_java(mut ids: Vec<&'static str>, java_installable: bool, has_java: impl FnOnce() -> bool) -> Vec<&'static str> {
+    if java_installable && !ids.contains(&"java") && ids.iter().any(|id| RUN_ON_JAVA.contains(id)) && !has_java() {
+        ids.insert(0, "java");
+    }
+    ids
+}
+
 /// The engines a selection names, once each, in install order. An unknown engine or profile is a
 /// `BadInput` error naming what exists.
 pub fn expand(selection: &Selection) -> Result<Vec<&'static str>, ToolError> {
@@ -451,7 +471,10 @@ pub fn install(selection: &Selection, options: &Options, progress: &dyn Fn(&Prog
 
 pub(crate) fn install_in(env: &Env, selection: &Selection, options: &Options, progress: &dyn Fn(&Progress)) -> Result<InstallReport, ToolError> {
     let started = Instant::now();
-    let ids = expand_in(env, selection)?;
+    let java_installable = installable_in(env).contains(&"java");
+    let ids = with_java(expand_in(env, selection)?, java_installable, || {
+        options.java_home.is_some() || crate::locate("java", &crate::Unset, &options.store).is_some()
+    });
     let explicit: HashSet<String> = selection.engines.iter().map(|e| e.trim().to_ascii_lowercase()).collect();
     let root = options.store.join(WORK_DIR);
     std::fs::create_dir_all(&options.store).map_err(|e| ToolError::io(options.store.display(), e))?;

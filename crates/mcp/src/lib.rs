@@ -864,7 +864,13 @@ impl Server {
             skip: Vec::new(),
         };
         // A selection that can't be read goes to the tool, which says why.
-        let (ids, terms) = match (installer::expand(&selection), installer::terms_needed(&selection)) {
+        // What will be installed, Java included where an engine needs it and none is here, so the
+        // question names everything that is downloaded.
+        let (store, java_home) = {
+            let settings = &self.engine.session().settings;
+            (settings.engine_store_dir(), settings.engines.ghidra.java_home.clone())
+        };
+        let (ids, terms) = match (installer::expand_with_needs(&selection, &store, java_home.as_deref()), installer::terms_needed(&selection)) {
             (Ok(ids), Ok(terms)) => (ids, terms),
             _ => (Vec::new(), Vec::new()),
         };
@@ -878,7 +884,6 @@ impl Server {
             accept(&mut args, false);
             return self.installer.install(&self.engine, args, opts(Consent::Granted));
         }
-        let store = self.engine.session().settings.engine_store_dir();
         let catalog = installer::catalog(&store);
         let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
         // Reinstalled with `force` too, so named in the question as well.

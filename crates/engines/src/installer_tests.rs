@@ -618,6 +618,15 @@ fn sel(profile: &str) -> Selection {
 }
 
 #[test]
+fn an_engine_that_runs_on_java_brings_java_only_where_there_is_none() {
+    assert_eq!(with_java(vec!["jadx"], true, || false), ["java", "jadx"]);
+    assert_eq!(with_java(vec!["jadx"], true, || true), ["jadx"], "a Java that is there is used");
+    assert_eq!(with_java(vec!["yara"], true, || false), ["yara"]);
+    assert_eq!(with_java(vec!["java", "jadx"], true, || false), ["java", "jadx"], "not twice");
+    assert_eq!(with_java(vec!["jadx"], false, || false), ["jadx"], "not where Java can't be installed");
+}
+
+#[test]
 fn profiles_expand_to_their_engines_without_repeats() {
     assert_eq!(expand(&sel("essential")).unwrap(), ["objdump", "rizin", "yara"]);
     assert_eq!(expand(&sel("android")).unwrap(), ["java", "jadx", "apktool", "vineflower", "adb"]);

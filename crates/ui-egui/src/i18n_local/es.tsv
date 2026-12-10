@@ -80,3 +80,5 @@ Android platform tools (adb)	Herramientas de plataforma de Android (adb)
 Android Software Development Kit License Agreement	Acuerdo de licencia del kit de desarrollo de software de Android
 Not started: the install was cancelled.	No se inició: se canceló la instalación.
 The install was cancelled; nothing was changed.	Se canceló la instalación; no se cambió nada.
+Everything selected is already installed.	Todo lo elegido ya está instalado.
+If no Java is found, the Java runtime is installed with it.	Si no se encuentra Java, se instala también el entorno de ejecución de Java.

@@ -746,12 +746,17 @@ pub fn panel(app: &mut CraftApp, ui: &mut Ui, place: Place) -> bool {
     ui.add_space(theme::space::SM);
 
     let download = catalog.to_download(&selection);
-    if !selection.is_empty() {
+    // Everything picked is installed already: nothing for Install to do (Reinstall is per engine).
+    let all_there = !selection.is_empty() && selection.iter().all(|id| catalog.engine(id).is_some_and(|e| e.installed));
+    if all_there {
+        caption(ui, tr("Everything selected is already installed."));
+    } else if !selection.is_empty() {
         caption(ui, trf("Engines selected: {n} · about {download} to download", &[("n", &selection.len().to_string()), ("download", &size_words(download))]));
     }
     ui.horizontal_wrapped(|ui| {
         let label = if download > 0 { trf("Install ({download})", &[("download", &size_words(download))]) } else { tr("Install") };
-        let button = ui.add(widgets::Button::new(widgets::ButtonKind::Primary, &label).icon(Some("download")).enabled(!running && !selection.is_empty()));
+        let button =
+            ui.add(widgets::Button::new(widgets::ButtonKind::Primary, &label).icon(Some("download")).enabled(!running && !selection.is_empty() && !all_there));
         widgets::named(button.clone(), "Install");
         if button.clicked() {
             app.install_engines(selection.clone(), false);
@@ -803,6 +808,9 @@ fn progress_view(app: &mut CraftApp, ui: &mut Ui, catalog: &CatalogView) {
         // The Install button the keyboard was on is disabled now: focus goes to what can be pressed.
         if std::mem::take(&mut app.engine_install.focus_cancel) {
             cancel.request_focus();
+            // Started from further down (an engine in Settings): the progress comes into view
+            // where it is drawn, instead of the page moving under the pointer unseen.
+            cancel.scroll_to_me(Some(egui::Align::Center));
         }
         if cancel.clicked() {
             app.cancel_engine_install();
@@ -927,6 +935,13 @@ pub fn settings_panel(app: &mut CraftApp, ui: &mut Ui) {
             facts.extend(e.licence.as_ref().map(|l| trf("Licence: {licence}", &[("licence", l)])));
             facts.push(trf("Download {download} · {disk} on disk", &[("download", &size_words(e.download_bytes)), ("disk", &size_words(e.installed_bytes))]));
             ui.add(egui::Label::new(RichText::new(facts.join(" · ")).color(t.text_faint).size(theme::CAPTION)).wrap());
+            // The installer brings Java along for an engine that runs on it when none is found.
+            if !e.installed && matches!(e.id.as_str(), "jadx" | "apktool" | "vineflower") && catalog.engine("java").is_some_and(|j| !j.installed) {
+                ui.add(
+                    egui::Label::new(RichText::new(tr("If no Java is found, the Java runtime is installed with it.")).color(t.text_faint).size(theme::CAPTION))
+                        .wrap(),
+                );
+            }
             let needs_terms = e.terms.is_some() && !app.engine_install.accepted;
             if let Some(terms) = &e.terms {
                 let mut yes = app.engine_install.accepted;
@@ -1248,6 +1263,19 @@ mod tests {
         h.get_by_label("Continue").click();
         h.run_steps(3);
         assert_eq!(h.state().state.first_run, crate::state::FirstRunStep::Done);
+    }
+
+    #[test]
+    fn install_is_off_when_everything_selected_is_already_installed() {
+        let mut app = app_with_catalog();
+        let mut c = catalog_json();
+        c["engines"][0]["installed"] = json!(true);
+        app.engine_catalog_loaded(Ok(c));
+        app.engine_install.picked = ["essential".to_string()].into_iter().collect();
+        let mut h = engines_step(app);
+        h.run_steps(3);
+        h.get_by_label("Everything selected is already installed.");
+        assert!(h.get_by_label("Install").accesskit_node().is_disabled());
     }
 
     #[test]

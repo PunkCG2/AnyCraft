@@ -115,7 +115,7 @@ impl CatalogView {
 
     /// An engine's name for people (its id when the catalog doesn't know it).
     pub fn name_of(&self, id: &str) -> String {
-        self.engine(id).map_or_else(|| craft_anything_engines::engine(id).map_or_else(|| id.to_string(), |e| e.name.to_string()), |e| e.name.clone())
+        tr(&self.engine(id).map_or_else(|| craft_anything_engines::engine(id).map_or_else(|| id.to_string(), |e| e.name.to_string()), |e| e.name.clone()))
     }
 
     /// The engines of the picked profiles, once each, in the order the installer wants them.
@@ -294,12 +294,45 @@ pub struct InstallFlow {
     pub offer: Option<Offer>,
     /// Said to assistive technology, and shown, when the state changes.
     pub announcement: String,
+    /// After an install, the person asked to pick more engines: the selection shows again.
+    pub choosing: bool,
+    /// An install just started: Cancel takes the keyboard focus the Install button had.
+    focus_cancel: bool,
+    /// The catalog was asked for again while an earlier ask was still running.
+    reload_again: bool,
     seeded: bool,
 }
 
 impl InstallFlow {
     pub fn running(&self) -> bool {
         self.run.is_some()
+    }
+
+    /// An install has ended and its results stand in for the question "install what?".
+    pub fn showing_results(&self) -> bool {
+        self.last.is_some() && !self.running() && !self.choosing
+    }
+
+    /// "Skip for now" is for before an install starts, and after one was cancelled.
+    pub fn skip_allowed(&self) -> bool {
+        !self.running() && self.last.as_ref().is_none_or(|l| l.cancelled)
+    }
+
+    /// An install ended: what is now installed is installed in the list too, until it is read again.
+    fn mark_installed(&mut self, outcome: &Outcome) {
+        let Some(catalog) = self.catalog.as_mut() else { return };
+        for e in &mut catalog.engines {
+            if outcome.row(&e.id).is_some_and(|r| r.status.ready()) {
+                e.installed = true;
+            }
+        }
+        let engines = catalog.engines.clone();
+        for p in catalog.profiles.iter_mut().filter(|p| !p.engines.is_empty()) {
+            if p.engines.iter().all(|id| engines.iter().find(|e| &e.id == id).is_some_and(|e| e.installed)) {
+                p.installed = true;
+                p.to_download_bytes = 0;
+            }
+        }
     }
 
     /// The engines a tick of the profile boxes asks for.
@@ -317,6 +350,19 @@ fn current_step(app: &CraftApp) -> Option<(Option<f32>, String, Option<InstallSt
     Some((p.fraction, p.message, step))
 }
 
+/// An install's progress line (`jadx (2/5): downloading jadx.zip: 3 of 40 MB`) in the app's
+/// language: the engine and the phase are translated; the file and sizes after them are kept.
+pub fn progress_words(message: &str) -> String {
+    let Some(step) = parse_install_progress(message) else { return tr(message) };
+    let detail = message.split_once("): ").map(|(_, rest)| rest.trim_start_matches(step.verb.as_str()).trim()).unwrap_or_default();
+    let name = craft_anything_engines::engine(&step.engine).map_or_else(|| step.engine.clone(), |e| tr(e.name));
+    let head = trf(
+        "{engine} ({n}/{count}): {phase}",
+        &[("engine", &name), ("n", &(step.index + 1).to_string()), ("count", &step.count.to_string()), ("phase", &phase_words(&step.verb))],
+    );
+    if detail.is_empty() { head } else { format!("{head} {detail}") }
+}
+
 fn phase_words(verb: &str) -> String {
     match verb {
         "downloading" => tr("Downloading"),
@@ -330,7 +376,12 @@ fn phase_words(verb: &str) -> String {
 impl CraftApp {
     /// Ask what can be installed (the `engines_profiles_list` tool, on a worker).
     pub fn load_engine_catalog(&mut self) {
-        if self.engine_install.loading || self.headless {
+        if self.headless {
+            return;
+        }
+        // An ask that is still running read the folder before this change: ask again after it.
+        if self.engine_install.loading {
+            self.engine_install.reload_again = true;
             return;
         }
         self.engine_install.loading = true;
@@ -358,6 +409,9 @@ impl CraftApp {
             }
             Err(e) => flow.catalog_error = Some(e),
         }
+        if std::mem::take(&mut self.engine_install.reload_again) {
+            self.load_engine_catalog();
+        }
     }
 
     /// Install these engines (the `engines_install` tool, on a worker). An engine with terms is
@@ -371,6 +425,7 @@ impl CraftApp {
         let (skipped, go): (Vec<String>, Vec<String>) = engines.into_iter().partition(|id| !accepted && gated(id));
         self.engine_install.skipped = skipped;
         self.engine_install.last = None;
+        self.engine_install.choosing = false;
         if go.is_empty() {
             self.engine_install.announcement = tr("Nothing was installed: accept the terms first.");
             return;
@@ -384,6 +439,7 @@ impl CraftApp {
         });
         self.engine_install.announcement = tr("Installing engines…");
         self.engine_install.run = Some(Run { job, engines: go });
+        self.engine_install.focus_cancel = true;
     }
 
     /// Stop the install that is running. What was finished stays; an engine in the middle leaves
@@ -432,6 +488,7 @@ impl CraftApp {
         let failed = outcome.error.is_some() || outcome.cancelled || outcome.problems() > 0;
         self.engine_install.announcement = said.clone();
         self.engine_install.last = Some(outcome.clone());
+        self.engine_install.mark_installed(&outcome);
         // What the rest of the app shows about engines is looked at again.
         self.refresh_game_engines();
         if self.ghidra.job.is_none() {
@@ -594,6 +651,30 @@ pub fn panel(app: &mut CraftApp, ui: &mut Ui, place: Place) -> bool {
         ui.add_space(theme::space::MD);
     }
 
+    // The first run, after an install: what happened, not the question again.
+    if place == Place::FirstRun && app.engine_install.showing_results() {
+        announce(ui, &app.engine_install.announcement.clone());
+        results_view(app, ui, &catalog);
+        ui.add_space(theme::space::SM);
+        for p in catalog.profiles.iter().filter(|p| p.installed && !p.engines.is_empty()) {
+            let title = if p.id == ALL_PROFILE { tr("All") } else { tr(&p.title) };
+            ui.horizontal_wrapped(|ui| {
+                icons::show(ui, "check", theme::icon::SM, t.success);
+                ui.label(RichText::new(format!("{title}: {}", tr("Installed"))).color(t.text_dim).size(theme::SMALL));
+            });
+        }
+        let more = catalog.profiles.iter().any(|p| !p.installed && !p.engines.is_empty());
+        ui.horizontal_wrapped(|ui| {
+            if more && widgets::secondary(ui, Some("download"), "Choose more engines").clicked() {
+                app.engine_install.choosing = true;
+            }
+            if app.engine_install.skip_allowed() && widgets::secondary(ui, None, "Skip for now").clicked() {
+                skip = true;
+            }
+        });
+        return skip;
+    }
+
     // The profiles.
     let before = app.engine_install.picked.clone();
     ui.add_enabled_ui(!running, |ui| {
@@ -655,7 +736,7 @@ pub fn panel(app: &mut CraftApp, ui: &mut Ui, place: Place) -> bool {
         if button.clicked() {
             app.install_engines(selection.clone(), false);
         }
-        if place == Place::FirstRun && widgets::secondary(ui, None, "Skip for now").clicked() {
+        if place == Place::FirstRun && app.engine_install.skip_allowed() && widgets::secondary(ui, None, "Skip for now").clicked() {
             skip = true;
         }
     });
@@ -698,7 +779,12 @@ fn progress_view(app: &mut CraftApp, ui: &mut Ui, catalog: &CatalogView) {
             });
         }
         ui.add_space(theme::space::SM);
-        if widgets::secondary(ui, Some("x"), "Cancel").clicked() {
+        let cancel = widgets::secondary(ui, Some("x"), "Cancel");
+        // The Install button the keyboard was on is disabled now: focus goes to what can be pressed.
+        if std::mem::take(&mut app.engine_install.focus_cancel) {
+            cancel.request_focus();
+        }
+        if cancel.clicked() {
             app.cancel_engine_install();
         }
     });
@@ -715,7 +801,7 @@ fn terms_block(app: &mut CraftApp, ui: &mut Ui, catalog: &CatalogView, selection
                 selection.iter().filter(|id| catalog.engine(id).and_then(|e| e.terms.as_ref()) == Some(&terms)).map(|id| catalog.name_of(id)).collect();
             ui.add(
                 egui::Label::new(
-                    RichText::new(trf("{engines} is used under {terms}.", &[("engines", &who.join(", ")), ("terms", &terms.name)]))
+                    RichText::new(trf("{engines} is used under {terms}.", &[("engines", &who.join(", ")), ("terms", &tr(&terms.name))]))
                         .color(t.text)
                         .size(theme::SMALL),
                 )
@@ -727,7 +813,7 @@ fn terms_block(app: &mut CraftApp, ui: &mut Ui, catalog: &CatalogView, selection
             ui.label(RichText::new(&terms.url).color(t.text_faint).size(theme::CAPTION));
             let mut yes = app.engine_install.accepted;
             ui.add_enabled_ui(!running, |ui| {
-                if widgets::toggle(ui, &mut yes, &trf("I have read and accept {terms}", &[("terms", &terms.name)])).changed() {
+                if widgets::toggle(ui, &mut yes, &trf("I have read and accept {terms}", &[("terms", &tr(&terms.name))])).changed() {
                     app.engine_install.accepted = yes;
                 }
             });
@@ -772,7 +858,7 @@ fn results_view(app: &mut CraftApp, ui: &mut Ui, catalog: &CatalogView) {
             }
         });
         if let Some(m) = row.message.as_ref().filter(|_| !row.status.ready()) {
-            ui.add(egui::Label::new(RichText::new(m).color(t.text_faint).size(theme::CAPTION)).wrap());
+            ui.add(egui::Label::new(RichText::new(tr(m)).color(t.text_faint).size(theme::CAPTION)).wrap());
         }
     }
     // Engines the request left out before it started.
@@ -810,7 +896,7 @@ pub fn settings_panel(app: &mut CraftApp, ui: &mut Ui) {
         widgets::panel(&t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&e.name).font(theme::semibold(theme::SMALL)));
+                ui.label(RichText::new(tr(&e.name)).font(theme::semibold(theme::SMALL)));
                 if e.installed {
                     widgets::pill(ui, "Installed", t.on_accent, t.accent);
                 }
@@ -825,7 +911,7 @@ pub fn settings_panel(app: &mut CraftApp, ui: &mut Ui) {
             if let Some(terms) = &e.terms {
                 let mut yes = app.engine_install.accepted;
                 ui.add_enabled_ui(!running, |ui| {
-                    if widgets::toggle(ui, &mut yes, &trf("I have read and accept {terms}", &[("terms", &terms.name)])).changed() {
+                    if widgets::toggle(ui, &mut yes, &trf("I have read and accept {terms}", &[("terms", &tr(&terms.name))])).changed() {
                         app.engine_install.accepted = yes;
                     }
                 });
@@ -836,7 +922,7 @@ pub fn settings_panel(app: &mut CraftApp, ui: &mut Ui) {
             let label = if e.installed { "Reinstall" } else { "Install" };
             ui.add_enabled_ui(!running && !needs_terms, |ui| {
                 let r = widgets::secondary(ui, Some("download"), label);
-                let r = widgets::named(r, &trf(if e.installed { "Reinstall {engine}" } else { "Install {engine}" }, &[("engine", &e.name)]));
+                let r = widgets::named(r, &trf(if e.installed { "Reinstall {engine}" } else { "Install {engine}" }, &[("engine", &tr(&e.name))]));
                 if r.clicked() {
                     install = Some((e.id.clone(), e.installed));
                 }
@@ -1098,6 +1184,113 @@ mod tests {
         h.get_by_label("I have read and accept Android SDK terms").click();
         h.run_steps(3);
         assert!(!h.get_by_label("Install now").accesskit_node().is_disabled());
+    }
+
+    fn engines_step(app: CraftApp) -> Harness<'static, CraftApp> {
+        let mut app = app;
+        app.state.first_run = crate::state::FirstRunStep::Engines;
+        let mut ready = false;
+        Harness::builder().with_size(egui::vec2(900.0, 900.0)).build_ui_state(
+            move |ui, app: &mut CraftApp| {
+                if !ready {
+                    CraftApp::setup_context(ui.ctx());
+                    ready = true;
+                    return;
+                }
+                crate::first_run::show(app, ui);
+            },
+            app,
+        )
+    }
+
+    fn running(app: &mut CraftApp) {
+        app.engine_install.run = Some(Run { job: u64::MAX, engines: vec!["java".into()] });
+        app.engine_install.focus_cancel = true;
+    }
+
+    #[test]
+    fn continue_waits_while_an_install_from_this_step_runs() {
+        let mut app = app_with_catalog();
+        running(&mut app);
+        let mut h = engines_step(app);
+        h.run_steps(3);
+        assert!(h.get_by_label("Continue").accesskit_node().is_disabled());
+        assert!(h.query_by_label("Skip for now").is_none(), "Skip is for before an install starts");
+        h.get_by_label("Cancel");
+        // Keyboard focus is on something that can be pressed, never on the disabled button.
+        assert!(!h.get_by_label("Continue").accesskit_node().is_focused());
+        assert!(h.get_by_label("Cancel").accesskit_node().is_focused(), "the install's Cancel takes the focus");
+        // The install ends, with a failure: Continue works again.
+        h.state_mut().engine_install.run = None;
+        h.state_mut().finish_install(Outcome { rows: vec![Row { engine: "java".into(), status: RowStatus::Failed, message: None }], ..Outcome::default() });
+        h.run_steps(3);
+        assert!(!h.get_by_label("Continue").accesskit_node().is_disabled());
+        h.get_by_label("Continue").click();
+        h.run_steps(3);
+        assert_eq!(h.state().state.first_run, crate::state::FirstRunStep::Done);
+    }
+
+    #[test]
+    fn a_cancelled_install_can_be_skipped_but_a_finished_one_shows_results() {
+        let mut app = app_with_catalog();
+        app.finish_install(Outcome { cancelled: true, error: Some("cancelled".into()), ..Outcome::default() });
+        let mut h = engines_step(app);
+        h.run_steps(3);
+        h.get_by_label("Skip for now");
+        assert!(!h.get_by_label("Continue").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn after_an_install_the_step_shows_results_not_the_question_also_after_back() {
+        let mut app = app_with_catalog();
+        running(&mut app);
+        app.engine_install.run = None;
+        app.finish_install(Outcome {
+            rows: vec![
+                Row { engine: "java".into(), status: RowStatus::Installed, message: None },
+                Row { engine: "jadx".into(), status: RowStatus::Failed, message: Some("The download broke off.".into()) },
+            ],
+            ..Outcome::default()
+        });
+        let mut h = engines_step(app);
+        h.run_steps(3);
+        assert!(h.query_by_label("Add engines now?").is_none() && h.query_by_label("Install").is_none(), "the question is not asked again");
+        h.get_by_label("Here is what happened");
+        h.get_by_label_contains("Java runtime: Installed");
+        h.get_by_label("Retry jadx");
+        assert!(h.query_by_label("Skip for now").is_none(), "an install ran, so there is nothing to skip");
+        // The profile whose engines are all installed shows as installed.
+        h.get_by_label("Essentials: Installed");
+        assert!(!h.get_by_label("Continue").accesskit_node().is_disabled());
+        // Back and forward again: the results stand.
+        h.state_mut().state.first_run = crate::state::FirstRunStep::Purpose;
+        h.run_steps(3);
+        h.state_mut().state.first_run = crate::state::FirstRunStep::Engines;
+        h.run_steps(3);
+        h.get_by_label("Here is what happened");
+        h.get_by_label("Retry jadx");
+        // The person can still ask for more.
+        h.get_by_label("Choose more engines").click();
+        h.run_steps(3);
+        h.get_by_label("Add engines now?");
+    }
+
+    #[test]
+    fn a_catalog_asked_for_during_an_earlier_ask_is_asked_again() {
+        let mut app = app_with_catalog();
+        app.headless = false;
+        app.engine_install.loading = true;
+        app.load_engine_catalog();
+        assert!(app.engine_install.reload_again, "an install ended while the list was being read: it is read again");
+        app.headless = true;
+    }
+
+    #[test]
+    fn progress_lines_keep_the_file_and_sizes() {
+        let line = craft_anything_engine::tools::setup_tools::install_progress_message("jadx", 1, 5, "downloading", "jadx.zip: 3 of 40 MB");
+        let words = progress_words(&line);
+        assert!(words.contains("(2/5)") && words.contains("jadx.zip: 3 of 40 MB"), "{words}");
+        assert_eq!(progress_words("Looking for engines"), "Looking for engines");
     }
 
     #[test]

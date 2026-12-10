@@ -1121,7 +1121,7 @@ fn jobs(app: &mut CraftApp, ui: &mut Ui) {
                         let p = j.progress();
                         ui.add(crate::widgets::ProgressBar::new(p.as_ref().and_then(|p| p.fraction)).size(Vec2::new(160.0, 8.0)).color(t.accent));
                         if let Some(p) = p {
-                            ui.label(RichText::new(p.message).color(t.text_dim).size(theme::CAPTION));
+                            ui.label(RichText::new(crate::engine_install::progress_words(&p.message)).color(t.text_dim).size(theme::CAPTION));
                         }
                         if icons::button(ui, "x", theme::ControlSize::Small, false, "Cancel").clicked() {
                             cancel = Some(j.id);

@@ -212,6 +212,14 @@ mod tests {
             let parsed = parse(lang.source);
             assert_eq!(parsed.len(), keys.len());
             assert!(keys.len() > 500, "{}: incomplete catalog", lang.code);
+            // Departure from AGENTS.md rule 16, on this fork only: Spanish strings for the engine-install
+            // screens live in `es/engine-install.tsv` until they go to storytold/craft-i18n with every
+            // other language. Only that file may carry keys the other catalogs lack.
+            if lang.code == "es" {
+                for key in parse(include_str!("i18n/es/engine-install.tsv")).keys() {
+                    keys.remove(key);
+                }
+            }
             catalogs.push(keys);
         }
         assert!(catalogs.len() >= 2);

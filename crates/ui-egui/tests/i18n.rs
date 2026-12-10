@@ -3,7 +3,7 @@
 use craft_anything_engine::{Mode, Session, Settings};
 use craft_anything_ui_egui::{CraftApp, demo, i18n};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use std::path::Path;
 
 fn harness(mut settings: Settings, dir: &Path) -> Harness<'static, CraftApp> {
@@ -146,6 +146,7 @@ fn chinese_startup_language_menu_and_saved_selection() {
     assert_eq!(i18n::language(), "en");
     assert_eq!(i18n::tr("Settings"), "Settings");
     builder_replacement_notices(temp.path());
+    engine_install_screens_are_in_spanish();
 }
 
 /// Run alongside the other locale checks in this test, never concurrently with them.
@@ -255,5 +256,74 @@ fn builder_replacement_notices(dir: &Path) {
             assert_eq!(h.state().state.toasts.last(), Some(&(notice(saved, used), false)), "{code}: Just ask");
         }
     }
+    i18n::set_language("en");
+}
+
+/// The Engines step of the first run and the install panel speak the app's language (here
+/// Spanish): profile titles and summaries, statuses, buttons and the adb terms block.
+fn engine_install_screens_are_in_spanish() {
+    use craft_anything_ui_egui::engine_install::{CatalogView, Outcome, Row, RowStatus, Run};
+    use craft_anything_ui_egui::state::FirstRunStep;
+    let adb_terms = "Android Software Development Kit License Agreement";
+    let catalog = serde_json::json!({
+        "engines": [
+            {"id": "java", "name": "Java runtime", "needed_for": "Runs Ghidra, JADX and Apktool", "installed": false, "version": "21", "licence": "GPL-2.0", "download_bytes": 200_000_000u64, "installed_bytes": 400_000_000u64, "terms": null},
+            {"id": "adb", "name": "Android platform tools (adb)", "needed_for": "Android devices: apps, logs, screenshots", "installed": false, "version": "35", "licence": "Apache-2.0", "download_bytes": 8_000_000u64, "installed_bytes": 20_000_000u64,
+             "terms": {"id": "android-sdk", "name": adb_terms, "url": "https://developer.android.com/studio/terms"}}
+        ],
+        "profiles": [
+            {"id": "essential", "title": "Essentials", "summary": "A second disassembler, Rizin, and YARA rule scanning.", "engines": ["java"], "installed_bytes": 400_000_000u64, "to_download_bytes": 200_000_000u64, "installed": false},
+            {"id": "android", "title": "Android apps", "summary": "Decompile and decode Android apps, and talk to a phone.", "engines": ["adb"], "installed_bytes": 20_000_000u64, "to_download_bytes": 8_000_000u64, "installed": false}
+        ]
+    });
+    let mut app = demo::app(demo::engine(Mode::Beginner, true));
+    app.state.first_run = FirstRunStep::Engines;
+    app.engine_install.catalog = CatalogView::from_json(&catalog);
+    app.engine_install.picked.insert("android".into());
+    i18n::set_language("es");
+    let mut ready = false;
+    let mut h = Harness::builder().with_size(egui::vec2(900.0, 1100.0)).build_ui_state(
+        move |ui, app: &mut CraftApp| {
+            if !ready {
+                CraftApp::setup_context(ui.ctx());
+                ready = true;
+                return;
+            }
+            craft_anything_ui_egui::first_run::show(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    for label in ["¿Agregar motores ahora?", "Esenciales", "Apps de Android", "Omitir por ahora", "Continuar", "Leer los términos"] {
+        h.get_by_label(label);
+    }
+    h.get_by_label_contains("Un segundo desensamblador");
+    assert_eq!(h.query_all_by_label_contains("Descarga de").count(), 2, "each profile says what it downloads");
+    h.get_by_label_contains("se usa bajo Acuerdo de licencia del kit de desarrollo de software de Android");
+    h.get_by_label("He leído y acepto Acuerdo de licencia del kit de desarrollo de software de Android");
+    assert!(h.query_by_label("Install").is_none() && h.query_by_label("Skip for now").is_none());
+
+    // Running: the progress and Cancel in Spanish, and Continue waits.
+    h.state_mut().engine_install.run = Some(Run { job: u64::MAX, engines: vec!["java".into(), "adb".into()] });
+    h.run_steps(3);
+    h.get_by_label("Cancelar");
+    assert!(h.query_all_by_label_contains("Esperando").count() >= 1, "the engines are shown waiting");
+    assert!(h.get_by_label("Continuar").accesskit_node().is_disabled());
+
+    // Done: the results, in Spanish.
+    h.state_mut().engine_install.run = None;
+    h.state_mut().engine_install.last = Some(Outcome {
+        rows: vec![
+            Row { engine: "java".into(), status: RowStatus::Installed, message: None },
+            Row { engine: "adb".into(), status: RowStatus::Failed, message: None },
+        ],
+        ..Outcome::default()
+    });
+    h.run_steps(3);
+    h.get_by_label("Esto fue lo que pasó");
+    h.get_by_label_contains("Entorno de ejecución de Java: Instalado");
+    h.get_by_label_contains("Falló");
+    h.get_by_label("Reintentar Herramientas de plataforma de Android (adb)");
+    assert!(!h.get_by_label("Continuar").accesskit_node().is_disabled());
     i18n::set_language("en");
 }

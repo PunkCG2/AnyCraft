@@ -69,9 +69,14 @@ fn show_footer(app: &mut CraftApp, ui: &mut Ui, footer: egui::Rect, step: FirstR
             app.state.first_run = prev;
         }
         let mut next_ui = ui.new_child(egui::UiBuilder::new().id_salt("first-run-next").max_rect(row).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        let next_button = widgets::primary(&mut next_ui, "Continue");
+        // While an install started on the Engines step runs, Continue waits for it to end.
+        let busy = step == FirstRunStep::Engines && app.engine_install.running();
+        let next_button = widgets::primary_icon(&mut next_ui, None, "Continue", !busy);
+        if busy && next_button.has_focus() {
+            next_button.surrender_focus();
+        }
         progress_right = next_button.rect.left() - theme::space::SM;
-        if next_button.clicked() {
+        if !busy && next_button.clicked() {
             app.state.first_run = next;
         }
     }
@@ -254,11 +259,19 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     widgets::pill(ui, "Engines", t.text_dim, t.raised);
     ui.add_space(theme::space::MD);
-    header(
-        ui,
-        "Add engines now?",
-        "Engines are the programs Craft Anything uses for deeper looks: Ghidra, Android and network tools and more. Looking at a file's structure needs none of them. Add them now or later in Settings → Engines.",
-    );
+    if app.engine_install.showing_results() {
+        header(
+            ui,
+            "Here is what happened",
+            "Press Continue when you are ready. Anything that didn't work can be tried again, or added later in Settings → Engines.",
+        );
+    } else {
+        header(
+            ui,
+            "Add engines now?",
+            "Engines are the programs Craft Anything uses for deeper looks: Ghidra, Android and network tools and more. Looking at a file's structure needs none of them. Add them now or later in Settings → Engines.",
+        );
+    }
     ui.set_width(ui.available_width());
     let mut left_align = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).layout(egui::Layout::top_down(egui::Align::Min)));
     let skip = crate::engine_install::panel(app, &mut left_align, crate::engine_install::Place::FirstRun);

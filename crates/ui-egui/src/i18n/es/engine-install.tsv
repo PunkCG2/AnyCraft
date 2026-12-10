@@ -1,0 +1,81 @@
+# es: instalación de motores desde la app (primer arranque, Configuración → Motores y el aviso al faltar un motor).
+# Se agrega en este fork a petición expresa; las mismas cadenas deben ir a storytold/craft-i18n antes de cualquier PR al proyecto original.
+Install	Instalar
+Install ({download})	Instalar ({download})
+Install now	Instalar ahora
+Install {engine}	Instalar {engine}
+Install {engine}?	¿Instalar {engine}?
+Reinstall	Reinstalar
+Reinstall {engine}	Reinstalar {engine}
+Retry	Reintentar
+Retry {engine}	Reintentar {engine}
+Skip for now	Omitir por ahora
+All	Todo
+Finished	Terminado
+In progress	En curso
+Already installed	Ya instalado
+Skipped: terms not accepted	Omitido: no se aceptaron los términos
+Can't be installed on this computer	No se puede instalar en esta computadora
+Needs something else first	Necesita otra cosa antes
+Failed	Falló
+Cancelled	Cancelado
+Downloading	Descargando
+Checking the download	Comprobando la descarga
+Unpacking	Descomprimiendo
+Testing it	Probándolo
+Working	Trabajando
+Looking at what can be installed	Revisando qué se puede instalar
+Looking at what can be installed…	Revisando qué se puede instalar…
+The list of engines couldn't be read.	No se pudo leer la lista de motores.
+Nothing was installed: accept the terms first.	No se instaló nada: primero acepta los términos.
+Installing engines	Instalando motores
+Installing engines…	Instalando motores…
+Cancelling…	Cancelando…
+Installation cancelled. What was finished stays installed.	Instalación cancelada. Lo que ya se terminó queda instalado.
+The installation didn't finish: {why}	La instalación no terminó: {why}
+Some engines weren't installed: {names}. You can try them again.	Algunos motores no se instalaron: {names}. Puedes intentarlo de nuevo.
+Engines installed: {n}.	Motores instalados: {n}.
+Engines with terms were skipped until you accept them.	Los motores con términos se omitieron hasta que los aceptes.
+Download {download} · {disk} on disk	Descarga de {download} · {disk} en disco
+Engines selected: {n} · about {download} to download	Motores elegidos: {n} · unos {download} por descargar
+{engine}: {phase}	{engine}: {phase}
+{engine} ({n}/{count}): {phase}	{engine} ({n}/{count}): {phase}
+{engines} is used under {terms}.	{engines} se usa bajo {terms}.
+Read the terms	Leer los términos
+I have read and accept {terms}	He leído y acepto {terms}
+Without this, it is skipped and everything else is still installed.	Sin esto se omite, y todo lo demás se instala igual.
+Install engines	Instalar motores
+Craft Anything can download the engines it uses into its own folder. Each download is checked against its publisher's checksum first.	Craft Anything puede descargar los motores que usa en su propia carpeta. Cada descarga se comprueba antes con la suma de verificación de su editor.
+Engines one by one	Motores uno por uno
+Licence: {licence}	Licencia: {licence}
+already downloaded	ya descargado
+licence in its folder	licencia en su carpeta
+This uses {engine} ({size}, {licence}). Install now?	Esto usa {engine} ({size}, {licence}). ¿Instalar ahora?
+This uses {engine}. Install now?	Esto usa {engine}. ¿Instalar ahora?
+Add engines now?	¿Agregar motores ahora?
+Engines are the programs Craft Anything uses for deeper looks: Ghidra, Android and network tools and more. Looking at a file's structure needs none of them. Add them now or later in Settings → Engines.	Los motores son los programas que Craft Anything usa para mirar más a fondo: Ghidra, herramientas de Android y de red, y más. Ver la estructura de un archivo no necesita ninguno. Agrégalos ahora o después en Configuración → Motores.
+Here is what happened	Esto fue lo que pasó
+Press Continue when you are ready. Anything that didn't work can be tried again, or added later in Settings → Engines.	Pulsa Continuar cuando quieras. Lo que no funcionó se puede reintentar o agregar después en Configuración → Motores.
+Choose more engines	Elegir más motores
+Programs (Deep mode)	Programas (modo Deep)
+A second disassembler, Rizin, and YARA rule scanning.	Un segundo desensamblador, Rizin, y análisis con reglas YARA.
+Ghidra's decompiler for Deep mode, with the Java it runs on.	El decompilador de Ghidra para el modo Deep, con el Java en el que corre.
+Decompile and decode Android apps, and talk to a phone.	Decompila y decodifica apps de Android, y habla con un teléfono.
+Firmware	Firmware
+The extractors unblob calls to unpack firmware images.	Los extractores que unblob usa para abrir imágenes de firmware.
+Read packet captures and record an app's traffic.	Lee capturas de paquetes y graba el tráfico de una app.
+Debugging	Depuración
+GDB for native programs.	GDB para programas nativos.
+Deep mode: richer decompiled code	Modo Deep: código decompilado más completo
+Android devices: apps, logs, screenshots	Dispositivos Android: apps, registros, capturas de pantalla
+Decompiling Android apps to Java (needs Java)	Decompilar apps de Android a Java (necesita Java)
+Decoding Android resources (needs Java)	Decodificar recursos de Android (necesita Java)
+Studying websites in a live browser	Estudiar sitios web en un navegador en vivo
+Runs Ghidra, JADX and Apktool	Ejecuta Ghidra, JADX y Apktool
+Disassembly (a second opinion)	Desensamblado (una segunda opinión)
+Decompiling Java classes and JARs (needs Java)	Decompilar clases y JAR de Java (necesita Java)
+a Chromium-based browser	un navegador basado en Chromium
+Android platform tools (adb)	Herramientas de plataforma de Android (adb)
+Android Software Development Kit License Agreement	Acuerdo de licencia del kit de desarrollo de software de Android
+Not started: the install was cancelled.	No se inició: se canceló la instalación.
+The install was cancelled; nothing was changed.	Se canceló la instalación; no se cambió nada.

@@ -149,6 +149,10 @@ fn first_run_limits_step_sets_the_settings_defaults() {
     h.get_by_label("No limit");
     h.get_by_label("Continue").click();
     h.run_steps(3);
+    // Purpose, then the Engines step (nothing is installed from here), then the last step.
+    h.get_by_label("Continue").click();
+    h.run_steps(3);
+    assert_eq!(h.state().state.first_run, FirstRunStep::Engines);
     h.get_by_label("Continue").click();
     h.run_steps(3);
     h.get_by_label("Let's go").click();

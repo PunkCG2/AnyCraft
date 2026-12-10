@@ -66,9 +66,38 @@ function Test-Wanted([string] $Id) {
   return ($SkipIds -notcontains $Id)
 }
 
+# Every download is pinned by SHA-256, so other copies of the same file are safe to use: a URL is
+# tried twice with a timeout, then its mirrors. Savannah's own address redirects to a random
+# mirror, and some of those stop answering, so its files also come from two fixed mirrors.
+function Get-Candidates([string] $Url) {
+  $list = @($Url)
+  if ($Url -like 'https://download.savannah.gnu.org/releases/*') {
+    $rest = $Url.Substring('https://download.savannah.gnu.org/releases/'.Length)
+    $list += "https://download-mirror.savannah.gnu.org/releases/$rest"
+    $list += "https://mirror.csclub.uwaterloo.ca/nongnu/$rest"
+  }
+  return $list
+}
+
+function Save-WithRetry([string] $Url, [string] $Dest) {
+  $last = $null
+  foreach ($u in (Get-Candidates $Url)) {
+    for ($try = 1; $try -le 2; $try++) {
+      try {
+        Invoke-WebRequest -Uri $u -OutFile $Dest -UseBasicParsing -TimeoutSec 300
+        return $u
+      } catch {
+        $last = $_
+        Write-Host "    ($u failed, attempt ${try}: $($_.Exception.Message))"
+      }
+    }
+  }
+  throw $last
+}
+
 function Get-Pinned([string] $Url, [string] $Sha256, [string] $Dest) {
   Write-Host "    download $Url"
-  Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing
+  $null = Save-WithRetry $Url $Dest
   $got = (Get-FileHash -Algorithm SHA256 $Dest).Hash.ToLowerInvariant()
   if ($got -ne $Sha256.ToLowerInvariant()) { Remove-Item $Dest -Force; throw "SHA-256 mismatch for $Url (expected $Sha256, got $got)" }
 }

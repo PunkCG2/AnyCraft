@@ -16,10 +16,39 @@ $lic = Join-Path $OutDir 'licenses'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('unblob-extractors-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $bin, $lic, $work | Out-Null
 
+# Every download is pinned by SHA-256, so other copies of the same file are safe to use: a URL is
+# tried twice with a timeout, then its mirrors. Savannah's own address redirects to a random
+# mirror, and some of those stop answering, so its files also come from two fixed mirrors.
+function Get-Candidates([string] $Url) {
+  $list = @($Url)
+  if ($Url -like 'https://download.savannah.gnu.org/releases/*') {
+    $rest = $Url.Substring('https://download.savannah.gnu.org/releases/'.Length)
+    $list += "https://download-mirror.savannah.gnu.org/releases/$rest"
+    $list += "https://mirror.csclub.uwaterloo.ca/nongnu/$rest"
+  }
+  return $list
+}
+
+function Save-WithRetry([string] $Url, [string] $Dest) {
+  $last = $null
+  foreach ($u in (Get-Candidates $Url)) {
+    for ($try = 1; $try -le 2; $try++) {
+      try {
+        Invoke-WebRequest -Uri $u -OutFile $Dest -UseBasicParsing -TimeoutSec 300
+        return $u
+      } catch {
+        $last = $_
+        Write-Host "    ($u failed, attempt ${try}: $($_.Exception.Message))"
+      }
+    }
+  }
+  throw $last
+}
+
 function Get-Verified([string]$Url, [string]$Sha256, [string]$Name) {
     $dst = Join-Path $work $Name
     Write-Host "GET $Url"
-    Invoke-WebRequest -Uri $Url -OutFile $dst -UseBasicParsing
+    $null = Save-WithRetry $Url $dst
     $got = (Get-FileHash -Algorithm SHA256 $dst).Hash.ToLower()
     if ($got -ne $Sha256.ToLower()) { throw "SHA-256 mismatch for $Name`n expected $Sha256`n got      $got" }
     return $dst

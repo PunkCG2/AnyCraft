@@ -103,8 +103,9 @@ fn assert_no_leftovers(store: &Path) {
 fn a_download_that_doesnt_match_its_hash_is_refused_and_nothing_is_installed() {
     let tls = Tls::new();
     let zip = yara_zip(&[]);
+    let size = zip.len() as u64;
     let server = Server::start(Some(tls.server.clone()), move |_| http(&zip));
-    let recipes = yara_recipe(artifact(&[format!("{}/yara.zip", server.url)], &"0".repeat(64), 10), |_| {});
+    let recipes = yara_recipe(artifact(&[format!("{}/yara.zip", server.url)], &"0".repeat(64), size), |_| {});
     let store = tempfile::tempdir().unwrap();
     let report = run(&env(&tls, recipes), store.path(), |o| o, &["yara"]);
     let r = only(&report);
@@ -239,6 +240,57 @@ fn a_server_that_ignores_the_range_request_gets_the_file_from_the_start() {
     let store = tempfile::tempdir().unwrap();
     let report = run(&env(&tls, recipes), store.path(), |o| o, &["yara"]);
     assert_eq!(only(&report).status, Status::Installed, "{report:?}");
+}
+
+#[test]
+fn a_whole_partial_download_is_checked_instead_of_fetched_again() {
+    let tls = Tls::new();
+    let zip = yara_zip(&[]);
+    let server = Server::start(Some(tls.server.clone()), {
+        let zip = zip.clone();
+        move |_| http(&zip)
+    });
+    let recipes = yara_recipe(artifact(&[format!("{}/yara.zip", server.url)], &sha(&zip), zip.len() as u64), |_| {});
+    let store = tempfile::tempdir().unwrap();
+    // Cancelled while it was being checked: every byte is already there.
+    let dl = store.path().join(WORK_DIR).join("dl");
+    std::fs::create_dir_all(&dl).unwrap();
+    std::fs::write(dl.join(format!("{}.part", sha(&zip))), &zip).unwrap();
+    let report = run(&env(&tls, recipes), store.path(), |o| o, &["yara"]);
+    assert_eq!(only(&report).status, Status::Installed, "{report:?}");
+    assert_eq!(server.seen.load(Ordering::SeqCst), 0, "nothing was downloaded again");
+}
+
+#[test]
+fn a_second_install_into_the_same_store_is_refused_while_one_runs() {
+    let store = tempfile::tempdir().unwrap();
+    let held = lock_store(store.path()).unwrap();
+    assert!(lock_store(store.path()).is_err(), "the second one is refused");
+    drop(held);
+    assert!(lock_store(store.path()).is_ok(), "free again once the first ends");
+}
+
+#[test]
+fn a_folder_craft_anything_did_not_install_is_kept_not_deleted() {
+    let tls = Tls::new();
+    let zip = yara_zip(&[]);
+    let server = Server::start(Some(tls.server.clone()), {
+        let zip = zip.clone();
+        move |_| http(&zip)
+    });
+    let recipes = yara_recipe(artifact(&[format!("{}/yara.zip", server.url)], &sha(&zip), zip.len() as u64), |_| {});
+    let store = tempfile::tempdir().unwrap();
+    // The store points at a folder the person uses, which already has a `yara` folder of theirs.
+    std::fs::create_dir_all(store.path().join("yara")).unwrap();
+    std::fs::write(store.path().join("yara").join("notes.txt"), b"mine").unwrap();
+    assert_eq!(only(&run(&env(&tls, recipes), store.path(), |o| o, &["yara"])).status, Status::Installed);
+    let kept: Vec<_> = std::fs::read_dir(store.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().join("notes.txt").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(kept.len() == 1 && kept[0] != "yara", "their folder is kept beside the engine: {kept:?}");
 }
 
 #[test]
@@ -571,11 +623,15 @@ fn profiles_expand_to_their_engines_without_repeats() {
     assert_eq!(expand(&sel("firmware")).unwrap(), ["unblob"]);
     assert_eq!(expand(&sel("deep")).unwrap(), expand(&sel("programs")).unwrap());
     assert!(expand(&sel("deep")).unwrap().contains(&"ghidra"));
-    let mixed = Selection { engines: vec!["yara".into(), "ADB".into()], profiles: vec!["essential".into(), "android".into()], all: false };
+    let mixed = Selection { engines: vec!["yara".into(), "ADB".into()], profiles: vec!["essential".into(), "android".into()], all: false, skip: Vec::new() };
     let ids = expand(&mixed).unwrap();
     assert_eq!(ids.iter().filter(|i| **i == "yara").count(), 1);
     assert_eq!(ids.iter().filter(|i| **i == "adb").count(), 1);
     assert_eq!(ids.len(), 7, "essential (3) and android (4) share nothing: {ids:?}");
+    // Left out of what the rest names, and only a real engine can be.
+    let without = Selection { skip: vec!["ADB".into()], ..sel("android") };
+    assert!(!expand(&without).unwrap().contains(&"adb"));
+    assert!(expand(&Selection { skip: vec!["nope".into()], ..sel("android") }).is_err());
 }
 
 #[test]
@@ -634,10 +690,22 @@ fn the_catalog_has_sizes_for_every_engine_and_profile() {
     let c = catalog(store.path());
     assert!(c.engines.iter().any(|e| e.id == "apktool" && !e.installed));
 
-    // With the marker it is counted as installed and drops out of what is left to download.
+    // With the marker and its files it is counted as installed and drops out of what is left to
+    // download.
     let recipe = Env::production().recipe("apktool").unwrap();
     let plan = Plan::new(apktool, recipe).unwrap();
     std::fs::write(store.path().join("apktool").join(MARKER), plan.pin_id(recipe)).unwrap();
+    let files: Vec<&str> = recipe.check.files.iter().copied().chain(recipe.licences.iter().map(|l| l.to)).collect();
+    if let Some(first) = files.first() {
+        // A file of the install gone: not this install any more.
+        let c = catalog(store.path());
+        assert!(c.engines.iter().any(|e| e.id == "apktool" && !e.installed), "{first} is missing");
+    }
+    for f in files {
+        let path = store.path().join("apktool").join(f);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
     let c = catalog(store.path());
     assert!(c.engines.iter().any(|e| e.id == "apktool" && e.installed));
     let android = c.profiles.iter().find(|p| p.id == "android").unwrap();

@@ -36,6 +36,9 @@ pub struct InstallArgs {
     /// Every engine that can be installed on this computer.
     #[arg(long)]
     pub all: bool,
+    /// Leave these engines out of the profiles or --all (repeatable, or comma separated).
+    #[arg(long, value_delimiter = ',')]
+    pub skip: Vec<String>,
     /// You have read and accept the terms of engines that have some (adb: Google's Android SDK
     /// terms, https://developer.android.com/studio/terms). Without it, adb is only installed when
     /// you answer yes at the terminal.
@@ -84,15 +87,20 @@ fn install(a: &InstallArgs, f: Format) -> u8 {
     if a.all {
         profiles.push("all".into());
     }
-    let selection = Selection { engines: a.engine.clone(), profiles, all: false };
+    let selection = Selection { engines: a.engine.clone(), profiles, all: false, skip: a.skip.clone() };
     let ids = match installer::expand(&selection) {
         Ok(ids) => ids,
         Err(e) => return fail(&e, f),
     };
     let (store, settings) = store_and_settings();
     let catalog = installer::catalog(&store);
-    // Terms are asked about, never assumed: a flag, or a yes typed at a terminal.
-    let accepted = a.accept_terms || (terms_pending(&catalog, &ids) && ask_terms(&catalog, &ids));
+    // Terms are asked about, never assumed: a flag, or a yes typed at a terminal. A coding agent
+    // the app started (`AGENT_ENV`) can't accept them for the person with the flag.
+    let agent = std::env::var_os(craft_anything_engine::AGENT_ENV).is_some();
+    if agent && a.accept_terms {
+        eprintln!("--accept-terms is ignored when an agent runs this: the person accepts the terms themselves.");
+    }
+    let accepted = (a.accept_terms && !agent) || (terms_pending(&catalog, &ids, a.force) && ask_terms(&catalog, &ids, a.force));
     let options = options_for(store, &settings, accepted, a.force);
     let printer = LinePrinter::new();
     eprintln!("Installing into {}", options.store.display());
@@ -104,6 +112,17 @@ fn install(a: &InstallArgs, f: Format) -> u8 {
         }
     };
     printer.finish();
+    // The Ghidra just set up is the one to use: a folder saved in Settings that selects another
+    // copy would still win discovery (as `engines_install` does for the app and agents).
+    if let Some(path) = report.get("ghidra").filter(|r| r.status.is_ready()).and_then(|r| r.located.clone()) {
+        let mut settings = settings;
+        if settings.ghidra_folder_selects_other(&path) {
+            settings.engines.ghidra.install_dir = None;
+            if let Err(e) = settings.save() {
+                eprintln!("Ghidra is installed, but the Ghidra folder in Settings could not be cleared: {}", e.for_people());
+            }
+        }
+    }
     summary(&report);
     emit(&serde_json::to_value(&report).unwrap_or(Value::Null), f);
     if crate::INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -132,8 +151,9 @@ fn summary(report: &installer::InstallReport) {
 
 // ---- terms and questions ---------------------------------------------------------------------------
 
-fn terms_pending(catalog: &Catalog, ids: &[&str]) -> bool {
-    ids.iter().any(|id| catalog.engines.iter().any(|e| e.id == *id && e.terms.is_some() && !e.installed))
+/// Whether an engine about to be installed (again, with `force`) has terms to accept.
+fn terms_pending(catalog: &Catalog, ids: &[&str], force: bool) -> bool {
+    ids.iter().any(|id| catalog.engines.iter().any(|e| e.id == *id && e.terms.is_some() && (force || !e.installed)))
 }
 
 /// A person at a terminal answers; anyone else (a script, a pipe) never accepts for them.
@@ -151,12 +171,12 @@ fn ask_line(question: &str) -> Option<String> {
 }
 
 /// Show the terms of the engines about to be installed and ask for an explicit yes.
-fn ask_terms(catalog: &Catalog, ids: &[&str]) -> bool {
+fn ask_terms(catalog: &Catalog, ids: &[&str], force: bool) -> bool {
     if !interactive() {
         return false;
     }
     let mut asked = false;
-    for e in catalog.engines.iter().filter(|e| ids.contains(&e.id.as_str()) && !e.installed) {
+    for e in catalog.engines.iter().filter(|e| ids.contains(&e.id.as_str()) && (force || !e.installed)) {
         let Some(t) = e.terms else { continue };
         eprintln!();
         eprintln!("{} is used under the {}:", e.name, t.name);

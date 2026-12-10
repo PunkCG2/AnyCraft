@@ -63,10 +63,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Root 'CraftAnythingData\en
 $install = @('engines', 'install')
 if ($OnlyIds.Count -gt 0) {
   $install += @('--engine', (($OnlyIds | Where-Object { $SkipIds -notcontains $_ }) -join ','))
-} elseif ($SkipIds.Count -gt 0) {
-  $install += @('--engine', (($AllIds | Where-Object { $SkipIds -notcontains $_ }) -join ','))
 } else {
+  # Engines this computer can't take (no recipe for it, or a prerequisite missing) are skipped,
+  # not failed, as they are with --all alone.
   $install += '--all'
+  if ($SkipIds.Count -gt 0) { $install += @('--skip', ($SkipIds -join ',')) }
 }
 if ($AcceptAndroidSdkTerms) { $install += '--accept-terms' }
 if ($Force) { $install += '--force' }

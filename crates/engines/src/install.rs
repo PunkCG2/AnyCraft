@@ -23,8 +23,6 @@ use std::time::Duration;
 use crate::table::Install;
 pub use crate::table::{ArchiveFormat, Pin};
 
-/// Largest archive we will download (protects memory and disk).
-pub const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest single file we will extract from an archive.
 pub const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest uncompressed tar we will unpack (tars are decompressed in memory, then walked).
@@ -595,7 +593,9 @@ pub(crate) fn safe_components(name: &str) -> Result<Vec<String>, &'static str> {
         match c {
             "" | "." => {}
             ".." => return Err("path climbs out of the folder"),
-            c if c.len() == 2 && c.ends_with(':') => return Err("drive-letter path"),
+            // `C:x` would replace the folder it is joined to (a drive-relative path on Windows),
+            // and `name:stream` writes an alternate data stream: no member name needs a colon.
+            c if c.contains(':') => return Err("drive-letter path or stream name"),
             c => out.push(c.to_string()),
         }
     }
@@ -945,6 +945,10 @@ mod tests {
     fn safe_components_rejects_traversal() {
         assert!(safe_components("../etc/passwd").is_err());
         assert!(safe_components("/abs").is_err());
+        // Drive-relative (`C:x` replaces the base when pushed) and stream names.
+        assert!(safe_components("C:evil.dll").is_err());
+        assert!(safe_components("a/D:x/y").is_err());
+        assert!(safe_components("bin/tool.exe:stream").is_err());
         assert!(safe_components("a/b/c").unwrap().len() == 3);
         assert!(safe_components("./a").unwrap() == vec!["a".to_string()]);
     }

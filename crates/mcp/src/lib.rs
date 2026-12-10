@@ -80,6 +80,8 @@ pub struct ServerOptions {
 
 /// Where a project keeps the toolsets enabled over MCP (project root, next to `project.toml`).
 const ENABLED_TOOLSETS_FILE: &str = "mcp-toolsets.json";
+/// The most of that file that is read.
+const ENABLED_TOOLSETS_MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct EnabledToolsets {
@@ -292,7 +294,13 @@ impl Server {
     /// server per question otherwise sees the tools it used vanish). Unknown ids are skipped.
     fn restore_enabled(&self) {
         let Some(path) = self.enabled_file() else { return };
-        let Some(ids) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<EnabledToolsets>(&t).ok()) else { return };
+        // A project from elsewhere may carry any file here: a list of ids is a few hundred bytes.
+        let Some(ids) = craft_anything_platform::fs::read_file_capped(&path, ENABLED_TOOLSETS_MAX_BYTES)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<EnabledToolsets>(&bytes).ok())
+        else {
+            return;
+        };
         let mut enabled = self.enabled.lock().unwrap_or_else(PoisonError::into_inner);
         for id in ids.enabled {
             if let Some(set) = self.engine.registry().toolset(&id) {
@@ -307,10 +315,8 @@ impl Server {
         let Some(path) = self.enabled_file() else { return };
         let enabled: Vec<String> = self.enabled.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|t| t.id().to_string()).collect();
         let Ok(text) = serde_json::to_string_pretty(&EnabledToolsets { enabled }) else { return };
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        // Atomic with a temporary name of its own: two servers on one project don't collide.
+        let _ = craft_anything_platform::fs::write_atomic(&path, text.as_bytes());
     }
 
     /// Tell the client when the tool list it holds is out of date: Deep mode, Clean room or an
@@ -855,6 +861,7 @@ impl Server {
             engines: strings("engine").into_iter().chain(strings("engines")).collect(),
             profiles: strings("profile"),
             all: args.get("all").and_then(Value::as_bool).unwrap_or(false),
+            skip: Vec::new(),
         };
         // A selection that can't be read goes to the tool, which says why.
         let (ids, terms) = match (installer::expand(&selection), installer::terms_needed(&selection)) {
@@ -873,9 +880,28 @@ impl Server {
         }
         let store = self.engine.session().settings.engine_store_dir();
         let catalog = installer::catalog(&store);
-        let infos: Vec<&installer::EngineInfo> = ids.iter().filter_map(|id| catalog.engines.iter().find(|i| i.id == *id)).filter(|i| !i.installed).collect();
-        let what = if infos.is_empty() { "the engines you asked for".to_string() } else { infos.iter().map(|i| engine_text(i)).collect::<Vec<_>>().join(", ") };
-        let question = format!("Download and install {what} into Craft Anything's engine folder?{}", terms_text(terms.iter().map(|(_, t)| *t)));
+        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        // Reinstalled with `force` too, so named in the question as well.
+        let infos: Vec<&installer::EngineInfo> =
+            ids.iter().filter_map(|id| catalog.engines.iter().find(|i| i.id == *id)).filter(|i| force || !i.installed).collect();
+        // The game engines have their own setups, which the installer doesn't list: name what runs.
+        let game = match selection.engines.as_slice() {
+            [one] if selection.profiles.is_empty() && !selection.all => match one.trim().to_ascii_lowercase().as_str() {
+                "godot" => Some("Godot"),
+                "unity" => Some("the Unity Hub installer, which is then opened for you"),
+                "unreal" => Some("the Epic Games Launcher installer, which is then opened for you"),
+                _ => None,
+            },
+            _ => None,
+        };
+        let what = match game {
+            Some(g) => g.to_string(),
+            None if infos.is_empty() => "the engines you asked for".to_string(),
+            None => infos.iter().map(|i| engine_text(i)).collect::<Vec<_>>().join(", "),
+        };
+        // The folder is named: an agent can change it in the settings, and what is there under an
+        // engine's name is replaced.
+        let question = format!("Download and install {what} into {}?{}", store.display(), terms_text(terms.iter().map(|(_, t)| *t)));
         let refused = |why: &str| {
             ToolError::new(ErrorCode::ConsentRequired, why.to_string()).with_remediation(
                 "Ask the person to install it themselves: `craft-anything-cli engines install --engine <id>` (add --accept-terms once they have read the terms), or in the Craft Anything app under Settings, Engines.",

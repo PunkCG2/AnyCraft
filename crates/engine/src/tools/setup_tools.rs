@@ -3,7 +3,7 @@
 //! docs/tool-ids.md.
 
 use crate::settings::Settings;
-use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
+use crate::tool::{Caller, Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_engines::game::{self, Builder};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use schemars::JsonSchema;
@@ -556,7 +556,13 @@ fn engines_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolErr
 }
 
 fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: InstallParams = parse_params(params)?;
+    let mut p: InstallParams = parse_params(params)?;
+    // Terms are the person's to accept. The MCP server sets `accept_terms` from the person's own
+    // answer to its question; the app's AI (and a CLI a coding agent runs) has no such answer, so
+    // its `accept_terms` is not taken as theirs.
+    if ctx.caller == Caller::Agent {
+        p.accept_terms = false;
+    }
     let id = p.engine.as_deref().map(|e| e.trim().to_ascii_lowercase());
     // The game engines have their own setups; everything else goes through the installer.
     if let Some(id) = id.as_deref().filter(|id| matches!(*id, "godot" | "unity" | "unreal"))
@@ -577,8 +583,12 @@ fn mb(n: u64) -> u64 {
 /// Engines, profiles or all, by [`craft_anything_engines::installer`], reporting progress.
 fn install_engines(ctx: &mut Ctx<'_>, p: InstallParams) -> Result<ToolOutput, ToolError> {
     use craft_anything_engines::installer::{self, Options, Phase, Progress, Selection};
-    let selection =
-        Selection { engines: p.engine.iter().cloned().chain(p.engines.iter().cloned()).collect(), profiles: p.profile.iter().cloned().collect(), all: p.all };
+    let selection = Selection {
+        engines: p.engine.iter().cloned().chain(p.engines.iter().cloned()).collect(),
+        profiles: p.profile.iter().cloned().collect(),
+        all: p.all,
+        skip: Vec::new(),
+    };
     let store = ctx.session.settings.engine_store_dir();
     let c = ctx.cancel.clone();
     let mut options = Options::new(store.clone()).accept_terms(p.accept_terms).force(p.force);
@@ -624,6 +634,13 @@ fn install_engines(ctx: &mut Ctx<'_>, p: InstallParams) -> Result<ToolOutput, To
         return Err(install_failure(&report, results));
     }
     let mut out = json!({"ok": true, "results": results, "seconds": report.seconds, "engine_store": store.display().to_string()});
+    // Left out of a profile: said, not passed off as installed (each result says why).
+    if !report.skipped.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("skipped".into(), json!(report.skipped));
+        obj.insert("note".into(), json!(format!("Not installed: {}. Each one's result says why.", report.skipped.join(", "))));
+    }
     // One engine: where it ended up, as `engines_install` always said (the app selects it).
     if let [only] = report.results.as_slice()
         && let Some(obj) = out.as_object_mut()

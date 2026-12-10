@@ -46,6 +46,10 @@ pub const MAX_DOWNLOAD_BYTES: u64 = 1 << 30;
 const ATTEMPTS_PER_URL: u32 = 2;
 /// Where downloads and stages live, inside the engine store.
 const WORK_DIR: &str = ".install";
+/// The lock file one install holds in the store (beside `.install`, which is cleared).
+const LOCK_FILE: &str = ".install.lock";
+/// The most a download without a pinned size (a licence text) may be.
+const MAX_UNSIZED_BYTES: u64 = 16 << 20;
 
 /// Every engine that can be installed somewhere, in the order `all` installs them: Java and Ghidra
 /// first (the Android decompilers run on that Java), then the rest.
@@ -61,6 +65,8 @@ pub struct Selection {
     pub engines: Vec<String>,
     pub profiles: Vec<String>,
     pub all: bool,
+    /// Engines left out of what the rest names (`all` but these).
+    pub skip: Vec<String>,
 }
 
 impl Selection {
@@ -199,6 +205,9 @@ pub struct InstallReport {
     /// Everything asked for is installed or was already (no failure, no refusal of an engine
     /// named by id).
     pub ok: bool,
+    /// Engines a profile or `all` reached that were left out (terms not accepted, not available
+    /// here, something they need missing): `ok` stays true, but they are not installed.
+    pub skipped: Vec<String>,
     pub cancelled: bool,
     pub seconds: f64,
 }
@@ -211,7 +220,12 @@ impl InstallReport {
             Status::Failed | Status::Cancelled => false,
             Status::TermsNotAccepted | Status::Unsupported | Status::MissingPrerequisite => !r.explicit,
         });
-        InstallReport { results, ok, cancelled, seconds: started.elapsed().as_secs_f64() }
+        let skipped = results
+            .iter()
+            .filter(|r| !r.explicit && matches!(r.status, Status::TermsNotAccepted | Status::Unsupported | Status::MissingPrerequisite))
+            .map(|r| r.engine.clone())
+            .collect();
+        InstallReport { results, ok, skipped, cancelled, seconds: started.elapsed().as_secs_f64() }
     }
 
     /// The result for an engine.
@@ -349,6 +363,14 @@ fn expand_in(env: &Env, selection: &Selection) -> Result<Vec<&'static str>, Tool
             }
         }
     }
+    for s in &selection.skip {
+        let s = s.trim().to_ascii_lowercase();
+        let Some(engine) = crate::engine(&s) else {
+            return Err(ToolError::invalid(format!("There is no engine called {s:?} to leave out."))
+                .with_remediation(format!("Engines that can be installed here: {}.", installable_in(env).join(", "))));
+        };
+        ids.retain(|id| *id != engine.id);
+    }
     if ids.is_empty() {
         return Err(ToolError::invalid("Name an engine, a profile or all.").with_remediation("For example profile \"essential\", or engine \"tshark\"."));
     }
@@ -376,7 +398,7 @@ fn installed_in_store(engine: &'static ExternalEngine, recipe: &Recipe, store: &
     if recipe.kind == Kind::Guided {
         return true;
     }
-    Plan::new(engine, recipe).is_ok_and(|plan| plan.is_current(&store.join(engine.store_folder()), &plan.pin_id(recipe)))
+    Plan::new(engine, recipe).is_ok_and(|plan| plan.is_current(recipe, &store.join(engine.store_folder()), &plan.pin_id(recipe)))
 }
 
 fn catalog_in(env: &Env, store: &Path) -> Catalog {
@@ -433,8 +455,12 @@ pub(crate) fn install_in(env: &Env, selection: &Selection, options: &Options, pr
     let explicit: HashSet<String> = selection.engines.iter().map(|e| e.trim().to_ascii_lowercase()).collect();
     let root = options.store.join(WORK_DIR);
     std::fs::create_dir_all(&options.store).map_err(|e| ToolError::io(options.store.display(), e))?;
+    // One install at a time per store: a second one (the app and the CLI, or two MCP servers)
+    // would clear the first one's stage and append to its partial downloads. The lock is held
+    // until `_lock` drops, and the system releases it if the process dies.
+    let _lock = lock_store(&options.store)?;
     clear_leftovers(&root);
-    let run = Run { env, options, progress, root, fetched: RefCell::new(HashMap::new()), counted: RefCell::new(HashSet::new()) };
+    let run = Run { env, options, progress, root, fetched: RefCell::new(HashMap::new()) };
     let mut results = Vec::with_capacity(ids.len());
     let mut stopped = false;
     for (index, id) in ids.iter().enumerate() {
@@ -457,6 +483,18 @@ pub(crate) fn install_in(env: &Env, selection: &Selection, options: &Options, pr
     Ok(InstallReport::finish(results, started))
 }
 
+/// The store's install lock, taken without waiting: `Err` when another install holds it.
+fn lock_store(store: &Path) -> Result<std::fs::File, ToolError> {
+    let path = store.join(LOCK_FILE);
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(ToolError::new(ErrorCode::FileError, "Another engine install is running into this folder.")
+            .with_remediation("Wait for it to finish (or cancel it), then try again.")),
+        Err(std::fs::TryLockError::Error(e)) => Err(ToolError::io(path.display(), e)),
+    }
+}
+
 /// Remove stages and scratch folders a killed install left behind. Finished downloads are removed
 /// too (they are checked again anyway); partial ones stay, to be resumed.
 fn clear_leftovers(root: &Path) {
@@ -464,14 +502,19 @@ fn clear_leftovers(root: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.file_name().is_some_and(|n| n == "dl") {
-            for f in std::fs::read_dir(&path).into_iter().flatten().flatten() {
-                if f.path().extension().is_none_or(|e| e != "part") {
-                    let _ = std::fs::remove_file(f.path());
-                }
-            }
+            remove_finished_downloads(&path);
         } else {
             let _ = std::fs::remove_dir_all(&path);
             let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Every file in `dl` but the partial downloads, which wait there to be resumed.
+fn remove_finished_downloads(dl: &Path) {
+    for f in std::fs::read_dir(dl).into_iter().flatten().flatten() {
+        if f.path().extension().is_none_or(|e| e != "part") {
+            let _ = std::fs::remove_file(f.path());
         }
     }
 }
@@ -502,8 +545,6 @@ struct Run<'a> {
     /// Verified downloads of this run by SHA-256, so a file two engines share (gdb and objdump)
     /// is fetched once.
     fetched: RefCell<HashMap<String, PathBuf>>,
-    /// SHA-256 of downloads already counted in an engine's `downloaded_bytes`.
-    counted: RefCell<HashSet<String>>,
 }
 
 /// What an engine's install ended with, before it becomes a result.
@@ -551,11 +592,7 @@ impl Run<'_> {
 
     fn finish(&self) {
         let dl = self.root.join("dl");
-        for f in std::fs::read_dir(&dl).into_iter().flatten().flatten() {
-            if f.path().extension().is_none_or(|e| e != "part") {
-                let _ = std::fs::remove_file(f.path());
-            }
-        }
+        remove_finished_downloads(&dl);
         // Gone when nothing is left in it (partial downloads wait here for a resume).
         let _ = std::fs::remove_dir(&dl);
         let _ = std::fs::remove_dir(&self.root);
@@ -613,7 +650,7 @@ impl Run<'_> {
         let plan = Plan::new(engine, recipe)?;
         let folder = self.options.store.join(engine.store_folder());
         let pin = plan.pin_id(recipe);
-        if !self.options.force && plan.is_current(&folder, &pin) && crate::in_store(id, &self.options.store).is_some() {
+        if !self.options.force && plan.is_current(recipe, &folder, &pin) && crate::in_store(id, &self.options.store).is_some() {
             return Ok(Outcome {
                 status: Status::AlreadyInstalled,
                 message: Some(format!("{} {} is already installed.", engine.name, recipe.version)),
@@ -751,13 +788,14 @@ impl Run<'_> {
         let part = dir.join(format!("{}.part", dl.sha256));
         let mut fetched = 0u64;
         let what = dl.urls.first().and_then(|u| u.rsplit('/').next()).unwrap_or("download").to_string();
-        fetch_verified(self.env, &dl.urls, dl.sha256, &part, &dest, self.options.cancel.as_ref(), &mut |phase, done, total, bytes_new| {
+        let source = Source { urls: &dl.urls, sha256: dl.sha256, size: dl.size };
+        fetch_verified(self.env, &source, &part, &dest, self.options.cancel.as_ref(), &mut |phase, done, total, bytes_new| {
             fetched += bytes_new;
             emit.send(phase, done, total.or(dl.size), &what);
         })?;
+        // A later engine that shares this file gets it from `fetched` above, counted as 0 bytes.
         self.fetched.borrow_mut().insert(dl.sha256.to_string(), dest.clone());
-        let fresh = self.counted.borrow_mut().insert(dl.sha256.to_string());
-        Ok((dest, if fresh { fetched } else { 0 }))
+        Ok((dest, fetched))
     }
 
     fn build(&self, plan: &Plan, recipe: &Recipe, files: &HashMap<&str, PathBuf>, stage: &Path, scratch: &Path, emit: &Emit<'_>) -> Result<(), ToolError> {
@@ -913,8 +951,9 @@ impl Plan {
     }
 
     /// Whether `folder` holds exactly this install: the marker matches and its files are there.
-    fn is_current(&self, folder: &Path, pin: &str) -> bool {
+    fn is_current(&self, recipe: &Recipe, folder: &Path, pin: &str) -> bool {
         std::fs::read_to_string(folder.join(MARKER)).is_ok_and(|m| m.trim() == pin)
+            && recipe.check.files.iter().chain(recipe.licences.iter().map(|l| &l.to)).all(|f| folder.join(f).exists())
     }
 }
 
@@ -958,43 +997,71 @@ impl From<ToolError> for Failed {
     }
 }
 
-/// Download `urls` (the first, then its mirrors) into `dest`, checked against `sha256`. The bytes
-/// are written to `part` and continue from there when the server can resume. `progress` gets
-/// (phase, done, total, bytes that just arrived).
+/// Where a pinned file comes from: its addresses (the first, then its mirrors), its SHA-256 and,
+/// when pinned, its exact size.
+struct Source<'a> {
+    urls: &'a [String],
+    sha256: &'a str,
+    size: Option<u64>,
+}
+
+/// Download `source` into `dest`, checked against its SHA-256. The bytes are written to `part` and
+/// continue from there when the server can resume. `progress` gets (phase, done, total, bytes that
+/// just arrived).
 fn fetch_verified(
     env: &Env,
-    urls: &[String],
-    sha256: &str,
+    source: &Source<'_>,
     part: &Path,
     dest: &Path,
     cancel: Option<&Cancel>,
     progress: &mut dyn FnMut(Phase, u64, Option<u64>, u64),
 ) -> Result<(), ToolError> {
+    let sha256 = source.sha256;
+    let verify = |progress: &mut dyn FnMut(Phase, u64, Option<u64>, u64)| -> Result<String, ToolError> {
+        let len = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+        hash_file(part, cancel, &mut |done| progress(Phase::Verifying, done, Some(len), 0))
+    };
+    let keep = || -> Result<(), ToolError> {
+        let _ = std::fs::remove_file(dest);
+        std::fs::rename(part, dest).map_err(|e| ToolError::io(dest.display(), e))
+    };
+    // A partial file that is already whole (cancelled while it was checked, or killed before it
+    // was moved) is checked as it is: asking the server for the bytes after its end would get a
+    // 416 and throw it away.
+    let have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if have > 0 && source.size.is_some_and(|s| have >= s) {
+        if verify(progress)?.eq_ignore_ascii_case(sha256) {
+            return keep();
+        }
+        let _ = std::fs::remove_file(part);
+    }
     let mut last: Option<ToolError> = None;
     let mut mismatch: Option<ToolError> = None;
     let cancelled = || cancel.is_some_and(|c| c());
-    for url in urls {
-        for attempt in 1..=env.attempts.max(1) {
+    let attempts = env.attempts.max(1);
+    for url in source.urls {
+        let mut attempt = 0;
+        while attempt < attempts {
+            attempt += 1;
             if cancelled() {
                 return Err(ToolError::cancelled());
             }
-            match attempt_download(env, url, part, cancel, progress) {
+            match attempt_download(env, url, source.size, part, cancel, progress) {
                 Ok(resumed) => {
-                    let len = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
-                    let got = hash_file(part, cancel, &mut |done| progress(Phase::Verifying, done, Some(len), 0))?;
+                    let got = verify(progress)?;
                     if got.eq_ignore_ascii_case(sha256) {
-                        let _ = std::fs::remove_file(dest);
-                        std::fs::rename(part, dest).map_err(|e| ToolError::io(dest.display(), e))?;
-                        return Ok(());
+                        return keep();
                     }
                     // Never keep what doesn't match. Bytes added to an old partial file may be the
-                    // fault: try that URL again from the start; a whole download that doesn't match
-                    // is this source's word against the pin, so the next mirror gets its turn.
+                    // fault: try that URL again from the start, without counting the resumed try;
+                    // a whole download that doesn't match is this source's word against the pin,
+                    // so the next mirror gets its turn.
                     let _ = std::fs::remove_file(part);
                     mismatch = Some(install::integrity_error(url, sha256, &got));
                     if !resumed {
                         break;
                     }
+                    attempt -= 1;
                 }
                 Err(f) if f.error.code == ErrorCode::Cancelled => return Err(f.error),
                 Err(f) => {
@@ -1003,7 +1070,7 @@ fn fetch_verified(
                     if !retry {
                         break;
                     }
-                    if attempt < env.attempts && !pause(env.retry_delay * attempt, cancel) {
+                    if attempt < attempts && !pause(env.retry_delay * attempt, cancel) {
                         return Err(ToolError::cancelled());
                     }
                 }
@@ -1051,6 +1118,7 @@ fn hash_file(path: &Path, cancel: Option<&Cancel>, progress: &mut dyn FnMut(u64)
 fn attempt_download(
     env: &Env,
     url: &str,
+    size: Option<u64>,
     part: &Path,
     cancel: Option<&Cancel>,
     progress: &mut dyn FnMut(Phase, u64, Option<u64>, u64),
@@ -1091,9 +1159,16 @@ fn attempt_download(
             return Err(Failed { error: install::status_error(s, url), retry: !permanent });
         }
     };
+    // A pinned file is never larger than its pin (a server sending more is wrong, and the hash
+    // would only say so after all of it arrived); other files are kept to a small size.
+    let limit = size.unwrap_or(MAX_UNSIZED_BYTES).min(MAX_DOWNLOAD_BYTES);
+    if total.is_some_and(|t| t > limit) {
+        let _ = std::fs::remove_file(part);
+        return Err(Failed { error: too_large(url, limit), retry: false });
+    }
     let mut file = if start > 0 { std::fs::OpenOptions::new().append(true).open(part) } else { std::fs::File::create(part) }
         .map_err(|e| Failed::from(ToolError::io(part.display(), e)))?;
-    let mut body = response.into_body().into_reader().take(MAX_DOWNLOAD_BYTES + 1);
+    let mut body = response.into_body().into_reader().take(limit + 1);
     let mut got = start;
     let mut chunk = vec![0u8; 256 * 1024];
     progress(Phase::Downloading, got, total, 0);
@@ -1110,13 +1185,9 @@ fn attempt_download(
         if n == 0 {
             break;
         }
-        if got + n as u64 > MAX_DOWNLOAD_BYTES {
+        if got + n as u64 > limit {
             let _ = std::fs::remove_file(part);
-            return Err(Failed {
-                error: ToolError::new(ErrorCode::OverLimit, format!("The download is larger than {MAX_DOWNLOAD_BYTES} bytes."))
-                    .with_remediation("Install this engine by hand instead."),
-                retry: false,
-            });
+            return Err(Failed { error: too_large(url, limit), retry: false });
         }
         file.write_all(chunk.get(..n).unwrap_or_default()).map_err(|e| Failed::from(ToolError::io(part.display(), e)))?;
         got += n as u64;
@@ -1130,6 +1201,11 @@ fn attempt_download(
         )));
     }
     Ok(start > 0)
+}
+
+fn too_large(url: &str, limit: u64) -> ToolError {
+    ToolError::new(ErrorCode::OverLimit, format!("The download of {url} is larger than the {limit} bytes it should be."))
+        .with_remediation("Try again later; if it keeps happening, install this engine by hand.")
 }
 
 // ---- unpacking -----------------------------------------------------------------------------------
@@ -1351,6 +1427,14 @@ fn swap_one(from: &Path, to: &Path) -> Result<(), ToolError> {
             let _ = std::fs::rename(&aside, to);
         }
         return Err(ToolError::io(to.display(), e));
+    }
+    // A folder Craft Anything didn't install (no marker: an engine store pointed at a folder the
+    // person uses) is kept beside the new one rather than deleted.
+    if had && aside.is_dir() && !aside.join(MARKER).exists() {
+        let kept = to.with_file_name(format!("{}.kept-{}", to.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+        if std::fs::rename(&aside, &kept).is_ok() {
+            return Ok(());
+        }
     }
     let _ = std::fs::remove_dir_all(&aside);
     let _ = std::fs::remove_file(&aside);

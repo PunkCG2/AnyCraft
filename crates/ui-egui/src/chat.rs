@@ -799,7 +799,10 @@ mod tests {
         let text = "Run `cargo build` in the app folder,\nthen open it.";
         for item in [ChatItem::User(text.into()), ChatItem::Assistant { text: text.into(), backend: None, streaming: false }] {
             let mut h = Harness::builder().build_ui(move |ui| {
-                theme::install_fonts(ui.ctx());
+                // The app's fonts and image loaders: without a loader the copy icon can't load,
+                // and egui writes a warning sign in its place, which only draws once the system
+                // font index (built in the background) has a face for it.
+                crate::CraftApp::setup_context(ui.ctx());
                 item_ui(ui, &item, false, false, false, &mut Vec::new());
             });
             h.get_by_label("Copy the message").click();

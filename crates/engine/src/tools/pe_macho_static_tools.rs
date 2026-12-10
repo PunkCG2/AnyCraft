@@ -143,6 +143,15 @@ fn native_macho_function_starts_list(ctx: &mut Ctx<'_>, params: Value) -> Result
     if r.data_in_code.is_none() {
         lims.push(absence("no_data_in_code", "The image has no LC_DATA_IN_CODE command."));
     }
+    if r.big_endian {
+        lims.push(Limitation::new(
+            "big_endian_no_disassembly",
+            format!(
+                "This is a big-endian {} image. Its headers and these tables are read, but this build has no disassembler for it, so code is not decoded and function analysis is unavailable.",
+                r.cpu.as_deref().unwrap_or("Mach-O")
+            ),
+        ));
+    }
     if truncated {
         lims.push(Limitation::new("list_capped", format!("Stopped at max_entries={}.", p.max_entries)));
     }
@@ -153,7 +162,7 @@ fn native_macho_function_starts_list(ctx: &mut Ctx<'_>, params: Value) -> Result
         }
     }
     let result = json!({"path": input.path, "architecture": r.architecture, "image_offset": r.image_offset, "image_size": r.image_size, "is_64_bit": r.is_64_bit,
-        "text_segment": r.text_segment, "linkedit_file_range": r.linkedit_file_range, "function_starts": r.function_starts, "data_in_code": r.data_in_code,
+        "cpu": r.cpu, "big_endian": r.big_endian, "text_segment": r.text_segment, "linkedit_file_range": r.linkedit_file_range, "function_starts": r.function_starts, "data_in_code": r.data_in_code,
         "listed_table": table, "rows": items});
     finish(ctx, "native_macho_function_starts_list", &input, params_json(&p), result, summary, partial(cov, truncated || problems > 0), lims)
 }

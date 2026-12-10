@@ -48,21 +48,69 @@ struct MSegment {
     filesize: u64,
 }
 
+/// A Mach-O reader that follows the image's byte order.
+pub(crate) struct En<'a> {
+    pub(crate) r: Reader<'a>,
+    pub(crate) be: bool,
+}
+
+impl<'a> En<'a> {
+    pub(crate) fn u16(&self, o: usize) -> Option<u16> {
+        if self.be { self.r.u16_be(o) } else { self.r.u16_le(o) }
+    }
+    pub(crate) fn u32(&self, o: usize) -> Option<u32> {
+        if self.be { self.r.u32_be(o) } else { self.r.u32_le(o) }
+    }
+    pub(crate) fn u64(&self, o: usize) -> Option<u64> {
+        if self.be { self.r.u64_be(o) } else { self.r.u64_le(o) }
+    }
+    pub(crate) fn cstr(&self, o: usize, max: usize) -> Option<String> {
+        self.r.cstr(o, max)
+    }
+    pub(crate) fn slice(&self, o: usize, n: usize) -> Option<&'a [u8]> {
+        self.r.slice(o, n)
+    }
+}
+
+/// The program counter of a big-endian PowerPC `LC_UNIXTHREAD` (`cpu` is the header's CPU type):
+/// the first register of the state (`srr0`), 32-bit in flavor 1 (`PPC_THREAD_STATE`) and 64-bit in
+/// flavor 5 (`PPC_THREAD_STATE64`). Other CPUs and flavors give `None`.
+fn be_unixthread_pc(state: &[u8], cpu: u32) -> Option<u64> {
+    let r = Reader::new(state);
+    let (flavor, count) = (r.u32_be(0)?, r.u32_be(4)?);
+    let words = usize::try_from(count).ok()?;
+    match (cpu, flavor) {
+        (18, 1) if words >= 2 => r.u32_be(8).map(u64::from),
+        (0x0100_0012, 5) if words >= 4 => r.u64_be(8),
+        _ => None,
+    }
+}
+
 /// Add Mach-O facts. `data` is the (thin) slice.
 pub fn enrich(data: &[u8], b: &mut Binary) {
-    let r = Reader::new(data);
-    let (is64, ok) = match r.u32_le(0) {
-        Some(0xfeed_facf) => (true, true),
-        Some(0xfeed_face) => (false, true),
-        _ => (false, false),
+    // Read as little-endian, a big-endian magic (bytes `fe ed fa ce`) shows byte-swapped.
+    let (is64, be) = match Reader::new(data).u32_le(0) {
+        Some(0xfeed_facf) => (true, false),
+        Some(0xfeed_face) => (false, false),
+        Some(0xcffa_edfe) => (true, true),
+        Some(0xcefa_edfe) => (false, true),
+        _ => {
+            b.warnings.push("not a thin Mach-O image: load commands not decoded".into());
+            return;
+        }
     };
-    if !ok {
-        b.warnings.push("big-endian Mach-O: load commands not decoded".into());
-        return;
+    let r = En { r: Reader::new(data), be };
+    if be {
+        b.little_endian = false;
+        // `object` names the CPU by its own enum; use the Mach-O names the other tools show.
+        if let (Some(cpu), Some(sub)) = (r.u32(4), r.u32(8)) {
+            b.arch_name = cpu_name(cpu, sub);
+        }
+        b.warnings.push("big-endian image: headers and load commands are read; this build has no disassembler for its CPU, so code is not decoded".into());
     }
-    let ncmds = r.u32_le(16).unwrap_or(0) as usize;
-    let sizeofcmds = r.u32_le(20).unwrap_or(0) as usize;
-    let header_flags = r.u32_le(24).unwrap_or(0);
+    let ncmds = r.u32(16).unwrap_or(0) as usize;
+    let sizeofcmds = r.u32(20).unwrap_or(0) as usize;
+    let header_flags = r.u32(24).unwrap_or(0);
     let mut pos: usize = if is64 { 32 } else { 28 };
     let limit = pos.saturating_add(sizeofcmds).min(data.len());
     if sizeofcmds > data.len().saturating_sub(pos) {
@@ -83,7 +131,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             b.warnings.push("load command header runs past sizeofcmds; stopped".into());
             break;
         }
-        let (Some(cmd), Some(size)) = (r.u32_le(pos), r.u32_le(pos + 4)) else {
+        let (Some(cmd), Some(size)) = (r.u32(pos), r.u32(pos + 4)) else {
             b.warnings.push("load commands cut short".into());
             break;
         };
@@ -109,9 +157,9 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             pos = end;
             continue;
         }
-        let r = Reader::new(data.get(..end).unwrap_or(&[]));
+        let r = En { r: Reader::new(data.get(..end).unwrap_or(&[])), be };
         let str_at = |field: usize| -> Option<String> {
-            let o = r.u32_le(pos + field)? as usize;
+            let o = r.u32(pos + field)? as usize;
             if o < minimum || o >= size {
                 return None;
             }
@@ -121,37 +169,31 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
             0x19 | 0x1 => {
                 let (name_o, vm, fo, ns, sh, shsize) = if cmd == 0x19 { (8, 24, 40, 64, 72, 80) } else { (8, 24, 32, 48, 56, 68) };
                 let name = r.cstr(pos + name_o, 16).unwrap_or_default();
-                let vmaddr = if cmd == 0x19 { r.u64_le(pos + vm) } else { r.u32_le(pos + vm).map(u64::from) }.unwrap_or(0);
-                let fileoff = if cmd == 0x19 { r.u64_le(pos + fo) } else { r.u32_le(pos + fo).map(u64::from) }.unwrap_or(0);
-                let filesize = if cmd == 0x19 { r.u64_le(pos + fo + 8) } else { r.u32_le(pos + fo + 4).map(u64::from) }.unwrap_or(0);
+                let vmaddr = if cmd == 0x19 { r.u64(pos + vm) } else { r.u32(pos + vm).map(u64::from) }.unwrap_or(0);
+                let fileoff = if cmd == 0x19 { r.u64(pos + fo) } else { r.u32(pos + fo).map(u64::from) }.unwrap_or(0);
+                let filesize = if cmd == 0x19 { r.u64(pos + fo + 8) } else { r.u32(pos + fo + 4).map(u64::from) }.unwrap_or(0);
                 segments.push(MSegment { name, vmaddr, fileoff, filesize });
-                let nsects = r.u32_le(pos + ns).unwrap_or(0) as usize;
+                let nsects = r.u32(pos + ns).unwrap_or(0) as usize;
                 let complete = (size - sh) / shsize;
                 if nsects > complete {
                     b.warnings.push("segment section headers run past the load command; reading complete headers".into());
                 }
                 for i in 0..nsects.min(256).min(complete) {
                     let o = pos + sh + i * shsize;
-                    let (addr, sz, flags_o) = if cmd == 0x19 {
-                        (r.u64_le(o + 32), r.u64_le(o + 40), 64)
-                    } else {
-                        (r.u32_le(o + 32).map(u64::from), r.u32_le(o + 36).map(u64::from), 56)
-                    };
+                    let (addr, sz, flags_o) =
+                        if cmd == 0x19 { (r.u64(o + 32), r.u64(o + 40), 64) } else { (r.u32(o + 32).map(u64::from), r.u32(o + 36).map(u64::from), 56) };
                     sections.push(MSection {
                         sectname: r.cstr(o, 16).unwrap_or_default(),
                         addr: addr.unwrap_or(0),
                         size: sz.unwrap_or(0),
-                        flags: r.u32_le(o + flags_o).unwrap_or(0),
-                        reserved1: r.u32_le(o + flags_o + 4).unwrap_or(0),
-                        reserved2: r.u32_le(o + flags_o + 8).unwrap_or(0),
+                        flags: r.u32(o + flags_o).unwrap_or(0),
+                        reserved1: r.u32(o + flags_o + 4).unwrap_or(0),
+                        reserved2: r.u32(o + flags_o + 8).unwrap_or(0),
                     });
                 }
             }
-            0x2 => {
-                symtab =
-                    Some((r.u32_le(pos + 8).unwrap_or(0), r.u32_le(pos + 12).unwrap_or(0), r.u32_le(pos + 16).unwrap_or(0), r.u32_le(pos + 20).unwrap_or(0)))
-            }
-            0xb => indirect = Some((r.u32_le(pos + 56).unwrap_or(0), r.u32_le(pos + 60).unwrap_or(0))),
+            0x2 => symtab = Some((r.u32(pos + 8).unwrap_or(0), r.u32(pos + 12).unwrap_or(0), r.u32(pos + 16).unwrap_or(0), r.u32(pos + 20).unwrap_or(0))),
+            0xb => indirect = Some((r.u32(pos + 56).unwrap_or(0), r.u32(pos + 60).unwrap_or(0))),
             _ if is_dylib => dylib_ordinals.push(str_at(8)),
             0xd => {
                 if let Some(s) = str_at(8) {
@@ -175,22 +217,25 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                     );
                 }
             }
-            0x8000_0028 => entryoff = r.u64_le(pos + 8),
+            0x8000_0028 => entryoff = r.u64(pos + 8),
             0x5 => {
-                thread_pc = thread_pc.or_else(|| unixthread_pc(data.get(pos + 8..end)?, r.u32_le(4)?, is64));
+                thread_pc = thread_pc.or_else(|| {
+                    let state = data.get(pos + 8..end)?;
+                    if be { be_unixthread_pc(state, r.u32(4)?) } else { unixthread_pc(state, r.u32(4)?, is64) }
+                });
             }
-            0x26 => fstarts = Some((r.u32_le(pos + 8).unwrap_or(0), r.u32_le(pos + 12).unwrap_or(0))),
+            0x26 => fstarts = Some((r.u32(pos + 8).unwrap_or(0), r.u32(pos + 12).unwrap_or(0))),
             0x1d => b.mitigations.code_signature = Some(true),
-            0x21 | 0x2c => b.mitigations.encrypted = Some(r.u32_le(pos + 16).unwrap_or(0) != 0),
+            0x21 | 0x2c => b.mitigations.encrypted = Some(r.u32(pos + 16).unwrap_or(0) != 0),
             0x32 => {
                 // One platform table for the binary and the dependency views.
-                b.info.insert("platform".into(), crate::macho_deps::platform_name(r.u32_le(pos + 8).unwrap_or(0)));
-                b.info.insert("min_os".into(), nibble_version(r.u32_le(pos + 12).unwrap_or(0)));
-                b.info.insert("sdk".into(), nibble_version(r.u32_le(pos + 16).unwrap_or(0)));
+                b.info.insert("platform".into(), crate::macho_deps::platform_name(r.u32(pos + 8).unwrap_or(0)));
+                b.info.insert("min_os".into(), nibble_version(r.u32(pos + 12).unwrap_or(0)));
+                b.info.insert("sdk".into(), nibble_version(r.u32(pos + 16).unwrap_or(0)));
             }
             0x24 | 0x25 => {
                 b.info.insert("platform".into(), if cmd == 0x24 { "macos" } else { "ios" }.into());
-                b.info.insert("min_os".into(), nibble_version(r.u32_le(pos + 8).unwrap_or(0)));
+                b.info.insert("min_os".into(), nibble_version(r.u32(pos + 8).unwrap_or(0)));
             }
             0x8000_0034 => {
                 b.info.insert("fixups".into(), "chained fixups".into());
@@ -253,11 +298,11 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                 return None;
             }
             let e = (symoff as usize).checked_add(idx as usize * nlist_size)?;
-            let strx = r.u32_le(e)?;
+            let strx = r.u32(e)?;
             if strx >= strsize {
                 return None;
             }
-            let desc = r.u16_le(e + 6)?;
+            let desc = r.u16(e + 6)?;
             Some((r.cstr(stroff as usize + strx as usize, (strsize - strx) as usize)?, desc))
         };
         let mut remaining = MAX_INDIRECT;
@@ -282,7 +327,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
                     break 'sections;
                 }
                 remaining -= 1;
-                let Some(sym) = r.u32_le(indoff as usize + ii * 4) else { break };
+                let Some(sym) = r.u32(indoff as usize + ii * 4) else { break };
                 if sym & 0xc000_0000 != 0 {
                     continue;
                 }
@@ -295,7 +340,7 @@ pub fn enrich(data: &[u8], b: &mut Binary) {
     }
     b.libraries = dylib_ordinals.into_iter().flatten().collect();
     b.details = json!({
-        "file_type": match r.u32_le(12) { Some(1) => "object", Some(2) => "execute", Some(6) => "dylib", Some(8) => "bundle", Some(4) => "core", _ => "other" },
+        "file_type": match r.u32(12) { Some(1) => "object", Some(2) => "execute", Some(6) => "dylib", Some(8) => "bundle", Some(4) => "core", _ => "other" },
         "flags": format!("{header_flags:#x}"),
         "load_commands": cmds_json,
         "segments": segments.iter().map(|s| json!({"name": s.name, "vmaddr": format!("{:#x}", s.vmaddr), "fileoff": s.fileoff})).collect::<Vec<_>>(),
@@ -443,6 +488,10 @@ pub fn objc_metadata(data: &[u8], b: &Binary) -> ObjcMetadata {
     let mut m = ObjcMetadata::default();
     if b.bits != 64 {
         m.warnings.push("Objective-C metadata is decoded for 64-bit images only".into());
+        return m;
+    }
+    if !b.little_endian {
+        m.warnings.push("Objective-C metadata is decoded for little-endian images only".into());
         return m;
     }
     let mut seen_classes = BTreeSet::new();

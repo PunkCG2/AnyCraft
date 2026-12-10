@@ -5,6 +5,7 @@
 
 use crate::FormatError;
 use crate::bytes::Reader;
+use crate::macho::En;
 use serde::Serialize;
 
 const MH_MAGIC: u32 = 0xfeed_face;
@@ -63,6 +64,10 @@ pub struct MachoStarts {
     pub image_offset: u64,
     pub image_size: u64,
     pub is_64_bit: bool,
+    /// The image stores its numbers big-endian (PowerPC and other old big-endian CPUs).
+    pub big_endian: bool,
+    /// CPU named from the header (`x86_64`, `arm64`, `ppc`, `ppc64`, ...).
+    pub cpu: Option<String>,
     pub text_segment: Option<Range>,
     pub linkedit_file_range: Option<Range>,
     pub function_starts: Option<TableInfo>,
@@ -132,22 +137,25 @@ pub fn macho_starts(data: &[u8], architecture: Option<&str>, max_entries: usize)
     let img = data
         .get(start..start.checked_add(len).ok_or_else(|| FormatError::Malformed("slice range".into()))?)
         .ok_or_else(|| FormatError::Truncated("the slice runs past the end of the file".into()))?;
-    let r = Reader::new(img);
-    let magic = r.u32_le(0).ok_or_else(|| FormatError::Truncated("Mach-O header".into()))?;
-    let is64 = match magic {
-        MH_MAGIC => false,
-        MH_MAGIC_64 => true,
-        MH_CIGAM | MH_CIGAM_64 => return Err(FormatError::Unsupported("big-endian Mach-O images are not read".into())),
+    let magic = Reader::new(img).u32_le(0).ok_or_else(|| FormatError::Truncated("Mach-O header".into()))?;
+    let (is64, be) = match magic {
+        MH_MAGIC => (false, false),
+        MH_MAGIC_64 => (true, false),
+        MH_CIGAM => (false, true),
+        MH_CIGAM_64 => (true, true),
         _ => return Err(FormatError::Malformed("not a Mach-O image (bad magic)".into())),
     };
+    let r = En { r: Reader::new(img), be };
     let header: usize = if is64 { 32 } else { 28 };
-    let ncmds = r.u32_le(16).ok_or_else(|| FormatError::Truncated("Mach-O header".into()))?;
-    let sizeofcmds = r.u32_le(20).ok_or_else(|| FormatError::Truncated("Mach-O header".into()))? as usize;
+    let ncmds = r.u32(16).ok_or_else(|| FormatError::Truncated("Mach-O header".into()))?;
+    let sizeofcmds = r.u32(20).ok_or_else(|| FormatError::Truncated("Mach-O header".into()))? as usize;
     let mut out = MachoStarts {
         architecture: arch,
         image_offset,
         image_size,
         is_64_bit: is64,
+        big_endian: be,
+        cpu: r.u32(4).zip(r.u32(8)).map(|(c, sub)| crate::macho::cpu_name(c, sub)),
         text_segment: None,
         linkedit_file_range: None,
         function_starts: None,
@@ -167,7 +175,7 @@ pub fn macho_starts(data: &[u8], architecture: Option<&str>, max_entries: usize)
     let mut fs: Option<(u32, u32)> = None;
     let mut dic: Option<(u32, u32)> = None;
     for _ in 0..ncmds.min(MAX_LOAD_COMMANDS) {
-        let (Some(cmd), Some(size)) = (r.u32_le(pos), r.u32_le(pos + 4)) else { break };
+        let (Some(cmd), Some(size)) = (r.u32(pos), r.u32(pos + 4)) else { break };
         let size = size as usize;
         if size < 8 || pos + size > cmds_end {
             out.issues.push(format!("a load command at byte {pos} has size {size} and does not fit the command area; the rest are not read"));
@@ -177,9 +185,9 @@ pub fn macho_starts(data: &[u8], architecture: Option<&str>, max_entries: usize)
             LC_SEGMENT | LC_SEGMENT_64 => {
                 let name = r.slice(pos + 8, 16).map(|n| n.split(|&c| c == 0).next().unwrap_or(&[]).to_vec()).unwrap_or_default();
                 let seg = if cmd == LC_SEGMENT_64 {
-                    (r.u64_le(pos + 24), r.u64_le(pos + 32), r.u64_le(pos + 40), r.u64_le(pos + 48))
+                    (r.u64(pos + 24), r.u64(pos + 32), r.u64(pos + 40), r.u64(pos + 48))
                 } else {
-                    (r.u32_le(pos + 24).map(u64::from), r.u32_le(pos + 28).map(u64::from), r.u32_le(pos + 32).map(u64::from), r.u32_le(pos + 36).map(u64::from))
+                    (r.u32(pos + 24).map(u64::from), r.u32(pos + 28).map(u64::from), r.u32(pos + 32).map(u64::from), r.u32(pos + 36).map(u64::from))
                 };
                 if let (Some(vmaddr), Some(vmsize), Some(fileoff), Some(filesize)) = seg {
                     let s = Seg { vmaddr, vmsize, fileoff, filesize };
@@ -192,7 +200,7 @@ pub fn macho_starts(data: &[u8], architecture: Option<&str>, max_entries: usize)
                 }
             }
             LC_FUNCTION_STARTS => {
-                if let (Some(o), Some(s)) = (r.u32_le(pos + 8), r.u32_le(pos + 12)) {
+                if let (Some(o), Some(s)) = (r.u32(pos + 8), r.u32(pos + 12)) {
                     if fs.is_some() {
                         out.issues.push("more than one LC_FUNCTION_STARTS; the first is read".into());
                     } else {
@@ -201,7 +209,7 @@ pub fn macho_starts(data: &[u8], architecture: Option<&str>, max_entries: usize)
                 }
             }
             LC_DATA_IN_CODE => {
-                if let (Some(o), Some(s)) = (r.u32_le(pos + 8), r.u32_le(pos + 12)) {
+                if let (Some(o), Some(s)) = (r.u32(pos + 8), r.u32(pos + 12)) {
                     if dic.is_some() {
                         out.issues.push("more than one LC_DATA_IN_CODE; the first is read".into());
                     } else {
@@ -293,12 +301,12 @@ pub fn macho_starts(data: &[u8], architecture: Option<&str>, max_entries: usize)
             Some(blob) => {
                 let total = blob.len() / DICE_ENTRY;
                 info.entries = total;
-                let br = Reader::new(blob);
+                let br = En { r: Reader::new(blob), be };
                 let owners: Vec<u64> = out.starts.iter().map(|s| s.address).collect();
                 let have_starts = out.function_starts.is_some();
                 let mut seen = std::collections::BTreeSet::new();
                 for i in 0..total.min(max_entries) {
-                    let (Some(off), Some(length), Some(kind)) = (br.u32_le(i * 8), br.u16_le(i * 8 + 4), br.u16_le(i * 8 + 6)) else { break };
+                    let (Some(off), Some(length), Some(kind)) = (br.u32(i * 8), br.u16(i * 8 + 4), br.u16(i * 8 + 6)) else { break };
                     let mut row =
                         DiceRow { index: i, offset: off, length, kind, kind_name: kind_name(kind), address: None, owner_function: None, issues: Vec::new() };
                     if row.kind_name == "unknown" {

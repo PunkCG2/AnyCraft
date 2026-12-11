@@ -1,4 +1,4 @@
-//! Recovered type layouts from DWARF debug information: list the types and global variables a
+//! Recovered type layouts from DWARF or PDB debug information: list the types and global variables a
 //! program's debug data names, and show one type (by exact name, entry offset or the address of a
 //! global variable) with its size, fields, bit-fields, enumerators, array dimensions and the
 //! wrapper chain behind each field. Read-only: nothing is stored unless the user passes the
@@ -9,7 +9,8 @@ use super::native_common::{params_json, spec};
 use super::static_input::{self};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{Coverage, Limitation, ToolError};
-use craft_anything_formats::dwarf_types::{self, DwarfTypes, Kind, Limits};
+use craft_anything_formats::dwarf_types::{self, DebugFormat, DwarfTypes, Kind, Limits};
+use craft_anything_formats::pdb_types::{self, PdbReference};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,8 +21,8 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "native_dwarf_types_list",
-            "Types in DWARF debug data",
-            "List the types and global variables named by the DWARF debug information of an ELF, Mach-O (a separate .dSYM file may be given as the path) or PE file (DWARF 2 to 5): entry offset, kind, name, size, compile unit, and for variables the fixed address and type. Optional name filter (contains, case-insensitive) and kind filter: struct, class, union, enum, base, typedef, pointer, reference, rvalue_reference, const, volatile, restrict, atomic, array, subroutine, variable (global variables with a fixed address), or all; the default is the named kinds struct, class, union, enum, base and typedef. Paged. Only DWARF is read: PDB files and other debug formats are not. Reading is capped (max_entries debug entries) and the result says when a cap was hit. Types declared inside function bodies are read; local variables are not.",
+            "Types in DWARF or PDB debug data",
+            "List the types, global variables and function-local variables named by the debug information of an ELF, Mach-O (a separate .dSYM file may be given as the path) or PE file (DWARF 2 to 5, including type units in .debug_types and DWARF 5 type units), or of a Microsoft PDB file (pass the .pdb path; the MSF 7.00 container is detected by its magic): entry offset (a type index for a PDB), kind, name, size, compile unit, and for variables the fixed address and type. Optional name filter (contains, case-insensitive) and kind filter: struct, class, union, enum, base, typedef, pointer, reference, rvalue_reference, const, volatile, restrict, atomic, array, subroutine, variable (global variables with a fixed address; for a PDB the address is the relative virtual address), local (local variables and parameters of functions: type, and the location as a frame offset, register, register offset, fixed address, location list or expression, with the function name and address; filter by function with the function parameter; never mixed into the global address lookup; not part of all), or all; the default is the named kinds struct, class, union, enum, base and typedef. Given a PE file, the result says where its PDB is (path, GUID, age from the CodeView debug directory) without opening it. Paged. Other debug formats are not read. Reading is capped (max_entries debug entries or type records) and the result says when a cap was hit or only part was read.",
             "See which data structures and global variables a program with debug information defines.",
             f,
             e,
@@ -31,8 +32,8 @@ pub fn specs() -> Vec<ToolSpec> {
         ),
         spec(
             "native_dwarf_type_show",
-            "Show a type from DWARF debug data",
-            "Show one type recovered from DWARF debug information, chosen by exact name (`foo`, or `struct foo`, `union foo`, `enum foo`, or a C++ name with its namespaces and enclosing records such as `game::Player`), by debug-entry offset (die_offset, from native_dwarf_types_list), or by the address of a global variable (the type of the data object that starts there, or the one that holds the address, with the offset inside it). Returns size, alignment when known, a packing hint (natural, likely_packed or unknown, from member offsets), fields with byte offsets, bit-fields with bit offset and size, enumerator values, array dimensions, the typedef/pointer/const/volatile chain and the entry offset of each child type. Source-level authority (macros, pragma pack, attributes) and whether a trailing array is a flexible array member are marked unknown. A name defined identically in several compile units is shown once with the units listed; a name with different definitions lists every candidate with its unit and offset instead (narrow with unit or die_offset). With c_declaration=true it also returns C declaration text for the type and what it holds by value, parsed back with this app's C reader and size-checked; it stores nothing: pass the text to native_c_types_define to keep it. Only DWARF is read, not PDB.",
+            "Show a type from DWARF or PDB debug data",
+            "Show one type recovered from DWARF or PDB debug information, chosen by exact name (`foo`, or `struct foo`, `union foo`, `enum foo`, or a C++ name with its namespaces and enclosing records such as `game::Player`), by debug-entry offset (die_offset, from native_dwarf_types_list; a type index for a PDB), or by the address of a global variable (the type of the data object that starts there, or the one that holds the address, with the offset inside it). Returns size, alignment when known, a packing hint (natural, likely_packed or unknown, from member offsets), fields with byte offsets, bit-fields with bit offset and size, enumerator values, array dimensions, the typedef/pointer/const/volatile chain and the entry offset of each child type. Source-level authority (macros, pragma pack, attributes) and whether a trailing array is a flexible array member are marked unknown. A name defined identically in several compile units is shown once with the units listed; a name with different definitions lists every candidate with its unit and offset instead (narrow with unit or die_offset). With c_declaration=true it also returns C declaration text for the type and what it holds by value, parsed back with this app's C reader and size-checked; it stores nothing: pass the text to native_c_types_define to keep it. A PDB file is read when its path is given: a forward reference resolves to the full definition by unique name or name, and typedefs come from the symbol stream.",
             "Look at the exact layout of a data structure from a program's debug information.",
             f,
             e,
@@ -67,9 +68,12 @@ pub struct TypesListParams {
     /// Only names containing this text (case-insensitive).
     #[serde(default)]
     pub contains: Option<String>,
-    /// struct, class, union, enum, base, typedef, pointer, reference, rvalue_reference, const, volatile, restrict, atomic, array, subroutine, variable or all.
+    /// struct, class, union, enum, base, typedef, pointer, reference, rvalue_reference, const, volatile, restrict, atomic, array, subroutine, variable, local or all.
     #[serde(default)]
     pub kind: Option<String>,
+    /// With kind local: only locals of functions whose name contains this text (case-insensitive) or that start at this address (0x... or decimal).
+    #[serde(default)]
+    pub function: Option<String>,
     #[serde(default)]
     pub offset: usize,
     /// Rows per page (1..=5000, default 200).
@@ -117,25 +121,102 @@ fn check_entries(max_file: u64, n: usize) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn read_types(ctx: &mut Ctx<'_>, path: Option<&str>, max_file: u64, max_entries: usize) -> Result<(static_input::Input, DwarfTypes), ToolError> {
+fn read_types(
+    ctx: &mut Ctx<'_>,
+    path: Option<&str>,
+    max_file: u64,
+    max_entries: usize,
+    locals: bool,
+) -> Result<(static_input::Input, DwarfTypes, Option<PdbReference>), ToolError> {
     let input = static_input::load(ctx, path, max_file)?;
-    let t = dwarf_types::read(&input.bytes, Limits { max_dies: max_entries }).map_err(|e| refuse(e, "an ELF, Mach-O or PE file with DWARF"))?;
-    Ok((input, t))
+    let limits = Limits { max_dies: max_entries, locals };
+    if pdb_types::is_pdb(&input.bytes) {
+        let t = pdb_types::read(&input.bytes, limits).map_err(|e| refuse(e, "a PDB (MSF 7.00) file"))?;
+        return Ok((input, t, None));
+    }
+    let t = dwarf_types::read(&input.bytes, limits).map_err(|e| refuse(e, "an ELF, Mach-O or PE file with DWARF, or a PDB file"))?;
+    let reference = pdb_types::pe_pdb_reference(&input.bytes);
+    Ok((input, t, reference))
 }
 
 /// Limitations every result carries, plus what the read hit.
-fn base_limits(t: &DwarfTypes, max_entries: usize) -> (Vec<Limitation>, bool) {
-    let mut lims = vec![Limitation::new(
-        "dwarf_only",
-        "Only DWARF debug information is read; PDB files and other debug formats are not. DWARF records what the compiler laid out, so source-level authority (macros, pragma pack, attributes) is unknown.",
-    )];
+fn base_limits(t: &DwarfTypes, max_entries: usize, locals: bool, reference: Option<&PdbReference>) -> (Vec<Limitation>, bool) {
+    let pdb = t.format == DebugFormat::Pdb;
+    let mut lims = vec![if pdb {
+        Limitation::new(
+            "pdb_only",
+            "Types come from the PDB's type stream and symbol streams. A PDB records what the compiler laid out, so source-level authority (macros, pragma pack, attributes) is unknown. Member functions, static data members, nested types and virtual function table pointers are not listed as members; member pointers are shown as opaque values; global variable addresses are relative virtual addresses (add the image base).",
+        )
+    } else {
+        Limitation::new(
+            "dwarf_only",
+            "Only DWARF debug information (and a PDB when its path is given) is read; other debug formats are not. DWARF records what the compiler laid out, so source-level authority (macros, pragma pack, attributes) is unknown.",
+        )
+    }];
     let mut partial = false;
+    if let Some(r) = reference {
+        lims.push(Limitation::new(
+            "pdb_not_opened",
+            format!("This file names a PDB ({}, GUID {}, age {}); it was not opened. Pass the .pdb file's path to read its types.", r.path, r.guid, r.age),
+        ));
+    }
+    if locals {
+        lims.push(Limitation::new(
+            "locals_not_evaluated",
+            "Locations are classified, not evaluated: a frame offset is relative to the function's frame base or frame pointer, a register offset to the register's value, and a location list or expression depends on the program counter. Locals the compiler optimised away have no location.",
+        ));
+    }
+    if t.type_units > 0 {
+        lims.push(Limitation::new(
+            "type_units",
+            format!(
+                "{} type unit(s) were read; entries in .debug_types have offsets from {:#x}, and references by signature were resolved to them.",
+                t.type_units,
+                dwarf_types::TYPES_BASE
+            ),
+        ));
+    }
+    if t.unresolved_signatures > 0 {
+        partial = true;
+        lims.push(Limitation::new(
+            "unresolved_type_signatures",
+            format!("{} references name a type signature that no type unit provides; they stay unresolved.", t.unresolved_signatures),
+        ));
+    }
+    if t.locals_cap_hit {
+        partial = true;
+        lims.push(Limitation::new("locals_cap", format!("Stopped after keeping {} functions and locals; later ones were not read.", dwarf_types::MAX_LOCALS)));
+    }
+    if let Some(p) = &t.pdb {
+        if p.forward_references_unresolved > 0 {
+            lims.push(Limitation::new(
+                "forward_references_unresolved",
+                format!(
+                    "{} forward declarations have no single definition with the same unique name or name; they stay incomplete.",
+                    p.forward_references_unresolved
+                ),
+            ));
+        }
+        if !p.unmapped_type_records.is_empty() {
+            let list: Vec<String> = p.unmapped_type_records.iter().map(|(k, n)| format!("{k} x{n}")).collect();
+            lims.push(Limitation::new(
+                "unmapped_type_records",
+                format!("Type records this reader does not map were skipped (leaf kind, count): {}.", list.join(", ")),
+            ));
+        }
+        if locals {
+            lims.push(Limitation::new(
+                "pdb_parameter_flag",
+                "Old-style PDB local records (frame-pointer-relative, register-relative, register) do not say whether a symbol is a parameter; parameter is then null.",
+            ));
+        }
+    }
     if !t.has_debug_info() {
-        lims.push(absence("no_dwarf", "No .debug_info section was found, so there is no DWARF to read. A stripped program, or one with a PDB or a separate debug file (see native_debug_link_show), has none here."));
+        lims.push(absence("no_dwarf", "No .debug_info section was found, so there is no DWARF to read. A stripped program, or one with a PDB or a separate debug file (see native_debug_link_show), has none here; give the .pdb path to read a PDB."));
     } else if t.total_units == 0 {
         lims.push(absence("no_units", "The .debug_info section holds no compile units."));
     }
-    if t.relocatable_object {
+    if t.relocatable_object && !pdb {
         lims.push(Limitation::new(
             "relocations_not_applied",
             "A relocatable object: debug sections carry unapplied relocations, so references, string offsets and variable addresses may be placeholders.",
@@ -143,7 +224,7 @@ fn base_limits(t: &DwarfTypes, max_entries: usize) -> (Vec<Limitation>, bool) {
     }
     if t.die_cap_hit {
         partial = true;
-        lims.push(Limitation::new("entry_cap", format!("Stopped after max_entries={max_entries} debug entries; later entries and units were not read.")));
+        lims.push(Limitation::new("entry_cap", format!("Stopped after max_entries={max_entries} debug entries or type records; later ones were not read.")));
     }
     if t.retention_cap_hit {
         partial = true;
@@ -173,7 +254,7 @@ fn base_limits(t: &DwarfTypes, max_entries: usize) -> (Vec<Limitation>, bool) {
     }
     for w in &t.issues {
         partial = true;
-        lims.push(Limitation::new("dwarf_parse", w.clone()));
+        lims.push(Limitation::new(if pdb { "pdb_parse" } else { "dwarf_parse" }, w.clone()));
     }
     (lims, partial)
 }
@@ -214,6 +295,33 @@ fn var_row(t: &DwarfTypes, i: usize) -> Value {
     })
 }
 
+fn local_row(t: &DwarfTypes, i: usize) -> Value {
+    let Some(l) = t.locals.get(i) else { return Value::Null };
+    let f = t.functions.get(l.function);
+    json!({
+        "die_offset": format!("{:#x}", l.offset),
+        "kind": "local",
+        "name": l.name,
+        "parameter": l.parameter,
+        "function": f.and_then(|f| f.name.clone()),
+        "function_address": f.and_then(|f| f.low_pc).map(|a| format!("{a:#x}")),
+        "type": l.ty.map(|o| format!("{o:#x}")),
+        "text": t.spell(l.ty),
+        "size": t.size_of(l.ty),
+        "location": l.location,
+        "unit": unit_name(t, l.unit),
+    })
+}
+
+/// Which locals a `function` filter keeps: a name fragment, or the address a function starts at.
+fn function_filter(text: &str) -> Result<(Option<String>, Option<u64>), ToolError> {
+    let t = text.trim();
+    if t.starts_with("0x") || t.chars().all(|c| c.is_ascii_digit()) && !t.is_empty() {
+        return Ok((None, Some(parse_address(t)?)));
+    }
+    Ok((Some(t.to_lowercase()), None))
+}
+
 fn native_dwarf_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: TypesListParams = parse_params(params)?;
     check_entries(p.max_file_bytes, p.max_entries)?;
@@ -221,20 +329,25 @@ fn native_dwarf_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         return Err(ToolError::invalid("limit must be 1..=5000"));
     }
     let kind = p.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()).map(str::to_ascii_lowercase);
+    if p.function.is_some() && kind.as_deref() != Some("local") {
+        return Err(ToolError::invalid("function applies only with kind local"));
+    }
+    let want_locals = kind.as_deref() == Some("local");
     let (want_types, want_vars, wanted): (bool, bool, Option<Kind>) = match kind.as_deref() {
         None => (true, false, None),
         Some("all") => (true, true, None),
         Some("variable") => (false, true, None),
+        Some("local") => (false, false, None),
         Some(k) => match Kind::parse(k) {
             Some(k) => (true, false, Some(k)),
             None => return Err(ToolError::invalid(format!("kind {k:?} is not one of the listed kinds"))),
         },
     };
-    let (input, t) = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries)?;
+    let (input, t, reference) = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries, want_locals)?;
     let needle = p.contains.as_deref().map(str::to_lowercase);
     let hit = |name: &Option<String>| needle.as_ref().is_none_or(|n| name.as_deref().is_some_and(|s| s.to_lowercase().contains(n.as_str())));
     let default_kinds = [Kind::Struct, Kind::Class, Kind::Union, Kind::Enum, Kind::Base, Kind::Typedef];
-    let mut items: Vec<(bool, usize)> = Vec::new();
+    let mut items: Vec<(u8, usize)> = Vec::new();
     if want_types {
         for (i, d) in t.dies.iter().enumerate() {
             let kind_ok = match (wanted, kind.as_deref()) {
@@ -243,38 +356,67 @@ fn native_dwarf_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
                 _ => default_kinds.contains(&d.kind),
             };
             if kind_ok && (hit(&d.name) || (d.qualified_name.is_some() && hit(&d.qualified_name))) {
-                items.push((false, i));
+                items.push((0, i));
+            }
+        }
+    }
+    if want_locals {
+        let (fname, faddr) = match p.function.as_deref() {
+            Some(f) => function_filter(f)?,
+            None => (None, None),
+        };
+        for (i, l) in t.locals.iter().enumerate() {
+            let f = t.functions.get(l.function);
+            let fn_ok = match (&fname, faddr) {
+                (Some(n), _) => f.and_then(|f| f.name.as_deref()).is_some_and(|s| s.to_lowercase().contains(n.as_str())),
+                (None, Some(a)) => f.and_then(|f| f.low_pc) == Some(a),
+                (None, None) => true,
+            };
+            if fn_ok && hit(&l.name) {
+                items.push((2, i));
             }
         }
     }
     if want_vars {
         for (i, g) in t.globals.iter().enumerate() {
             if hit(&g.name) {
-                items.push((true, i));
+                items.push((1, i));
             }
         }
     }
-    let rows: Vec<Value> = items.iter().skip(p.offset).take(p.limit).map(|(v, i)| if *v { var_row(&t, *i) } else { type_row(&t, *i) }).collect();
+    let rows: Vec<Value> = items
+        .iter()
+        .skip(p.offset)
+        .take(p.limit)
+        .map(|(v, i)| match *v {
+            1 => var_row(&t, *i),
+            2 => local_row(&t, *i),
+            _ => type_row(&t, *i),
+        })
+        .collect();
     let cov = Coverage::page(rows.len() as u64, items.len() as u64, p.offset as u64);
-    let (mut lims, partial_read) = base_limits(&t, p.max_entries);
+    let (mut lims, partial_read) = base_limits(&t, p.max_entries, want_locals, reference.as_ref());
     if t.has_debug_info() && items.is_empty() {
-        lims.push(absence("no_match", "Nothing in the DWARF data matches the filter."));
+        lims.push(absence("no_match", "Nothing in the debug data matches the filter."));
     }
+    let pdb = t.format == DebugFormat::Pdb;
     let summary = if !t.has_debug_info() {
         "No DWARF debug information in this file.".to_string()
     } else {
         format!(
-            "{} matching entr{} ({} types and {} global variables read from {} compile unit(s)).",
+            "{} matching entr{} ({} types, {} global variables{} read from {}).",
             items.len(),
             if items.len() == 1 { "y" } else { "ies" },
             t.dies.len(),
             t.globals.len(),
-            t.total_units
+            if want_locals { format!(", {} functions and {} locals", t.functions.len(), t.locals.len()) } else { String::new() },
+            if pdb { "the PDB".to_string() } else { format!("{} compile unit(s)", t.total_units) }
         )
     };
     let result = json!({
-        "path": input.path, "has_dwarf": t.has_debug_info(), "sections_found": t.sections_found, "compile_units": t.total_units,
-        "types_read": t.dies.len(), "variables_read": t.globals.len(), "entries_read": t.dies_read, "matching": items.len(), "entries": rows,
+        "path": input.path, "format": if pdb { "pdb" } else { "dwarf" }, "has_dwarf": t.has_debug_info() && !pdb, "sections_found": t.sections_found, "compile_units": t.total_units,
+        "type_units": t.type_units, "types_read": t.dies.len(), "variables_read": t.globals.len(), "functions_read": t.functions.len(), "locals_read": t.locals.len(),
+        "entries_read": t.dies_read, "matching": items.len(), "entries": rows, "pdb": t.pdb, "pdb_reference": reference,
     });
     finish(ctx, "native_dwarf_types_list", &input, params_json(&p), result, summary, partial(cov, partial_read), lims)
 }
@@ -307,8 +449,8 @@ fn native_dwarf_type_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     };
     let die_offset = p.die_offset.as_deref().map(parse_address).transpose()?;
     let address = p.address.as_deref().map(parse_address).transpose()?;
-    let (input, t) = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries)?;
-    let (mut lims, partial_read) = base_limits(&t, p.max_entries);
+    let (input, t, reference) = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries, false)?;
+    let (mut lims, partial_read) = base_limits(&t, p.max_entries, false, reference.as_ref());
     let mut cov_partial = partial_read;
 
     // What was asked for: the types to show (one entry offset each) and extra result fields.
@@ -382,7 +524,7 @@ fn native_dwarf_type_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         let cand = |l: &craft_anything_formats::dwarf_type_layout::TypeLayout| json!({"die_offset": format!("{:#x}", l.die_offset), "kind": l.kind.word(), "size": l.size, "unit": l.unit.as_ref().and_then(|u| u.name.clone()), "incomplete": l.incomplete});
         match groups.len() {
             0 => {
-                summary = format!("No type named {name:?} in the DWARF data.");
+                summary = format!("No type named {name:?} in the debug data.");
                 if t.has_debug_info() {
                     lims.push(absence("no_such_type", "No struct, class, union, enum, base or typedef entry has exactly that name."));
                 }
@@ -406,7 +548,8 @@ fn native_dwarf_type_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         }
     }
 
-    let mut result = json!({"path": input.path, "has_dwarf": t.has_debug_info(), "found": shown.is_some()});
+    let pdb = t.format == DebugFormat::Pdb;
+    let mut result = json!({"path": input.path, "format": if pdb { "pdb" } else { "dwarf" }, "has_dwarf": t.has_debug_info() && !pdb, "found": shown.is_some(), "pdb_reference": reference});
     if let (Some(off), Some(obj)) = (shown, result.as_object_mut())
         && let Some(l) = t.layout(off)
     {
@@ -518,5 +661,86 @@ mod tests {
         assert!(l["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "no_dwarf"));
         let e = engine_with("junk.bin", b"plain text here");
         assert!(!call_err(&e, "native_dwarf_types_list", json!({})).message.is_empty());
+    }
+
+    #[test]
+    fn a_pdb_file_lists_types_globals_and_locals_and_says_what_it_is() {
+        let e = engine_with("game.pdb", &craft_anything_testkit::pdb_static::game_pdb());
+        let l = call(&e, "native_dwarf_types_list", json!({"contains": "Vec2"}));
+        assert_eq!(l["result"]["format"], "pdb");
+        assert!(l["result"]["matching"].as_u64() >= Some(1));
+        assert!(l["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "pdb_only"));
+        let r = call(&e, "native_dwarf_type_show", json!({"name": "game::Vec2", "c_declaration": true}));
+        assert_eq!(r["result"]["found"], true);
+        assert_eq!(r["result"]["type"]["fields"].as_array().unwrap().len(), 2);
+        assert_eq!(r["result"]["c_declaration"]["size_matches"], true);
+        // A global found by its relative virtual address gives its type.
+        let a = call(&e, "native_dwarf_type_show", json!({"address": "0x1020"}));
+        assert_eq!(a["result"]["found"], true);
+        assert_eq!(a["result"]["variables"][0]["name"], "game::origin");
+        // Locals only on request, per function, with their location kind.
+        let loc = call(&e, "native_dwarf_types_list", json!({"kind": "local", "function": "add"}));
+        let rows = loc["result"]["entries"].as_array().unwrap();
+        assert!(rows.len() >= 3);
+        assert!(rows.iter().any(|r| r["name"] == "a" && r["parameter"] == true && r["location"]["kind"] == "frame_offset"));
+        assert!(rows.iter().any(|r| r["name"] == "tmp" && r["location"]["kind"] == "location_list"));
+        let none = call(&e, "native_dwarf_types_list", json!({"kind": "local", "function": "no_such_function"}));
+        assert_eq!(none["result"]["matching"], 0);
+        assert!(call_err(&e, "native_dwarf_types_list", json!({"function": "add"})).message.contains("kind local"));
+        // The default listing never mixes locals in.
+        let all = call(&e, "native_dwarf_types_list", json!({"kind": "all", "limit": 5000}));
+        assert!(all["result"]["entries"].as_array().unwrap().iter().all(|r| r["kind"] != "local"));
+    }
+
+    /// A minimal PE32+ whose debug directory holds one CodeView record (own work, from the PE
+    /// format description): GUID 00112233-4455-6677-8899-aabbccddeeff, age 3.
+    fn pe_with_codeview() -> Vec<u8> {
+        let mut f = vec![0u8; 0x400];
+        let put = |f: &mut Vec<u8>, at: usize, bytes: &[u8]| f[at..at + bytes.len()].copy_from_slice(bytes);
+        put(&mut f, 0, b"MZ");
+        put(&mut f, 0x3c, &0x40u32.to_le_bytes());
+        put(&mut f, 0x40, b"PE\0\0");
+        put(&mut f, 0x44, &0x8664u16.to_le_bytes());
+        put(&mut f, 0x46, &1u16.to_le_bytes());
+        put(&mut f, 0x54, &0xf0u16.to_le_bytes());
+        put(&mut f, 0x56, &0x22u16.to_le_bytes());
+        let opt = 0x58;
+        put(&mut f, opt, &0x20bu16.to_le_bytes());
+        put(&mut f, opt + 24, &0x1_4000_0000u64.to_le_bytes());
+        put(&mut f, opt + 32, &0x1000u32.to_le_bytes());
+        put(&mut f, opt + 36, &0x200u32.to_le_bytes());
+        put(&mut f, opt + 60, &0x2000u32.to_le_bytes());
+        put(&mut f, opt + 64, &0x200u32.to_le_bytes());
+        put(&mut f, opt + 108, &16u32.to_le_bytes());
+        put(&mut f, opt + 112 + 6 * 8, &0x1000u32.to_le_bytes());
+        put(&mut f, opt + 112 + 6 * 8 + 4, &28u32.to_le_bytes());
+        let sec = opt + 0xf0;
+        put(&mut f, sec, b".rdata\0\0");
+        put(&mut f, sec + 8, &0x100u32.to_le_bytes());
+        put(&mut f, sec + 12, &0x1000u32.to_le_bytes());
+        put(&mut f, sec + 16, &0x200u32.to_le_bytes());
+        put(&mut f, sec + 20, &0x200u32.to_le_bytes());
+        put(&mut f, sec + 36, &0x4000_0040u32.to_le_bytes());
+        // The debug directory entry, then the CodeView record it points at.
+        let d = 0x200;
+        put(&mut f, d + 12, &2u32.to_le_bytes());
+        let rsds: Vec<u8> = [b"RSDS".to_vec(), (0u8..16).map(|b| b * 0x11).collect(), 3u32.to_le_bytes().to_vec(), b"C:\\build\\game.pdb\0".to_vec()].concat();
+        put(&mut f, d + 16, &(rsds.len() as u32).to_le_bytes());
+        put(&mut f, d + 20, &0x101cu32.to_le_bytes());
+        put(&mut f, d + 24, &0x21cu32.to_le_bytes());
+        put(&mut f, 0x21c, &rsds);
+        f
+    }
+
+    #[test]
+    fn a_pe_file_says_where_its_pdb_is_without_opening_it() {
+        let e = engine_with("game.exe", &pe_with_codeview());
+        let l = call(&e, "native_dwarf_types_list", json!({}));
+        let r = &l["result"]["pdb_reference"];
+        assert_eq!(r["age"], 3);
+        assert!(r["path"].as_str().unwrap().ends_with("game.pdb"));
+        assert!(r["guid"].as_str().unwrap().starts_with("33221100-5544-7766-8899-aabbccddeeff"));
+        assert_eq!(l["result"]["has_dwarf"], false);
+        assert!(l["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "pdb_not_opened"));
     }
 }

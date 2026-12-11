@@ -76,6 +76,9 @@ pub mod packed;
 mod packed_carrier;
 pub mod packed_carriers;
 pub mod pcap;
+pub mod pdb_types;
+#[cfg(test)]
+mod pdb_types_tests;
 pub mod pe;
 pub mod pe_loadcfg;
 pub mod pe_overlay;

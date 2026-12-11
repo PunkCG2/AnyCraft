@@ -29,6 +29,7 @@ pub mod ntfs;
 pub mod packages;
 pub mod packed;
 pub mod pcap;
+pub mod pdb_static;
 pub mod program_facts;
 pub mod sbpf;
 pub mod sectionless;

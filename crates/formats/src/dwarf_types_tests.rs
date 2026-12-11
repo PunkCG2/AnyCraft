@@ -12,6 +12,17 @@ enum V {
     R(usize),
     X(Vec<u8>),
     F,
+    /// DW_FORM_ref_sig8
+    Sig(u64),
+    /// DW_FORM_addr (8 bytes)
+    A(u64),
+}
+
+/// What kind of unit `build_unit` writes.
+enum Unit {
+    Cu,
+    /// A type unit with this signature whose type is the given node.
+    Type(u64, usize),
 }
 
 struct N {
@@ -62,6 +73,10 @@ const EXTERNAL: u8 = 0x3f;
 
 /// Returns (.debug_abbrev, .debug_info) for one unit of the given DWARF version (4 or 5).
 fn build(nodes: &[N], version: u16) -> (Vec<u8>, Vec<u8>) {
+    build_unit(nodes, version, &Unit::Cu, 0)
+}
+
+fn build_unit(nodes: &[N], version: u16, unit: &Unit, abbrev_offset: u32) -> (Vec<u8>, Vec<u8>) {
     let mut abbrevs: Vec<Vec<u8>> = Vec::new();
     let mut codes = Vec::new();
     for (i, nd) in nodes.iter().enumerate() {
@@ -78,6 +93,8 @@ fn build(nodes: &[N], version: u16) -> (Vec<u8>, Vec<u8>) {
                 V::R(_) => 0x13,
                 V::X(_) => 0x18,
                 V::F => 0x19,
+                V::Sig(_) => 0x20,
+                V::A(_) => 0x01,
             });
         }
         a.extend_from_slice(&[0, 0]);
@@ -96,7 +113,7 @@ fn build(nodes: &[N], version: u16) -> (Vec<u8>, Vec<u8>) {
         abbrev.extend_from_slice(a);
     }
     abbrev.push(0);
-    let header = if version >= 5 { 12 } else { 11 };
+    let header = (if version >= 5 { 12 } else { 11 }) + if matches!(unit, Unit::Type(..)) { 12 } else { 0 };
     let emit = |offs: &[usize]| -> (Vec<u8>, Vec<usize>) {
         let mut body = Vec::new();
         let mut at_offsets = Vec::new();
@@ -122,6 +139,7 @@ fn build(nodes: &[N], version: u16) -> (Vec<u8>, Vec<u8>) {
                         body.extend_from_slice(x);
                     }
                     V::F => {}
+                    V::Sig(x) | V::A(x) => body.extend_from_slice(&x.to_le_bytes()),
                 }
             }
             open = nd.depth + usize::from(nodes.get(i + 1).is_some_and(|x| x.depth > nd.depth));
@@ -137,12 +155,17 @@ fn build(nodes: &[N], version: u16) -> (Vec<u8>, Vec<u8>) {
     let mut info = Vec::new();
     let mut rest = Vec::new();
     rest.extend_from_slice(&version.to_le_bytes());
+    let unit_type = if matches!(unit, Unit::Type(..)) { 2 } else { 1 };
     if version >= 5 {
-        rest.extend_from_slice(&[1, 8]);
-        rest.extend_from_slice(&0u32.to_le_bytes());
+        rest.extend_from_slice(&[unit_type, 8]);
+        rest.extend_from_slice(&abbrev_offset.to_le_bytes());
     } else {
-        rest.extend_from_slice(&0u32.to_le_bytes());
+        rest.extend_from_slice(&abbrev_offset.to_le_bytes());
         rest.push(8);
+    }
+    if let Unit::Type(sig, node) = unit {
+        rest.extend_from_slice(&sig.to_le_bytes());
+        rest.extend_from_slice(&(offs.get(*node).copied().unwrap_or(0) as u32).to_le_bytes());
     }
     rest.extend(body);
     info.extend_from_slice(&(rest.len() as u32).to_le_bytes());
@@ -351,7 +374,7 @@ fn repeated_names_give_every_candidate_and_the_die_cap_is_reported() {
     assert!(t.find_types("enum dup", None).is_empty());
 
     let (a, i) = build(&fixture(), 4);
-    let capped = read(&image(a, i), Limits { max_dies: 5 }).unwrap();
+    let capped = read(&image(a, i), Limits { max_dies: 5, ..Limits::default() }).unwrap();
     assert!(capped.die_cap_hit);
     assert!(capped.dies.len() < t.dies.len());
 }
@@ -452,5 +475,146 @@ fn c_declarations_keep_member_positions_the_c_reader_would_not_choose() {
         let d = t.c_declaration(die_named(&t, name)).unwrap();
         assert!(d.parses, "{name}: {:?}", d.parse_error);
         assert_eq!(d.size_matches, Some(true), "{name}: {}", d.text);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Type units and function-local variables (fixtures are our own work, assembled byte by byte)
+
+const SIGNATURE: u8 = 0x69;
+const LOW_PC: u8 = 0x11;
+const FORMAL: u8 = 0x05;
+const LEXICAL_BLOCK: u8 = 0x0b;
+const TYPE_UNIT_TAG: u8 = 0x41;
+
+fn image_with(sections: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut spec = Spec::new(3, 62);
+    for (name, bytes) in sections {
+        spec.add(Sec::new(name, tk::SHT_PROGBITS, bytes.clone()).not_alloc());
+    }
+    tk::build(&spec)
+}
+
+/// A type unit holding `struct vec { int x; int y; }` (signature 0x1122334455667788) and a unit
+/// that refers to it only by signature: a variable, a pointer type and a stub declaration.
+fn type_unit_image(version: u16) -> Vec<u8> {
+    const SIG: u64 = 0x1122_3344_5566_7788;
+    let tu = vec![
+        n(TYPE_UNIT_TAG, 0, vec![]),
+        n(STRUCT, 1, vec![(NAME, V::S("vec")), (SIZE, V::B(8))]),
+        n(MEMBER, 2, vec![(NAME, V::S("x")), (TYPE, V::R(4)), (LOC, V::B(0))]),
+        n(MEMBER, 2, vec![(NAME, V::S("y")), (TYPE, V::R(4)), (LOC, V::B(4))]),
+        n(BASE, 1, vec![(NAME, V::S("int")), (SIZE, V::B(4)), (ENC, V::B(5))]),
+    ];
+    let cu = vec![
+        n(CU, 0, vec![(NAME, V::S("main.cpp"))]),
+        n(VARIABLE, 1, vec![(NAME, V::S("g_vec")), (TYPE, V::Sig(SIG)), (LOCATION, V::X(addr_expr(0x40_5000))), (EXTERNAL, V::F)]),
+        n(PTR, 1, vec![(SIZE, V::B(8)), (TYPE, V::Sig(SIG))]),
+        n(VARIABLE, 1, vec![(NAME, V::S("g_lost")), (TYPE, V::Sig(0xdead)), (LOCATION, V::X(addr_expr(0x40_5100)))]),
+        // A declaration that names the type unit's type by signature, and a pointer to it.
+        n(STRUCT, 1, vec![(NAME, V::S("vec")), (DECLARATION, V::F), (SIGNATURE, V::Sig(SIG))]),
+        n(PTR, 1, vec![(SIZE, V::B(8)), (TYPE, V::R(4))]),
+    ];
+    let (a_cu, i_cu) = build_unit(&cu, version, &Unit::Cu, 0);
+    let (a_tu, i_tu) = build_unit(&tu, version, &Unit::Type(SIG, 1), a_cu.len() as u32);
+    let abbrev = [a_cu, a_tu].concat();
+    if version >= 5 {
+        image_with(&[(".debug_abbrev", abbrev), (".debug_info", [i_cu, i_tu].concat())])
+    } else {
+        image_with(&[(".debug_abbrev", abbrev), (".debug_info", i_cu), (".debug_types", i_tu)])
+    }
+}
+
+#[test]
+fn type_units_resolve_signature_references_in_both_dwarf_versions() {
+    for version in [4, 5] {
+        let t = read(&type_unit_image(version), Limits::default()).unwrap();
+        assert_eq!(t.type_units, 1, "version {version}");
+        let g = t.globals.iter().find(|g| g.name.as_deref() == Some("g_vec")).expect("g_vec");
+        // The variable's type is the struct inside the type unit, so the layout is complete.
+        assert_eq!(t.size_of(g.ty), Some(8), "version {version}");
+        let l = t.layout(g.ty.unwrap()).unwrap();
+        assert_eq!(l.fields.len(), 2);
+        assert!(l.fields[1].offset > l.fields[0].offset);
+        assert_eq!(t.find_types("vec", None).len(), 1);
+        // A signature no unit provides stays unresolved and is counted, not guessed.
+        let lost = t.globals.iter().find(|g| g.name.as_deref() == Some("g_lost")).expect("g_lost");
+        assert_eq!(t.size_of(lost.ty), None);
+        assert_eq!(t.unresolved_signatures, 1);
+        // A pointer by signature and a pointer to the declaration stub both reach the definition.
+        let ptrs: Vec<_> = t.dies.iter().filter(|d| d.kind == Kind::Pointer).collect();
+        assert_eq!(ptrs.len(), 2);
+        assert!(ptrs.iter().all(|p| t.size_of(p.target) == Some(8)));
+        if version == 4 {
+            assert!(t.die(g.ty.unwrap()).unwrap().offset >= crate::dwarf_types::TYPES_BASE);
+            assert!(t.sections_found.iter().any(|s| s == ".debug_types"));
+        }
+    }
+}
+
+fn locals_image() -> Vec<u8> {
+    let nodes = vec![
+        n(CU, 0, vec![(NAME, V::S("t.c"))]),
+        n(BASE, 1, vec![(NAME, V::S("int")), (SIZE, V::B(4)), (ENC, V::B(5))]),
+        n(SUBPROGRAM, 1, vec![(NAME, V::S("compute")), (LOW_PC, V::A(0x40_1000)), (EXTERNAL, V::F)]),
+        n(FORMAL, 2, vec![(NAME, V::S("n")), (TYPE, V::R(1)), (LOCATION, V::X(vec![0x91, 0x6c]))]),
+        n(VARIABLE, 2, vec![(NAME, V::S("acc")), (TYPE, V::R(1)), (LOCATION, V::X(vec![0x50]))]),
+        n(LEXICAL_BLOCK, 2, vec![]),
+        n(VARIABLE, 3, vec![(NAME, V::S("inner")), (TYPE, V::R(1)), (LOCATION, V::X(addr_expr(0x40_3010)))]),
+        n(VARIABLE, 3, vec![(NAME, V::S("gone")), (TYPE, V::R(1))]),
+        n(SUBPROGRAM, 1, vec![(NAME, V::S("other")), (LOW_PC, V::A(0x40_2000))]),
+        n(VARIABLE, 2, vec![(NAME, V::S("tmp")), (TYPE, V::R(1)), (LOCATION, V::X(vec![0x76, 0x08]))]),
+        n(VARIABLE, 1, vec![(NAME, V::S("g_top")), (TYPE, V::R(1)), (LOCATION, V::X(addr_expr(0x40_3000)))]),
+    ];
+    let (a, i) = build(&nodes, 4);
+    image(a, i)
+}
+
+#[test]
+fn locals_are_kept_per_function_with_their_location_and_never_become_globals() {
+    use crate::dwarf_types::LocalLocation as L;
+    let t = read(&locals_image(), Limits { locals: true, ..Limits::default() }).unwrap();
+    assert_eq!(t.functions.len(), 2);
+    let by_name = |n: &str| t.locals.iter().find(|l| l.name.as_deref() == Some(n)).unwrap_or_else(|| panic!("{n}"));
+    assert_eq!(by_name("n").location, L::FrameOffset { offset: -20 });
+    assert_eq!(by_name("n").parameter, Some(true));
+    assert_eq!(by_name("acc").location, L::Register { register: 0, register_name: None });
+    assert_eq!(by_name("acc").parameter, Some(false));
+    assert_eq!(by_name("inner").location, L::FixedAddress { address: 0x40_3010 });
+    assert_eq!(by_name("gone").location, L::NoLocation);
+    assert_eq!(by_name("tmp").location, L::RegisterOffset { register: 6, offset: 8, register_name: None });
+    // A local belongs to the function around it, including through a lexical block.
+    let f_of = |n: &str| t.functions[by_name(n).function].name.clone();
+    assert_eq!(f_of("inner").as_deref(), Some("compute"));
+    assert_eq!(f_of("tmp").as_deref(), Some("other"));
+    assert_eq!(t.functions[by_name("n").function].low_pc, Some(0x40_1000));
+    // Only the file-scope variable is a global; locals, static ones included, never answer an
+    // address lookup.
+    assert_eq!(t.globals.len(), 1);
+    assert!(t.globals_at(0x40_3010).is_empty());
+    assert_eq!(t.globals_at(0x40_3000).len(), 1);
+    // Without the option nothing about functions is kept.
+    let plain = read(&locals_image(), Limits::default()).unwrap();
+    assert!(plain.locals.is_empty() && plain.functions.is_empty());
+}
+
+#[test]
+fn hostile_type_unit_and_locals_data_never_panics() {
+    let img = type_unit_image(4);
+    let limits = Limits { locals: true, ..Limits::default() };
+    for cut in (0..img.len()).step_by(7) {
+        let _ = read(&img[..cut], limits);
+    }
+    for img in [type_unit_image(4), type_unit_image(5), locals_image()] {
+        for pos in (0..img.len()).step_by(3) {
+            let mut bad = img.clone();
+            bad[pos] ^= 0xff;
+            if let Ok(t) = read(&bad, limits) {
+                for d in &t.dies {
+                    let _ = t.layout(d.offset);
+                    let _ = t.c_declaration(d.offset);
+                }
+            }
+        }
     }
 }

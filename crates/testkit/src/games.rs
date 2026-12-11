@@ -988,3 +988,242 @@ pub fn dol_image() -> Vec<u8> {
     v.extend([0x11u8; 0x40]);
     v
 }
+
+/// The shape of a test IL2CPP program ([`il2cpp_elf`]).
+#[derive(Debug, Clone)]
+pub struct Il2cppProgramSample {
+    /// Also write a metadata registration with generic instances.
+    pub generic: bool,
+    /// Code registration with the extra generic-adjustor pointer (the later layout).
+    pub adjustor: bool,
+    /// Store the module table's pointer as an ELF relative relocation (zero in the file).
+    pub relocated: bool,
+    /// The two modules' names, in the order of the metadata's images.
+    pub module_names: [&'static str; 2],
+}
+
+impl Default for Il2cppProgramSample {
+    fn default() -> Self {
+        Il2cppProgramSample { generic: true, adjustor: true, relocated: false, module_names: ["mscorlib.dll", "Assembly-CSharp.dll"] }
+    }
+}
+
+/// A test program and the addresses it holds.
+#[derive(Debug, Clone)]
+pub struct Il2cppProgram {
+    pub bytes: Vec<u8>,
+    /// Native address of Enemy.Update (metadata method 0), and of Player..ctor and
+    /// Player.TakeDamage (1 and 3), which share one. Player.Update (2) has no body.
+    pub first: u64,
+    pub shared: u64,
+    /// Generic instance addresses: 0 and 2 are at these; 1 has no body.
+    pub generic_first: u64,
+    pub generic_second: u64,
+}
+
+/// Little builder for a block of 8-byte-aligned words at a known address.
+struct Words {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl Words {
+    fn here(&self) -> u64 {
+        self.base + self.bytes.len() as u64
+    }
+
+    fn q(&mut self, v: u64) -> u64 {
+        let at = self.here();
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+        at
+    }
+
+    fn d(&mut self, v: u32) {
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn pad(&mut self) {
+        while !self.bytes.len().is_multiple_of(8) {
+            self.bytes.push(0);
+        }
+    }
+
+    fn text(&mut self, s: &str) -> u64 {
+        let at = self.here();
+        self.bytes.extend_from_slice(s.as_bytes());
+        self.bytes.push(0);
+        self.pad();
+        at
+    }
+}
+
+/// A 64-bit little-endian x86-64 ELF holding the structures IL2CPP's generated code keeps, for the
+/// metadata [`il2cpp_metadata`] makes: two modules (mscorlib.dll with no methods, Assembly-CSharp.dll
+/// with four method addresses, one of them zero), and for `generic` a metadata registration with
+/// three generic method instances. Own work: laid out by hand from the public structure shapes.
+pub fn il2cpp_elf(s: &Il2cppProgramSample) -> Il2cppProgram {
+    const BASE: u64 = 0x40_0000;
+    const TEXT: u64 = 0x100;
+    const DATA: u64 = 0x200;
+    let mut w = Words { base: BASE + DATA, bytes: Vec::new() };
+    let (first, shared) = (BASE + TEXT + 0x10, BASE + TEXT + 0x20);
+    let (generic_first, generic_second) = (BASE + TEXT + 0x30, BASE + TEXT + 0x40);
+
+    let names = [w.text(s.module_names[0]), w.text(s.module_names[1])];
+    let methods = w.q(first);
+    w.q(shared);
+    w.q(0);
+    w.q(shared);
+    let mut module_ptrs = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        module_ptrs.push(w.q(*name));
+        w.d(if i == 1 { 4 } else { 0 });
+        w.d(0);
+        w.q(if i == 1 { methods } else { 0 });
+        for _ in 0..4 {
+            w.q(0);
+        }
+    }
+    let array = w.here();
+    w.q(module_ptrs[0]);
+    w.q(module_ptrs[1]);
+
+    // Generic part: types, instances, specs, table, method addresses.
+    let mut generic_pointers = 0u64;
+    if s.generic {
+        let type_record = |w: &mut Words, kind: u32, data: u64| {
+            let at = w.q(data);
+            w.d(kind << 16);
+            w.d(0);
+            at
+        };
+        let t_int = type_record(&mut w, 8, 0);
+        let t_string = type_record(&mut w, 14, 0);
+        let t_player = type_record(&mut w, 18, 2);
+        let t_array = type_record(&mut w, 29, t_string);
+        let types = w.q(t_int);
+        w.q(t_string);
+        w.q(t_player);
+        w.q(t_array);
+        let inst = |w: &mut Words, arg: u64| {
+            let argv = w.q(arg);
+            let at = w.here();
+            w.d(1);
+            w.d(0);
+            w.q(argv);
+            at
+        };
+        let insts_at = [inst(&mut w, t_int), inst(&mut w, t_player), inst(&mut w, t_array)];
+        let insts = w.q(insts_at[0]);
+        w.q(insts_at[1]);
+        w.q(insts_at[2]);
+        let specs = w.here();
+        for (method, class, method_inst) in [(2i32, -1i32, 0i32), (3, -1, 1), (0, 2, -1)] {
+            w.d(method as u32);
+            w.d(class as u32);
+            w.d(method_inst as u32);
+        }
+        w.pad();
+        let table = w.here();
+        for k in 0..3u32 {
+            for v in [k, k, 0, 0] {
+                w.d(v);
+            }
+        }
+        generic_pointers = w.q(generic_first);
+        w.q(0);
+        w.q(generic_second);
+        let filler = w.q(0);
+        for (count, ptr) in [(0, 0), (3, insts), (3, table), (4, types), (3, specs), (3, filler), (3, filler), (0, 0)] {
+            w.q(count);
+            w.q(ptr);
+        }
+    }
+
+    // The code registration: the module table is its last pair.
+    let mut code = vec![(0u64, 0u64)]; // reverse P/Invoke wrappers
+    code.push((if s.generic { 3 } else { 0 }, generic_pointers));
+    let mut words: Vec<u64> = code.iter().flat_map(|(c, p)| [*c, *p]).collect();
+    if s.adjustor {
+        words.push(0);
+    }
+    // Invoker pointers, unresolved calls, interop data and WinRT factories: empty.
+    words.extend([0; 8]);
+    for v in words {
+        w.q(v);
+    }
+    w.q(2);
+    let table_word = w.q(if s.relocated { 0 } else { array });
+
+    let data_len = w.bytes.len();
+    let data = w.bytes;
+    let rela = (table_word, array);
+
+    // File: header, .text, .data, [.rela.dyn], .shstrtab, section headers.
+    let mut out = vec![0u8; DATA as usize];
+    out[TEXT as usize..DATA as usize].fill(0xcc);
+    out.extend_from_slice(&data);
+    while !out.len().is_multiple_of(8) {
+        out.push(0);
+    }
+    let rela_off = out.len();
+    if s.relocated {
+        out.extend_from_slice(&rela.0.to_le_bytes());
+        out.extend_from_slice(&8u64.to_le_bytes());
+        out.extend_from_slice(&rela.1.to_le_bytes());
+    }
+    let rela_len = out.len() - rela_off;
+    let mut shstr = vec![0u8];
+    let mut name = |t: &str| {
+        let at = shstr.len() as u32;
+        shstr.extend_from_slice(t.as_bytes());
+        shstr.push(0);
+        at
+    };
+    let (n_text, n_data, n_rela, n_shstr) = (name(".text"), name(".data"), name(".rela.dyn"), name(".shstrtab"));
+    let shstr_off = out.len();
+    out.extend_from_slice(&shstr);
+    while !out.len().is_multiple_of(8) {
+        out.push(0);
+    }
+    let shoff = out.len();
+    let mut headers: Vec<[u64; 8]> = vec![[0; 8]];
+    // name | type<<32, flags, addr, offset, size, link | info<<32, align, entsize
+    headers.push([u64::from(n_text) | (1 << 32), 6, BASE + TEXT, TEXT, DATA - TEXT, 0, 16, 0]);
+    headers.push([u64::from(n_data) | (1 << 32), 3, BASE + DATA, DATA, data_len as u64, 0, 8, 0]);
+    if s.relocated {
+        headers.push([u64::from(n_rela) | (4 << 32), 2, 0, rela_off as u64, rela_len as u64, 0, 8, 24]);
+    }
+    headers.push([u64::from(n_shstr) | (3 << 32), 0, 0, shstr_off as u64, shstr.len() as u64, 0, 1, 0]);
+    let count = headers.len() as u16;
+    for h in &headers {
+        out.extend_from_slice(&((h[0] & 0xffff_ffff) as u32).to_le_bytes());
+        out.extend_from_slice(&((h[0] >> 32) as u32).to_le_bytes());
+        for v in &h[1..5] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&((h[5] & 0xffff_ffff) as u32).to_le_bytes());
+        out.extend_from_slice(&((h[5] >> 32) as u32).to_le_bytes());
+        out.extend_from_slice(&h[6].to_le_bytes());
+        out.extend_from_slice(&h[7].to_le_bytes());
+    }
+    // ELF header.
+    let mut head = Vec::new();
+    head.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    head.extend_from_slice(&[0; 8]);
+    head.extend_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    head.extend_from_slice(&62u16.to_le_bytes()); // x86-64
+    head.extend_from_slice(&1u32.to_le_bytes());
+    head.extend_from_slice(&[0; 8]); // entry
+    head.extend_from_slice(&[0; 8]); // program headers
+    head.extend_from_slice(&(shoff as u64).to_le_bytes());
+    head.extend_from_slice(&0u32.to_le_bytes());
+    head.extend_from_slice(&64u16.to_le_bytes());
+    head.extend_from_slice(&0u16.to_le_bytes());
+    head.extend_from_slice(&0u16.to_le_bytes());
+    head.extend_from_slice(&64u16.to_le_bytes());
+    head.extend_from_slice(&count.to_le_bytes());
+    head.extend_from_slice(&(count - 1).to_le_bytes());
+    out[..head.len()].copy_from_slice(&head);
+    Il2cppProgram { bytes: out, first, shared, generic_first, generic_second }
+}

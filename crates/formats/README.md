@@ -57,6 +57,7 @@ Verified across `storytold` repositories: **ASAR** (`asar.rs`) has no consumers 
 - **Game Engine Asset & Package Readers**
   - `godot_pck.rs` — Godot `.pck` resource packs
   - `il2cpp.rs` — Unity IL2CPP `global-metadata.dat`
+  - `il2cpp_link.rs` — links that metadata to the game's native program (method addresses, generic instances)
   - `unity_audio.rs`, `unity_bundle.rs`, `unity_serialized.rs`, `unity_texture.rs` — UnityFS bundles, `.assets`, Texture2D, AudioClip/FSB5
   - `unreal_iostore.rs`, `unreal_pak.rs`, `unreal_texture.rs` — Unreal `.utoc`/`.ucas`, `.pak`, `.uasset` cooked textures
   - `bptc.rs` — BPTC (BC6H/BC7) block texture decoder

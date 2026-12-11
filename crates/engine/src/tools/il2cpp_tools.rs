@@ -7,10 +7,11 @@ use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_p
 use craft_anything_evidence::{Authority, Confidence, Coverage, ErrorCode, Limitation, Location, ToolError};
 use craft_anything_formats::entropy;
 use craft_anything_formats::il2cpp::{self, Metadata, Reading};
+use craft_anything_formats::il2cpp_link::{self, Link, LinkError, Slot};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 const FILE_NAME: &str = "global-metadata.dat";
@@ -28,7 +29,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "game_unity_code_names_show",
         "Read a Unity game's IL2CPP metadata",
-        "Read a Unity IL2CPP global-metadata.dat (path: the file, or a game's folder, where it's found under *_Data/il2cpp_data/Metadata or Data/il2cpp_data/Metadata): the metadata version, its assemblies (images) and how many types, methods, fields and string literals it names. view picks a list to page: images, types (namespace, name, assembly, method and field counts), methods (name, declaring type, parameter count) strings (the string literals, each shown up to 4096 bytes) or generics (each generic type or method with its type parameters, for versions 24 to 31, checked for consistency; the generic instances a game uses are in its native program, not here); contains keeps rows holding that text (any case). Versions 24 (its later 264-byte-header form), 27, 29, 31 and 39 are read, each only after the file proves it fits; other versions give their header and say so. A version 39 image has no token shown (null). Many games change or encrypt this file: that's stated plainly and nothing is decrypted or guessed. Only names are here, with no code or addresses.",
+        "Read a Unity IL2CPP global-metadata.dat (path: the file, or a game's folder, where it's found under *_Data/il2cpp_data/Metadata or Data/il2cpp_data/Metadata): the metadata version, its assemblies (images) and how many types, methods, fields and string literals it names. view picks a list to page: images, types (namespace, name, assembly, method and field counts), methods (name, declaring type, parameter count) strings (the string literals, each shown up to 4096 bytes) or generics (each generic type or method with its type parameters, for versions 24 to 31, checked for consistency; the generic instances a game uses are in its native program, not here); contains keeps rows holding that text (any case). Versions 24 (its later 264-byte-header form), 27, 29, 31 and 39 are read, each only after the file proves it fits; other versions give their header and say so. A version 39 image has no token shown (null). Many games change or encrypt this file: that's stated plainly and nothing is decrypted or guessed. With program (absolute path of the game's GameAssembly.dll, libil2cpp.so or the Mach-O inside UnityFramework; 64-bit little-endian only) the metadata is linked to the native code: the program is searched for IL2CPP's code generation module table (a count equal to the assemblies, each module named as one of them) and each method's native address is read from its assembly's table by token row. Views: addresses (every method with its native address; a zero slot is listed as having no body, shared addresses keep every method) and generic_instances (versions 27, 29 and 31 only: generic method instances with their type arguments and addresses; 24 and 39 say plainly they aren't read). Addresses work for metadata 24 (24.2 and later programs), 27, 29 and 31; version 39 isn't linked because its module layout hasn't been checked. A program that doesn't match gives a plain \"couldn't link\" reason and no guess; chained-fixup Mach-O and packed-relocation ELF programs can't be read. Without program only names are given.",
         "See the names of the code inside a Unity game built with IL2CPP, even though the code itself is compiled.",
         Toolset::Formats,
         Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
@@ -50,6 +51,10 @@ pub enum View {
     Strings,
     /// Generic types and methods with their type parameters (not the instances a game uses).
     Generics,
+    /// Every method with its native address (needs program).
+    Addresses,
+    /// Generic method instances with their native addresses (needs program).
+    GenericInstances,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -57,12 +62,15 @@ pub enum View {
 pub struct MetadataParams {
     /// Absolute path of global-metadata.dat, or of a game's folder to find it in.
     pub path: String,
-    /// What to list: summary (the default), images, types, methods, strings or generics.
+    /// What to list: summary (the default), images, types, methods, strings, generics, addresses or generic_instances.
     #[serde(default)]
     pub view: View,
     /// Keep only rows holding this text (any case).
     #[serde(default)]
     pub contains: Option<String>,
+    /// Absolute path of the game's native program (GameAssembly.dll, libil2cpp.so or the UnityFramework Mach-O) to link the metadata to.
+    #[serde(default)]
+    pub program: Option<String>,
     /// First matching row of the page.
     #[serde(default)]
     pub offset: usize,
@@ -150,7 +158,7 @@ fn rows<T: Serialize>(
 }
 
 /// One view's page of rows and how many matched.
-fn view_rows(ctx: &Ctx<'_>, m: &Metadata<'_>, p: &MetadataParams) -> Result<(Vec<Value>, usize), ToolError> {
+fn view_rows(ctx: &Ctx<'_>, m: &Metadata<'_>, link: Option<&Link>, p: &MetadataParams) -> Result<(Vec<Value>, usize), ToolError> {
     match p.view {
         View::Summary | View::Images => rows(ctx, m.image_count(), |i| m.image(i), |im| im.name.clone(), p),
         View::Types => rows(
@@ -215,11 +223,160 @@ fn view_rows(ctx: &Ctx<'_>, m: &Metadata<'_>, p: &MetadataParams) -> Result<(Vec
                 p,
             )
         }
+        View::Addresses => {
+            let Some(link) = link else { return Ok((Vec::new(), 0)) };
+            rows(
+                ctx,
+                m.method_count(),
+                |i| {
+                    let method = m.method(i)?;
+                    let owner = usize::try_from(method.type_index).ok().and_then(|t| m.type_def(t)).map(|t| t.full_name());
+                    let mut row = json!({"index": method.index, "name": method.name, "type": owner, "token": method.token});
+                    add_slot(&mut row, link.methods.get(i).copied().unwrap_or(Slot::Unlisted("it has no slot")));
+                    Some(row)
+                },
+                |v| {
+                    format!(
+                        "{} {} {}",
+                        v["type"].as_str().unwrap_or_default(),
+                        v["name"].as_str().unwrap_or_default(),
+                        v["address"].as_str().unwrap_or_default()
+                    )
+                },
+                p,
+            )
+        }
+        View::GenericInstances => {
+            let Some(Ok(instances)) = link.map(|l| &l.generic) else { return Ok((Vec::new(), 0)) };
+            rows(
+                ctx,
+                instances.len(),
+                |i| {
+                    let g = instances.get(i)?;
+                    let mut row = json!({
+                        "index": g.index,
+                        "method_spec": g.method_spec,
+                        "method_index": g.method_index,
+                        "name": g.name,
+                        "class_type_arguments": g.class_arguments,
+                        "method_type_arguments": g.method_arguments,
+                        "arguments_resolved": g.arguments_resolved,
+                    });
+                    add_slot(&mut row, g.slot);
+                    Some(row)
+                },
+                |v| format!("{} {}", v["name"].as_str().unwrap_or_default(), v["address"].as_str().unwrap_or_default()),
+                p,
+            )
+        }
     }
+}
+
+/// What linking the metadata to a program gave.
+struct Linked {
+    link: Option<Link>,
+    json: Value,
+    summary: String,
+}
+
+/// A native address as text, with what its slot holds, added to a row.
+fn add_slot(row: &mut Value, slot: Slot) {
+    let (address, body, reason) = match slot {
+        Slot::Address(a) => (Some(format!("{a:#x}")), "native", None),
+        Slot::NoBody => (None, "none", Some("its address slot holds zero: the method has no native body")),
+        Slot::OutsideCode(a) => (Some(format!("{a:#x}")), "outside_code", Some("its address slot points outside the program's code sections")),
+        Slot::Unlisted(why) => (None, "unlisted", Some(why)),
+    };
+    row["address"] = json!(address);
+    row["body"] = json!(body);
+    if let Some(reason) = reason {
+        row["reason"] = json!(reason);
+    }
+}
+
+/// How many slots hold each kind of value, and how many addresses are distinct.
+fn slot_counts<'a>(slots: impl Iterator<Item = &'a Slot>) -> Value {
+    let (mut native, mut none, mut outside, mut unlisted) = (0usize, 0usize, 0usize, 0usize);
+    let mut distinct = HashSet::new();
+    for s in slots {
+        match s {
+            Slot::Address(a) => {
+                native += 1;
+                distinct.insert(*a);
+            }
+            Slot::NoBody => none += 1,
+            Slot::OutsideCode(_) => outside += 1,
+            Slot::Unlisted(_) => unlisted += 1,
+        }
+    }
+    json!({"with_address": native, "no_body": none, "outside_code": outside, "unlisted": unlisted, "distinct_addresses": distinct.len()})
+}
+
+/// Link the metadata to the program at `path`; a program that doesn't match is a result, not an error.
+fn link_program(ctx: &mut Ctx<'_>, m: &Metadata<'_>, path: &str, lims: &mut Vec<Limitation>) -> Result<Linked, ToolError> {
+    let program = load_path(path, MAX_FILE)?;
+    ctx.report(None, format!("Linking to {}", program.name));
+    let outcome = il2cpp_link::link(m, &program.bytes, &|| ctx.cancel.check().is_err());
+    lims.push(Limitation::new(
+        "link_scope",
+        "Addresses come from IL2CPP's code generation module table, found by matching its module names to the metadata's assemblies; generic instances need metadata 27, 29 or 31 and a metadata registration that matches the metadata's type count. 64-bit little-endian programs only; Mach-O chained fixups and packed ELF relocations aren't read. Nothing runs, so addresses are as stored on disk, before any load-time rebasing.",
+    ));
+    let link = match outcome {
+        Ok(link) => link,
+        Err(LinkError::Cancelled) => {
+            ctx.cancel.check()?;
+            return Err(ToolError::new(ErrorCode::Cancelled, "The link was cancelled."));
+        }
+        Err(LinkError::Failed(why)) => {
+            lims.push(Limitation::new("program_not_linked", format!("The program wasn't linked: {why}.")));
+            return Ok(Linked {
+                link: None,
+                json: json!({"linked": false, "program": program.path, "why": why}),
+                summary: format!("Couldn't link {}: {why}.", program.name),
+            });
+        }
+    };
+    let hex = |a: u64| format!("{a:#x}");
+    let generic = match &link.generic {
+        Ok(rows) => {
+            let mut v = slot_counts(rows.iter().map(|g| &g.slot));
+            v["found"] = json!(rows.len());
+            v["unresolved_arguments"] = json!(rows.iter().filter(|g| !g.arguments_resolved).count());
+            v
+        }
+        Err(why) => {
+            lims.push(Limitation::new("generic_instances_unavailable", format!("Generic instances aren't listed: {why}.")));
+            json!({"unavailable": why})
+        }
+    };
+    let methods = slot_counts(link.methods.iter());
+    let json = json!({
+        "linked": true,
+        "program": program.path,
+        "format": link.format,
+        "code_generation_modules": {"count_at": hex(link.modules_count_at), "table_at": hex(link.modules_at)},
+        "metadata_registration_at": link.metadata_registration_at.map(hex),
+        "generic_method_addresses_at": link.generic_pointers_at.map(hex),
+        "methods": methods,
+        "generic_instances": generic,
+    });
+    let summary = format!(
+        "Linked to {} ({}): {} of {} methods have a native address, {} have no body.",
+        program.name,
+        link.format,
+        methods["with_address"],
+        link.methods.len(),
+        methods["no_body"]
+    );
+    Ok(Linked { link: Some(link), json, summary })
 }
 
 fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: MetadataParams = parse_params(params)?;
+    if matches!(p.view, View::Addresses | View::GenericInstances) && p.program.is_none() {
+        return Err(ToolError::invalid("this view needs program, the game's native program")
+            .with_remediation("Pass program: the absolute path of GameAssembly.dll (Windows), libil2cpp.so (Android, Linux) or the Mach-O inside UnityFramework.framework (iOS, macOS)."));
+    }
     let (path, others) = locate(&p.path)?;
     let input = load_path(&path.display().to_string(), MAX_FILE)?;
     ctx.report(None, format!("Reading {}", input.name));
@@ -263,11 +420,18 @@ fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
             (result, summary, Confidence::Inferred, Coverage::complete(0))
         }
         Reading::Readable(m) => {
-            lims.push(Limitation::new(
-                "names_only",
-                "This file holds names, not code: which native address each method has is in the game's GameAssembly or libil2cpp program.",
-            ));
-            let (page, matching) = view_rows(ctx, &m, &p)?;
+            let linked = match p.program.as_deref() {
+                Some(program) => Some(link_program(ctx, &m, program, &mut lims)?),
+                None => {
+                    lims.push(Limitation::new(
+                        "names_only",
+                        "This file holds names, not code: which native address each method has is in the game's GameAssembly or libil2cpp program. Pass program to link them.",
+                    ));
+                    None
+                }
+            };
+            let link = linked.as_ref().and_then(|l| l.link.as_ref());
+            let (page, matching) = view_rows(ctx, &m, link, &p)?;
             let counts = json!({
                 "images": m.image_count(),
                 "types": m.type_count(),
@@ -281,6 +445,8 @@ fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
                 View::Methods => "methods",
                 View::Strings => "strings",
                 View::Generics => "generics",
+                View::Addresses => "addresses",
+                View::GenericInstances => "generic_instances",
             };
             let mut result = json!({
                 "path": input.path,
@@ -293,8 +459,11 @@ fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
                 "offset": p.offset,
             });
             result[list] = Value::Array(page.clone());
+            if let Some(l) = &linked {
+                result["link"] = l.json.clone();
+            }
             let coverage = Coverage::page(page.len() as u64, matching as u64, p.offset as u64);
-            let summary = format!(
+            let mut summary = format!(
                 "{}: IL2CPP metadata version {}: {} assemblies, {} types, {} methods, {} string literals.",
                 input.name,
                 m.version(),
@@ -303,6 +472,10 @@ fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
                 m.method_count(),
                 m.literal_count()
             );
+            if let Some(l) = &linked {
+                summary.push(' ');
+                summary.push_str(&l.summary);
+            }
             (result, summary, Confidence::Observed, coverage)
         }
     };
@@ -322,7 +495,7 @@ fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
 mod tests {
     use super::super::native_common::test_support::{call, call_err};
     use crate::Engine;
-    use craft_anything_testkit::games::{Il2cppSample, il2cpp_metadata};
+    use craft_anything_testkit::games::{Il2cppProgramSample, Il2cppSample, il2cpp_elf, il2cpp_metadata};
     use serde_json::{Value, json};
     use std::path::Path;
 
@@ -411,6 +584,119 @@ mod tests {
         // Pages with a filter.
         let second = call(&e, "game_unity_code_names_show", json!({"path": path, "view": "types", "contains": "game", "offset": 1, "limit": 1}));
         assert_eq!(second["result"]["types"][0]["name"], "Player");
+    }
+
+    fn linked(dir: &Path, program: &Il2cppProgramSample) -> (String, String) {
+        let meta = write(dir, "global-metadata.dat", &sample());
+        (meta, write(dir, "GameAssembly.so", &il2cpp_elf(program).bytes))
+    }
+
+    fn limit_codes(v: &Value) -> Vec<&str> {
+        v["limitations"].as_array().unwrap().iter().map(|l| l["code"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_program_gives_each_method_its_native_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, program) = linked(dir.path(), &Il2cppProgramSample::default());
+        let e = engine();
+        let v = call(&e, "game_unity_code_names_show", json!({"path": path, "program": program, "view": "addresses"}));
+        let rows = v["result"]["addresses"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["name"], "Update");
+        assert_eq!(rows[0]["body"], "native");
+        assert!(rows[0]["address"].as_str().unwrap().starts_with("0x"));
+        // Shared addresses keep every method; a zero slot is listed, as having no body.
+        assert_eq!(rows[1]["address"], rows[3]["address"]);
+        assert_ne!(rows[0]["address"], rows[1]["address"]);
+        assert_eq!(rows[2]["body"], "none");
+        assert!(rows[2]["address"].is_null());
+        assert_eq!(v["result"]["link"]["methods"]["no_body"], 1);
+        assert_eq!(v["result"]["link"]["methods"]["distinct_addresses"], 2);
+        assert_eq!(v["confidence"], "observed");
+
+        let filtered = call(&e, "game_unity_code_names_show", json!({"path": path, "program": program, "view": "addresses", "contains": "takedamage"}));
+        assert_eq!(filtered["result"]["matching"], 1);
+        assert_eq!(filtered["result"]["addresses"][0]["type"], "Game.Player");
+        let page = call(&e, "game_unity_code_names_show", json!({"path": path, "program": program, "view": "addresses", "offset": 3, "limit": 2}));
+        assert_eq!(page["result"]["addresses"].as_array().unwrap().len(), 1);
+        assert_eq!(page["result"]["matching"], 4);
+    }
+
+    #[test]
+    fn generic_instances_are_listed_with_arguments_and_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, program) = linked(dir.path(), &Il2cppProgramSample::default());
+        let e = engine();
+        let v = call(&e, "game_unity_code_names_show", json!({"path": path, "program": program, "view": "generic_instances"}));
+        let rows = v["result"]["generic_instances"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["name"], "Game.Player::Update<int>");
+        assert_eq!(rows[0]["method_type_arguments"], json!(["int"]));
+        assert_eq!(rows[1]["body"], "none");
+        assert_eq!(rows[2]["class_type_arguments"], json!(["string[]"]));
+        let by_name = call(&e, "game_unity_code_names_show", json!({"path": path, "program": program, "view": "generic_instances", "contains": "enemy"}));
+        assert_eq!(by_name["result"]["matching"], 1);
+        let second = call(&e, "game_unity_code_names_show", json!({"path": path, "program": program, "view": "generic_instances", "offset": 1, "limit": 1}));
+        assert_eq!(second["result"]["generic_instances"][0]["method_index"], 3);
+        assert_eq!(second["coverage"]["next_offset"], 2);
+    }
+
+    #[test]
+    fn the_summary_says_how_the_registrations_were_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, program) = linked(dir.path(), &Il2cppProgramSample::default());
+        let v = call(&engine(), "game_unity_code_names_show", json!({"path": path, "program": program}));
+        let link = &v["result"]["link"];
+        assert_eq!(link["linked"], true);
+        assert_eq!(link["format"], "ELF");
+        assert!(link["code_generation_modules"]["table_at"].as_str().unwrap().starts_with("0x"));
+        assert!(link["metadata_registration_at"].is_string());
+        assert_eq!(link["generic_instances"]["found"], 3);
+        assert!(v["summary"].as_str().unwrap().contains("native address"));
+        let limits = limit_codes(&v);
+        assert!(limits.contains(&"link_scope"), "{limits:?}");
+        assert!(!limits.contains(&"names_only"));
+    }
+
+    #[test]
+    fn a_program_that_does_not_match_says_it_could_not_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, program) = linked(dir.path(), &Il2cppProgramSample { module_names: ["mscorlib.dll", "Other.dll"], ..Default::default() });
+        let v = call(&engine(), "game_unity_code_names_show", json!({"path": path, "program": program, "view": "addresses"}));
+        assert_eq!(v["result"]["link"]["linked"], false);
+        assert!(v["result"]["link"]["why"].as_str().unwrap().contains("module table"));
+        assert!(v["summary"].as_str().unwrap().contains("Couldn't link"));
+        assert_eq!(v["result"]["addresses"], json!([]));
+        assert!(limit_codes(&v).contains(&"program_not_linked"));
+        // Not a program at all.
+        let junk = write(dir.path(), "junk.bin", b"MZ not really");
+        let v = call(&engine(), "game_unity_code_names_show", json!({"path": path, "program": junk}));
+        assert_eq!(v["result"]["link"]["linked"], false);
+    }
+
+    #[test]
+    fn a_linked_view_without_a_program_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "global-metadata.dat", &sample());
+        for view in ["addresses", "generic_instances"] {
+            let err = call_err(&engine(), "game_unity_code_names_show", json!({"path": path, "view": view}));
+            assert!(err.message.contains("program"), "{view}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_program_never_fails_the_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "global-metadata.dat", &sample());
+        let bytes = il2cpp_elf(&Il2cppProgramSample::default()).bytes;
+        let program = dir.path().join("p.so");
+        let e = engine();
+        for n in [0, 10, 63, 64, 300, 600, bytes.len() / 2, bytes.len() - 1] {
+            std::fs::write(&program, &bytes[..n]).unwrap();
+            let v = call(&e, "game_unity_code_names_show", json!({"path": path, "program": program, "view": "addresses"}));
+            assert_eq!(v["result"]["reading"], "complete", "{n} bytes");
+        }
     }
 
     #[test]

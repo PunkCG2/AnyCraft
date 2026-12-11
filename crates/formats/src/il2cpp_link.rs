@@ -11,26 +11,70 @@
 //!   count and a pointer to its methods' native addresses, found by the method's token row
 //!   (row 1 is slot 0). Modules exist from metadata 24.2 on; a version 24 program without them gives
 //!   no link.
-//! - For versions 27, 29 and 31 the metadata registration: its types, field offsets and type sizes
+//! - For versions 27, 29, 31 and 39 the metadata registration: its types, field offsets and type sizes
 //!   counts must equal the metadata's type count and its tables must lie inside the program. It gives
 //!   the generic instances (method specs, the generic method table and the argument lists). The
-//!   table of generic method addresses sits just before the module table in the code registration;
-//!   it's accepted only when it has the shape the generic method table needs.
+//!   table of generic method addresses is a count and a pointer in the code registration, which ends
+//!   with the module table; it's accepted only when it has the shape the generic method table needs.
 //!
 //! Version 39's module table was checked against one shipped game (Unity 6000.3, arm64 Android):
 //! one table matched all 76 assemblies by name, every slot was zero or in code, every abstract method
 //! had a zero slot, and the first slots' code read as those methods' bodies.
 //!
-//! Not supported, and said so rather than guessed: generic instances for versions 24 and 39, 32-bit and big-endian programs, Mach-O
-//! programs whose pointers are chained fixups, and ELF programs that relocate with packed (RELR)
-//! tables. A slot holding zero is a method with no native body; it stays in the list as such.
+//! Version 39's generic instances were measured on the same game (`libil2cpp.so`, 9,926 types,
+//! 81,091 methods). The metadata registration there has the same shape as in versions 27 to 31: seven
+//! (count, pointer) pairs in a row, generic classes (12,144), generic instances (8,937), generic
+//! method table (118,662), types (36,417), method specs (136,594), field offsets (9,926) and type
+//! sizes (9,926), found by the two 9,926 counts at `+0x50` and `+0x60` of the registration. Checked
+//! together on that file: every method spec names a method below 81,091 and instance indexes below
+//! 8,937; every table row (16 bytes: spec, pointer index, invoker index, adjustor index) has a spec
+//! below the spec count, rows are sorted by spec, and their pointer indexes cover 0..118,390 exactly
+//! once each; every type record's kind is a known element type, and class and value type records name
+//! type indexes below 9,926; every field offset pointer is mapped. The table of generic method
+//! addresses is not where older versions put it: it is the (count, pointer) pair `0x68` bytes before
+//! the module count (older: `0x50` or `0x58`; the code registration has two more words in between
+//! here, and the pair at `0x50` is the invoker table, 26,495 entries, which is smaller than the
+//! table rows need and so is never taken for it). That pair's 118,390 slots are all in code but one,
+//! which is zero, and the highest invoker index in the table rows (26,446) is inside the invoker
+//! table. Only this one game was measured, and only the layout with the adjustor word.
 //!
-//! Pointers in a program on disk are read as stored, except that an ELF's `RELATIVE` relocations are
-//! applied (their value is the stored addend, and a shared library often stores zero in place).
+//! Version 24 generic instances are not read: no version 24 game was available to measure how its code
+//! registration and generic method table (a 12-byte row without the adjustor index, and an older
+//! code registration) are laid out, and a layout checked only against a fixture made from the same
+//! guess proves nothing. Version 24 methods still link.
+//!
+//! Not supported, and said so rather than guessed: 32-bit and big-endian programs, Mach-O programs
+//! using a chained fixups pointer format other than those below, and PE/ELF/Mach-O programs that
+//! need a load-time step not described here. A slot holding zero is a method with no native body;
+//! it stays in the list as such.
+//!
+//! Pointers in a program on disk are read as stored, plus these steps:
+//!
+//! - ELF `RELATIVE` relocations (x86-64 and arm64 `RELA` tables) are applied: their value is the
+//!   stored addend, and a shared library often stores zero in place.
+//! - ELF packed relative relocations (`SHT_RELR`, or `DT_RELR` when the table lies in a section) are
+//!   decoded: an even word is an address to relocate, an odd word is a bitmap of the 63 following
+//!   words (bit 1 is the next word), and the rest of the table continues after those 63 words. A
+//!   relocated word's value is the value stored in place (the program is read at its preferred
+//!   address, so the load bias is zero), which is the same as reading it as stored; decoding it
+//!   checks the table is well-formed and counts the words in [`Relocations`]. A bitmap before any
+//!   address, or a table past the limits, refuses the program.
+//! - Mach-O chained fixups (`LC_DYLD_CHAINED_FIXUPS`) are decoded for the pointer formats
+//!   `DYLD_CHAINED_PTR_64` (2) and `DYLD_CHAINED_PTR_64_OFFSET` (6), and the arm64e formats
+//!   `DYLD_CHAINED_PTR_ARM64E` (1) and `DYLD_CHAINED_PTR_ARM64E_USERLAND` (9). A rebase becomes the
+//!   address it points at (an offset format adds the image base, the vmaddr of the segment at file
+//!   offset 0; the top eight bits of the target move to bits 56 to 63). A bind (an import from another
+//!   library) has no address in this file: that word reads as not mapped, so a table whose
+//!   pointers are binds isn't found. Any other pointer format refuses the program, naming it. The
+//!   64 and 64-offset formats follow Apple's published description of the format; the two arm64e
+//!   formats were written from the same description and are tested on fixtures only, no real arm64e
+//!   binary was at hand. A binary of the older rebase-opcode kind stores plain addresses and needs
+//!   no step.
 
 use crate::il2cpp::Metadata;
 use object::{Architecture, BinaryFormat, Endianness, Object, ObjectSection, RelocationFlags, SectionKind};
-use std::collections::HashMap;
+use crate::bytes::Reader;
+use std::collections::{HashMap, HashSet};
 
 /// Longest assembly or module name read.
 const MAX_NAME: usize = 4096;
@@ -51,6 +95,20 @@ const CANCEL_EVERY: usize = 1 << 20;
 /// `R_X86_64_RELATIVE` and `R_AARCH64_RELATIVE`.
 const R_X86_64_RELATIVE: u32 = 8;
 const R_AARCH64_RELATIVE: u32 = 1027;
+/// ELF section type and dynamic tags of packed relative relocations.
+const SHT_RELR: u32 = 19;
+const DT_RELRSZ: u32 = 35;
+const DT_RELR: u32 = 36;
+/// Most words a packed relocation table may hold, and most pointers a chain walk may fix up.
+const MAX_RELOCS: usize = (MAX_TABLE as usize) * 4;
+/// Mach-O load commands and chained fixup pointer formats read.
+const MH_MAGIC_64: u32 = 0xfeed_facf;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+const PTR_ARM64E: u16 = 1;
+const PTR_64: u16 = 2;
+const PTR_64_OFFSET: u16 = 6;
+const PTR_ARM64E_USERLAND: u16 = 9;
 
 /// What a method's slot in the program holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +141,19 @@ pub struct GenericInstance {
     pub slot: Slot,
 }
 
+/// How many pointers the program's own relocation tables told us about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Relocations {
+    /// ELF `RELATIVE` relocations applied.
+    pub relative: usize,
+    /// Words listed by ELF packed relative relocations (`RELR`).
+    pub packed: usize,
+    /// Mach-O chained fixups that are rebases (decoded to an address).
+    pub chained_rebases: usize,
+    /// Mach-O chained fixups that are binds (imports; they read as not mapped).
+    pub chained_binds: usize,
+}
+
 /// The result of a link.
 #[derive(Debug)]
 pub struct Link {
@@ -93,6 +164,7 @@ pub struct Link {
     pub modules_at: u64,
     pub metadata_registration_at: Option<u64>,
     pub generic_pointers_at: Option<u64>,
+    pub relocations: Relocations,
     /// One slot per metadata method, in metadata order.
     pub methods: Vec<Slot>,
     /// The generic method instances, or why they aren't given.
@@ -124,8 +196,11 @@ struct Sec {
 struct Program<'a> {
     bytes: &'a [u8],
     secs: Vec<Sec>,
-    /// Values an ELF's relative relocations put at an address.
+    /// Values relocations put at an address (ELF relative and packed, Mach-O chained rebases).
     reloc: HashMap<u64, u64>,
+    /// Addresses of words that hold no readable pointer (Mach-O chained binds).
+    unresolved: HashSet<u64>,
+    relocations: Relocations,
     format: &'static str,
 }
 
@@ -155,25 +230,190 @@ impl<'a> Program<'a> {
                 data: matches!(kind, SectionKind::Data | SectionKind::ReadOnlyData | SectionKind::ReadOnlyDataWithRel),
             });
         }
-        let mut reloc = HashMap::new();
-        if file.format() == BinaryFormat::Elf {
-            let wanted = match file.architecture() {
-                Architecture::X86_64 => Some(R_X86_64_RELATIVE),
-                Architecture::Aarch64 => Some(R_AARCH64_RELATIVE),
-                _ => None,
-            };
-            if let (Some(wanted), Some(relocs)) = (wanted, file.dynamic_relocations()) {
-                for (at, r) in relocs {
-                    if matches!(r.flags(), RelocationFlags::Elf { r_type } if r_type == wanted) && reloc.len() < (MAX_TABLE as usize) * 4 {
-                        reloc.insert(at, r.addend() as u64);
+        if secs.iter().all(|s| s.len == 0) {
+            return Err("the program has no sections with contents to search".into());
+        }
+        let mut p = Program { bytes, secs, reloc: HashMap::new(), unresolved: HashSet::new(), relocations: Relocations::default(), format };
+        match file.format() {
+            BinaryFormat::Elf => {
+                p.apply_relative(&file);
+                p.apply_packed()?;
+            }
+            BinaryFormat::MachO => p.apply_chained_fixups()?,
+            _ => {}
+        }
+        Ok(p)
+    }
+
+    /// ELF `RELATIVE` relocations: the value at the address is the addend.
+    fn apply_relative(&mut self, file: &object::File<'_>) {
+        let wanted = match file.architecture() {
+            Architecture::X86_64 => Some(R_X86_64_RELATIVE),
+            Architecture::Aarch64 => Some(R_AARCH64_RELATIVE),
+            _ => None,
+        };
+        if let (Some(wanted), Some(relocs)) = (wanted, file.dynamic_relocations()) {
+            for (at, r) in relocs {
+                if matches!(r.flags(), RelocationFlags::Elf { r_type } if r_type == wanted) && self.reloc.len() < MAX_RELOCS {
+                    self.reloc.insert(at, r.addend() as u64);
+                    self.relocations.relative += 1;
+                }
+            }
+        }
+    }
+
+    /// ELF packed relative relocations, from `SHT_RELR` sections and from `DT_RELR` when that table
+    /// lies in a section. Their value is what is stored in place.
+    fn apply_packed(&mut self) -> Result<(), String> {
+        use object::read::elf::{Dyn, ElfFile64, ProgramHeader, SectionHeader};
+        let Ok(elf) = ElfFile64::<Endianness>::parse(self.bytes) else { return Ok(()) };
+        let endian = elf.endian();
+        let mut tables: Vec<&[u8]> = Vec::new();
+        for sh in elf.elf_section_table().iter() {
+            if sh.sh_type(endian) == SHT_RELR
+                && let Ok(data) = sh.data(endian, self.bytes)
+            {
+                tables.push(data);
+            }
+        }
+        for ph in elf.elf_program_headers() {
+            let Ok(Some(dynamic)) = ph.dynamic(endian, self.bytes) else { continue };
+            let (mut at, mut size) = (None, None);
+            for d in dynamic {
+                match d.tag32(endian) {
+                    Some(DT_RELR) => at = Some(d.d_val(endian)),
+                    Some(DT_RELRSZ) => size = Some(d.d_val(endian)),
+                    _ => {}
+                }
+            }
+            if let (Some(at), Some(size)) = (at, size)
+                && let Some(data) = usize::try_from(size).ok().and_then(|n| self.slice(at, n))
+            {
+                tables.push(data);
+            }
+        }
+        for table in tables {
+            let words = table.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w));
+            let addresses = packed_addresses(words, MAX_RELOCS.saturating_sub(self.relocations.packed))?;
+            for at in addresses {
+                // A word outside the file's contents (zero-initialised data) has no stored value.
+                if let Some(raw) = self.slice(at, 8) {
+                    let value = u64::from_le_bytes(raw.try_into().unwrap_or_default());
+                    if self.reloc.insert(at, value).is_none() {
+                        self.relocations.packed += 1;
                     }
                 }
             }
         }
-        if secs.iter().all(|s| s.len == 0) {
-            return Err("the program has no sections with contents to search".into());
+        Ok(())
+    }
+
+    /// Mach-O chained fixups: walk every chain and record where each pointer really points.
+    fn apply_chained_fixups(&mut self) -> Result<(), String> {
+        let top = Reader::new(self.bytes);
+        if top.u32_le(0) != Some(MH_MAGIC_64) {
+            return Ok(());
         }
-        Ok(Program { bytes, secs, reloc, format })
+        let (Some(ncmds), Some(sizeofcmds)) = (top.u32_le(16), top.u32_le(20)) else { return Ok(()) };
+        let (mut at, end) = (32usize, 32usize.saturating_add(sizeofcmds as usize));
+        let (mut base, mut fixups) = (None, None);
+        for _ in 0..ncmds.min(4096) {
+            let (Some(cmd), Some(size)) = (top.u32_le(at), top.u32_le(at.wrapping_add(4))) else { break };
+            if size < 8 || at.saturating_add(size as usize) > end {
+                break;
+            }
+            match cmd {
+                // The image base is the address the segment at file offset 0 starts at.
+                LC_SEGMENT_64 if top.u64_le(at + 40) == Some(0) && top.u64_le(at + 48).is_some_and(|n| n > 0) && base.is_none() => base = top.u64_le(at + 24),
+                LC_DYLD_CHAINED_FIXUPS => fixups = top.u32_le(at + 8).zip(top.u32_le(at + 12)),
+                _ => {}
+            }
+            at += size as usize;
+        }
+        let Some((offset, size)) = fixups else { return Ok(()) };
+        let data = self
+            .bytes
+            .get(offset as usize..(offset as usize).saturating_add(size as usize))
+            .ok_or("the program's chained fixups lie outside the file")?;
+        let base = base.ok_or("the program has chained fixups but no segment at file offset 0 to take the image base from")?;
+        let r = Reader::new(data);
+        let bad = || "the program's chained fixups table is cut short or inconsistent".to_string();
+        let starts = r.u32_le(4).ok_or_else(bad)? as usize;
+        let seg_count = r.u32_le(starts).ok_or_else(bad)? as usize;
+        for k in 0..seg_count.min(1024) {
+            let seg_off = r.u32_le(starts.saturating_add(4 + 4 * k)).ok_or_else(bad)? as usize;
+            if seg_off == 0 {
+                continue;
+            }
+            let seg = starts.checked_add(seg_off).ok_or_else(bad)?;
+            let page_size = u64::from(r.u16_le(seg + 4).ok_or_else(bad)?);
+            let format = r.u16_le(seg + 6).ok_or_else(bad)?;
+            if !matches!(format, PTR_ARM64E | PTR_64 | PTR_64_OFFSET | PTR_ARM64E_USERLAND) {
+                return Err(format!(
+                    "the program's chained fixups use pointer format {format}; only DYLD_CHAINED_PTR_64 (2), DYLD_CHAINED_PTR_64_OFFSET (6), DYLD_CHAINED_PTR_ARM64E (1) and DYLD_CHAINED_PTR_ARM64E_USERLAND (9) are read"
+                ));
+            }
+            let segment = base.wrapping_add(r.u64_le(seg + 8).ok_or_else(bad)?);
+            let pages = usize::from(r.u16_le(seg + 20).ok_or_else(bad)?);
+            for page in 0..pages {
+                let start = r.u16_le(seg + 22 + 2 * page).ok_or_else(bad)?;
+                let page_at = segment.wrapping_add(page as u64 * page_size);
+                match start {
+                    0xffff => {}
+                    // Several chains start in this page: a list that ends at an entry with 0x8000 set.
+                    s if s & 0x8000 != 0 => {
+                        let mut j = usize::from(s & 0x7fff);
+                        loop {
+                            let entry = r.u16_le(seg + 22 + 2 * j).ok_or_else(bad)?;
+                            self.walk_chain(format, base, page_at.wrapping_add(u64::from(entry & 0x7fff)))?;
+                            if entry & 0x8000 != 0 {
+                                break;
+                            }
+                            j += 1;
+                        }
+                    }
+                    s => self.walk_chain(format, base, page_at.wrapping_add(u64::from(s)))?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One chain of fixed-up pointers, starting at `at`.
+    fn walk_chain(&mut self, format: u16, base: u64, mut at: u64) -> Result<(), String> {
+        let (arm64e, offsets) = (matches!(format, PTR_ARM64E | PTR_ARM64E_USERLAND), matches!(format, PTR_64_OFFSET | PTR_ARM64E_USERLAND));
+        let stride = if arm64e { 8 } else { 4 };
+        loop {
+            if self.reloc.len() + self.unresolved.len() >= MAX_RELOCS {
+                return Err("the program has more chained fixups than are read".into());
+            }
+            let Some(raw) = self.slice(at, 8) else { return Ok(()) };
+            let raw = u64::from_le_bytes(raw.try_into().unwrap_or_default());
+            let (bind, next, value) = if arm64e {
+                let (auth, bind) = (raw >> 63 & 1 == 1, raw >> 62 & 1 == 1);
+                let value = if auth {
+                    base.wrapping_add(raw & 0xffff_ffff)
+                } else {
+                    let (target, high8) = (raw & ((1 << 43) - 1), raw >> 43 & 0xff);
+                    (high8 << 56) | if offsets { base.wrapping_add(target) } else { target }
+                };
+                (bind, raw >> 51 & 0x7ff, value)
+            } else {
+                let (target, high8) = (raw & ((1 << 36) - 1), raw >> 36 & 0xff);
+                (raw >> 63 & 1 == 1, raw >> 51 & 0xfff, (high8 << 56) | if offsets { base.wrapping_add(target) } else { target })
+            };
+            if bind {
+                self.unresolved.insert(at);
+                self.relocations.chained_binds += 1;
+            } else {
+                self.reloc.insert(at, value);
+                self.relocations.chained_rebases += 1;
+            }
+            if next == 0 {
+                return Ok(());
+            }
+            at = at.wrapping_add(next * stride);
+        }
     }
 
     fn sec_at(&self, va: u64) -> Option<&Sec> {
@@ -191,6 +431,9 @@ impl<'a> Program<'a> {
     }
 
     fn u64_at(&self, va: u64) -> Option<u64> {
+        if self.unresolved.contains(&va) {
+            return None;
+        }
         if let Some(v) = self.reloc.get(&va) {
             return Some(*v);
         }
@@ -234,6 +477,9 @@ impl<'a> Program<'a> {
                     return Err(LinkError::Cancelled);
                 }
                 let va = s.addr.wrapping_add((i * 8) as u64);
+                if self.unresolved.contains(&va) {
+                    continue;
+                }
                 let value = match self.reloc.get(&va) {
                     Some(v) => *v,
                     None => u64::from_le_bytes(*w),
@@ -243,6 +489,30 @@ impl<'a> Program<'a> {
         }
         Ok(())
     }
+}
+
+/// The addresses a packed relative relocation table lists. An even word is an address; an odd word
+/// is a bitmap (bit 0 is the marker) of the 63 words that follow the previous address or bitmap.
+fn packed_addresses(words: impl Iterator<Item = u64>, limit: usize) -> Result<Vec<u64>, String> {
+    let (mut out, mut next) = (Vec::new(), None::<u64>);
+    for w in words {
+        if w & 1 == 0 {
+            out.push(w);
+            next = w.checked_add(8);
+        } else {
+            let base = next.ok_or("the program's packed relocation table has a bitmap before any address")?;
+            for bit in 0..63u64 {
+                if w >> (bit + 1) & 1 == 1 {
+                    out.push(base.wrapping_add(bit * 8));
+                }
+            }
+            next = base.checked_add(63 * 8);
+        }
+        if out.len() > limit {
+            return Err("the program's packed relocation table lists more words than are read".into());
+        }
+    }
+    Ok(out)
 }
 
 /// One code generation module as the program holds it.
@@ -342,7 +612,7 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
     }
     let p = Program::load(program).map_err(LinkError::Failed)?;
 
-    let generic_wanted = matches!(version, 27 | 29 | 31);
+    let generic_wanted = matches!(version, 27 | 29 | 31 | 39);
     let (mut tables, mut regs): (Vec<ModuleTable>, Vec<Registration>) = (Vec::new(), Vec::new());
     p.scan(cancelled, |va, value| {
         if value == images as u64
@@ -366,7 +636,7 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
     let table = match tables.len() {
         0 => {
             return fail(format!(
-                "no code generation module table matching the metadata's {images} assemblies was found in the program's data. The program isn't this game's, or it's an older IL2CPP (before 24.2), or its pointers can't be read as stored (Mach-O chained fixups, packed ELF relocations)"
+                "no code generation module table matching the metadata's {images} assemblies was found in the program's data. The program isn't this game's, or it's an older IL2CPP (before 24.2), or its pointers can't be read (a Mach-O's binds, or a pointer format not decoded)"
             ));
         }
         1 => tables.remove(0),
@@ -377,7 +647,7 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
     let (generic, registration_at, pointers_at) = if !generic_wanted {
         (
             Err(format!(
-                "generic instances aren't read for metadata version {version}: only versions 27, 29 and 31 are, and nothing is guessed for the others"
+                "generic instances aren't read for metadata version {version}: only versions 27, 29, 31 and 39 are. For version 24 no game was available to measure the registration layout, and nothing is guessed"
             )),
             None,
             None,
@@ -406,6 +676,7 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
         modules_at: table.at,
         metadata_registration_at: registration_at,
         generic_pointers_at: pointers_at,
+        relocations: p.relocations,
         methods: method_slots,
         generic,
     })
@@ -599,9 +870,11 @@ fn generic_instances(
     let rows = generic_rows(p, reg, version)?;
     let needed = rows.iter().map(|r| i64::from(r.1) + 1).max().unwrap_or(0).max(0) as u64;
     // The addresses table is a count and a pointer 0x50 or 0x58 before the module count (the later
-    // layout has one more pointer between them); only one of them reads as an address table.
+    // layout has one more pointer between them), 0x68 for version 39; only one of them reads as an
+    // address table.
     let mut found = Vec::new();
-    for back in [0x50u64, 0x58] {
+    let backs: &[u64] = if version == 39 { &[0x68] } else { &[0x50, 0x58] };
+    for back in backs.iter().copied() {
         let Some(at) = modules_count_at.checked_sub(back) else { continue };
         let Some((count, ptr)) = pair(p, at) else { continue };
         if count < needed || count == 0 {
@@ -670,7 +943,7 @@ fn generic_instances(
 mod tests {
     use super::*;
     use crate::il2cpp::{self, Reading};
-    use craft_anything_testkit::games::{Il2cppProgram, Il2cppProgramSample, Il2cppSample, il2cpp_elf, il2cpp_metadata};
+    use craft_anything_testkit::games::{Il2cppProgramSample, Il2cppSample, il2cpp_elf, il2cpp_macho, il2cpp_metadata};
 
     fn metadata(version: i32) -> Vec<u8> {
         let (header_size, type_size) = match version {
@@ -743,12 +1016,92 @@ mod tests {
     }
 
     #[test]
-    fn versions_24_and_39_link_addresses_and_state_that_generics_are_not_read() {
+    fn version_24_links_addresses_and_says_why_generics_are_not_read() {
         let prog = il2cpp_elf(&Il2cppProgramSample::default());
-        for version in [24, 39] {
+        let link = run(24, &prog.bytes).unwrap();
+        assert_eq!(address(link.methods[0]), prog.first);
+        assert!(link.generic.unwrap_err().contains("version 24"));
+    }
+
+    fn names(link: Link) -> Vec<String> {
+        link.generic.unwrap().into_iter().map(|r| r.name).collect()
+    }
+
+    #[test]
+    fn version_39_finds_its_generic_addresses_where_its_registration_keeps_them() {
+        let plain = il2cpp_elf(&Il2cppProgramSample::default());
+        let later = il2cpp_elf(&Il2cppProgramSample { later_registration: true, ..Default::default() });
+        let reference = names(run(29, &plain.bytes).unwrap());
+        let link = run(39, &later.bytes).unwrap();
+        assert!(link.generic_pointers_at.is_some());
+        let rows = link.generic.unwrap();
+        assert_eq!(rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>(), reference);
+        assert_eq!(address(rows[0].slot), later.generic_first);
+        assert_eq!(rows[1].slot, Slot::NoBody);
+        assert_eq!(address(rows[2].slot), later.generic_second);
+        // A version's table isn't looked for where another version keeps it: the instances still
+        // list, but their addresses say the table wasn't found.
+        for (version, prog) in [(39, &plain), (29, &later)] {
             let link = run(version, &prog.bytes).unwrap();
-            assert_eq!(address(link.methods[0]), prog.first, "version {version}");
-            assert!(link.generic.unwrap_err().contains(&format!("version {version}")));
+            assert!(link.generic_pointers_at.is_none(), "version {version}");
+            let rows = link.generic.unwrap();
+            assert!(rows.iter().all(|r| matches!(r.slot, Slot::Unlisted(why) if why.contains("wasn't found"))), "version {version}");
+        }
+    }
+
+    #[test]
+    fn packed_relocations_are_decoded_and_counted_without_changing_the_link() {
+        let plain = run(29, &il2cpp_elf(&Il2cppProgramSample::default()).bytes).unwrap();
+        let packed = run(29, &il2cpp_elf(&Il2cppProgramSample { packed: true, ..Default::default() }).bytes).unwrap();
+        assert_eq!(plain.methods, packed.methods);
+        assert_eq!(plain.modules_at, packed.modules_at);
+        assert_eq!((plain.relocations.packed, plain.relocations.relative), (0, 0));
+        // Every pointer of the data is listed: more than the handful in one bitmap word.
+        assert!(packed.relocations.packed > 20, "{:?}", packed.relocations);
+    }
+
+    #[test]
+    fn packed_relocation_words_list_addresses_and_bitmaps() {
+        // An address, a bitmap marking the words 0 and 2 after it, then a bitmap marking the word 1 of the next 63.
+        let got = packed_addresses([0x1000u64, 1 | 1 << 1 | 1 << 3, 1 | 1 << 2].into_iter(), 100).unwrap();
+        assert_eq!(got, [0x1000, 0x1008, 0x1018, 0x1008 + 63 * 8 + 8]);
+        assert!(packed_addresses([1u64 | 1 << 1].into_iter(), 100).is_err(), "a bitmap needs an address first");
+        assert!(packed_addresses([0x1000u64, u64::MAX].into_iter(), 10).is_err(), "the limit is enforced");
+        assert!(packed_addresses([u64::MAX - 1, 1 | 1 << 1].into_iter(), 100).is_err(), "nothing follows an address at the end of the address space");
+    }
+
+    #[test]
+    fn chained_fixups_decode_to_the_same_link_in_every_supported_format() {
+        let elf = run(29, &il2cpp_elf(&Il2cppProgramSample::default()).bytes).unwrap();
+        let elf_names = names(run(29, &il2cpp_elf(&Il2cppProgramSample::default()).bytes).unwrap());
+        for format in [2u16, 6, 1, 9] {
+            let prog = il2cpp_macho(&Il2cppProgramSample::default(), format);
+            let link = run(29, &prog.bytes).unwrap();
+            assert_eq!(link.format, "Mach-O");
+            assert!(link.relocations.chained_rebases > 20 && link.relocations.chained_binds == 0, "format {format}: {:?}", link.relocations);
+            assert_eq!(address(link.methods[0]), prog.first, "format {format}");
+            assert_eq!(address(link.methods[1]), prog.shared);
+            assert_eq!(link.methods[2], Slot::NoBody);
+            // The same structures give the same shape wherever the image sits.
+            assert_eq!(link.methods.len(), elf.methods.len());
+            let rows = link.generic.unwrap();
+            assert_eq!(rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>(), elf_names, "format {format}");
+            assert_eq!(address(rows[0].slot), prog.generic_first);
+        }
+    }
+
+    #[test]
+    fn a_bind_reads_as_not_mapped_and_unknown_pointer_formats_are_refused_by_name() {
+        let bound = il2cpp_macho(&Il2cppProgramSample { bind_module_table: true, ..Default::default() }, 2);
+        match run(29, &bound.bytes) {
+            Err(LinkError::Failed(why)) => assert!(why.contains("no code generation module table"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        for format in [3u16, 4, 5, 7, 8, 10, 11, 12] {
+            match run(29, &il2cpp_macho(&Il2cppProgramSample::default(), format).bytes) {
+                Err(LinkError::Failed(why)) => assert!(why.contains(&format!("pointer format {format};")), "{why}"),
+                other => panic!("format {format}: {other:?}"),
+            }
         }
     }
 
@@ -765,27 +1118,43 @@ mod tests {
         }
     }
 
+    fn sweep_programs() -> Vec<Vec<u8>> {
+        vec![
+            il2cpp_elf(&Il2cppProgramSample::default()).bytes,
+            il2cpp_elf(&Il2cppProgramSample { packed: true, ..Default::default() }).bytes,
+            il2cpp_macho(&Il2cppProgramSample::default(), 2).bytes,
+            il2cpp_macho(&Il2cppProgramSample::default(), 1).bytes,
+        ]
+    }
+
     #[test]
     fn every_cut_short_program_is_handled() {
-        let prog = il2cpp_elf(&Il2cppProgramSample { relocated: true, ..Default::default() });
-        for n in 0..prog.bytes.len() {
-            if let Ok(l) = run(29, &prog.bytes[..n]) {
-                // A cut that still holds the tables is fine; it must not invent more methods.
-                assert_eq!(l.methods.len(), 4);
+        let mut programs = sweep_programs();
+        programs.push(il2cpp_elf(&Il2cppProgramSample { relocated: true, ..Default::default() }).bytes);
+        for prog in programs {
+            for n in 0..prog.len() {
+                if let Ok(l) = run(29, &prog[..n]) {
+                    // A cut that still holds the tables is fine; it must not invent more methods.
+                    assert_eq!(l.methods.len(), 4);
+                }
             }
         }
     }
 
     #[test]
     fn hostile_words_in_the_program_do_not_panic() {
-        let Il2cppProgram { bytes, .. } = il2cpp_elf(&Il2cppProgramSample::default());
-        for at in (0x200..bytes.len().min(0x200 + 0x400)).step_by(4) {
-            for value in [u32::MAX, 0x8000_0000, 0x7fff_ffff, 0xffff, 0] {
-                let mut data = bytes.clone();
-                if let Some(slot) = data.get_mut(at..at + 4) {
-                    slot.copy_from_slice(&value.to_le_bytes());
+        // Every word of the first 1.5 KiB (headers, load commands, chained fixups and relocation
+        // tables included) and of the last 0.5 KiB set to values that are huge, negative or zero.
+        for bytes in sweep_programs() {
+            let tail = bytes.len().saturating_sub(0x200);
+            for at in (0..bytes.len().min(0x600)).chain(tail..bytes.len()).step_by(4) {
+                for value in [u32::MAX, 0x8000_0000, 0x7fff_ffff, 0xffff, 0] {
+                    let mut data = bytes.clone();
+                    if let Some(slot) = data.get_mut(at..at + 4) {
+                        slot.copy_from_slice(&value.to_le_bytes());
+                    }
+                    let _ = run(29, &data);
                 }
-                let _ = run(29, &data);
             }
         }
     }

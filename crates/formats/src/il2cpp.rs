@@ -15,6 +15,11 @@
 //! counts with the fields table, an image's type range with the next image's). Its header gives
 //! every section's record count as well, and a file must agree with those too. In that file a type
 //! index takes two bytes; a file with more types than two bytes can count isn't read as this row.
+//!
+//! Version 39's header sections 12, 13 and 14 (generic parameters, their constraints, generic
+//! containers) were identified on the second game's file, and the `generics` view reads them for
+//! that row only; how they were measured is on [`Metadata::generic_containers`]. The first
+//! version 39 row's generic parameter record was not measured, so it refuses that view.
 
 use crate::bytes::Reader;
 use serde::Serialize;
@@ -65,9 +70,9 @@ const SECTIONS_39: [&str; 31] = [
     "section_9",
     "section_10",
     "fields",
-    "section_12",
-    "section_13",
-    "section_14",
+    "generic_parameters",
+    "generic_parameter_constraints",
+    "generic_containers",
     "section_15",
     "section_16",
     "section_17",
@@ -162,6 +167,22 @@ pub struct Layout {
     image_type_start: usize,
     image_type_count: usize,
     image_token: Option<usize>,
+    /// Where a generic parameter record keeps its fields, when that was measured for this row.
+    generic_parameter: Option<GenericParameterLayout>,
+}
+
+/// A generic parameter record: its size and where each field sits (the container record is 16 bytes
+/// of four 32-bit words, owner, parameter count, method flag and first parameter, in every row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenericParameterLayout {
+    size: usize,
+    /// Bytes in the owner (a container index): 4, or 2.
+    owner_bytes: usize,
+    name: usize,
+    constraints_start: usize,
+    constraints_count: usize,
+    position: usize,
+    flags: usize,
 }
 
 /// Up to version 31: what the type and method layouts don't change.
@@ -191,6 +212,15 @@ const fn classic(version: i32, header_size: u32, type_size: usize, method_size: 
         image_type_start: 8,
         image_type_count: 12,
         image_token: Some(28),
+        generic_parameter: Some(GenericParameterLayout {
+            size: 16,
+            owner_bytes: 4,
+            name: 4,
+            constraints_start: 8,
+            constraints_count: 10,
+            position: 12,
+            flags: 14,
+        }),
     }
 }
 
@@ -224,6 +254,8 @@ pub const LAYOUTS: &[Layout] = &[
         image_type_count: 10,
         // No word of the measured images reads as a token, so none is claimed.
         image_token: None,
+        // Not measured for this row (the game it came from isn't at hand).
+        generic_parameter: None,
     },
     // Version 39 again, measured from a second shipped game (Unity 6000.3; 9,926 types, 81,091
     // methods, 76 images). Its type records are 6 bytes shorter and its method records 2: the three
@@ -251,6 +283,18 @@ pub const LAYOUTS: &[Layout] = &[
         image_type_start: 8,
         image_type_count: 10,
         image_token: None,
+        // Measured from the same file: a 14-byte record whose owner takes two bytes, so every later
+        // field is two bytes earlier than in the other versions' 16-byte record (see
+        // `generic_containers`).
+        generic_parameter: Some(GenericParameterLayout {
+            size: 14,
+            owner_bytes: 2,
+            name: 2,
+            constraints_start: 6,
+            constraints_count: 8,
+            position: 10,
+            flags: 12,
+        }),
     },
 ];
 
@@ -651,19 +695,27 @@ impl<'a> Metadata<'a> {
     }
 
     /// The generic containers (a type's or a method's list of type parameters) with their
-    /// parameters, for the versions whose header names those sections. The records are checked
-    /// against each other (parameters belong to the container that lists them, owners exist) and a
-    /// mismatch returns why instead of rows. Generic *instances* (which type arguments a game
+    /// parameters, for the layouts whose generic parameter record was measured. The records are
+    /// checked against each other (parameters belong to the container that lists them, owners exist)
+    /// and a mismatch returns why instead of rows. Generic *instances* (which type arguments a game
     /// uses) are not in this file: they live in the game program's registration tables.
+    ///
+    /// Versions 24 to 31 have 16-byte parameter records (owner, name, constraint start and count,
+    /// position, flags). Version 39 (second row of [`LAYOUTS`]) was measured on a shipped game with
+    /// 2,647 containers and 3,319 parameters: the header names the sections at index 12 (14-byte
+    /// parameter records), 13 (two-byte constraint indexes) and 14 (16-byte container records,
+    /// as before). Each parameter's two-byte owner equals the container whose range lists it for all
+    /// 3,319, positions run 0, 1, ... within each container, the names read as names ("TValue",
+    /// "TSource"), and the constraint ranges end exactly at the constraint section's last row.
     pub fn generic_containers(&self) -> Result<Vec<GenericContainer>, String> {
-        if self.layout.header != Header::Pairs {
-            return Err(format!("version {}'s generic sections are not identified in the layout known here", self.layout.version));
-        }
+        let Some(g) = self.layout.generic_parameter else {
+            return Err(format!("this file's layout of version {} has no measured generic parameter record", self.layout.version));
+        };
         let (containers, params) = (self.section(GENERIC_CONTAINERS), self.section(GENERIC_PARAMETERS));
-        if containers.len() % 16 != 0 || params.len() % 16 != 0 {
-            return Err("the generic sections are not made of 16-byte records".into());
+        if containers.len() % 16 != 0 || params.len() % g.size != 0 {
+            return Err(format!("the generic sections are not made of 16-byte container and {}-byte parameter records", g.size));
         }
-        let (n_containers, n_params) = (containers.len() / 16, params.len() / 16);
+        let (n_containers, n_params) = (containers.len() / 16, params.len() / g.size);
         let mut out = Vec::new();
         let mut claimed = vec![false; n_params];
         for i in 0..n_containers {
@@ -683,8 +735,9 @@ impl<'a> Metadata<'a> {
             }
             let mut parameters = Vec::new();
             for k in start..start + argc {
-                let pr = self.record(GENERIC_PARAMETERS, 16, k).ok_or("a generic parameter record can't be read")?;
-                if pr.u32_le(0).map(|v| v as i32) != Some(i as i32) {
+                let pr = self.record(GENERIC_PARAMETERS, g.size, k).ok_or("a generic parameter record can't be read")?;
+                let parameter_owner = if g.owner_bytes == 2 { pr.u16_le(0).map(i32::from) } else { pr.u32_le(0).map(|v| v as i32) };
+                if parameter_owner != Some(i as i32) {
                     return Err(format!("generic parameter {k} doesn't name container {i} as its owner"));
                 }
                 if let Some(c) = claimed.get_mut(k) {
@@ -692,11 +745,11 @@ impl<'a> Metadata<'a> {
                 }
                 parameters.push(GenericParameter {
                     index: k,
-                    name: self.string(pr.u32_le(4).unwrap_or(0)),
-                    constraints_start: pr.u16_le(8).unwrap_or(0) as i16,
-                    constraints_count: pr.u16_le(10).unwrap_or(0) as i16,
-                    position: pr.u16_le(12).unwrap_or(0),
-                    flags: pr.u16_le(14).unwrap_or(0),
+                    name: self.string(pr.u32_le(g.name).unwrap_or(0)),
+                    constraints_start: pr.u16_le(g.constraints_start).unwrap_or(0) as i16,
+                    constraints_count: pr.u16_le(g.constraints_count).unwrap_or(0) as i16,
+                    position: pr.u16_le(g.position).unwrap_or(0),
+                    flags: pr.u16_le(g.flags).unwrap_or(0),
                 });
             }
             let owner_name = if is_method == 1 { self.method(owner as usize).map(|m| m.name) } else { self.type_def(owner as usize).map(|t| t.full_name()) };
@@ -806,6 +859,33 @@ mod tests {
             assert_eq!(m.image_of(2).unwrap().name, "Assembly-CSharp.dll");
             assert_eq!(m.image_of(0).unwrap().name, "mscorlib.dll");
             assert!(m.image_of(99).is_none());
+        }
+    }
+
+    #[test]
+    fn generic_containers_read_wherever_the_parameter_record_is_known_and_are_checked() {
+        for (version, method_size) in all_layouts() {
+            let data = sample(version, method_size);
+            let m = readable(&data);
+            let rows = m.generic_containers();
+            // The first version 39 row has no measured parameter record, and says so.
+            if version == 39 && method_size == 32 {
+                assert!(rows.unwrap_err().contains("no measured generic parameter record"));
+                continue;
+            }
+            let rows = rows.unwrap_or_else(|why| panic!("version {version}: {why}"));
+            assert_eq!(rows.len(), 1, "version {version}");
+            assert_eq!(
+                (rows[0].owner_name.as_deref(), rows[0].parameters.len(), rows[0].parameters[0].name.as_str()),
+                (Some("Game.Player"), 1, "T"),
+                "version {version}"
+            );
+            // A parameter that names another container as its owner is refused.
+            let (at, _) = read_section(&data, GENERIC_PARAMETERS);
+            let mut broken = data.clone();
+            broken[at] = 7;
+            let m = readable(&broken);
+            assert!(m.generic_containers().unwrap_err().contains("owner"), "version {version}");
         }
     }
 
@@ -1000,6 +1080,7 @@ mod tests {
             let _ = m.literal(i, 16);
         }
         let _ = m.field_count();
+        let _ = m.generic_containers();
     }
 
     #[test]

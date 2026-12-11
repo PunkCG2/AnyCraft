@@ -886,6 +886,7 @@ fn il2cpp_metadata_39(s: &Il2cppSample) -> Vec<u8> {
     let game = name("Game");
     let types_named = [(name("<Module>"), empty), (name("Enemy"), game), (name("Player"), game)];
     let methods_named = [name("Update"), name(".ctor"), name("Update"), name("TakeDamage")];
+    let param_name = name("T");
 
     let put = |rec: &mut [u8], at: usize, v: u32| rec[at..at + 4].copy_from_slice(&v.to_le_bytes());
     let put16 = |rec: &mut [u8], at: usize, v: u16| rec[at..at + 2].copy_from_slice(&v.to_le_bytes());
@@ -937,13 +938,24 @@ fn il2cpp_metadata_39(s: &Il2cppSample) -> Vec<u8> {
         images.extend_from_slice(&rec);
     }
     let assemblies = vec![0u8; 2 * 68];
+    // One generic container (owned by type 2, Player, with one parameter) and its parameter "T", in
+    // the measured 14-byte record: owner (2 bytes), name (4), constraints start and count, position,
+    // flags (2 each).
+    let mut containers = Vec::new();
+    for v in [2i32, 1, 0, 0] {
+        containers.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut generic_params = vec![0u8; 14];
+    generic_params[2..6].copy_from_slice(&param_name.to_le_bytes());
 
     // (section, bytes, record size); those not read here stay empty.
-    let parts: [(usize, &[u8], usize); 7] = [
+    let parts: [(usize, &[u8], usize); 9] = [
         (0, &literals, 4),
         (1, &literal_data, 1),
         (2, &strings, 1),
         (5, &methods, s.method_size),
+        (12, &generic_params, 14),
+        (14, &containers, 16),
         (19, &types, s.type_size),
         (20, &images, 36),
         (21, &assemblies, 68),
@@ -1004,11 +1016,28 @@ pub struct Il2cppProgramSample {
     pub relocated: bool,
     /// The two modules' names, in the order of the metadata's images.
     pub module_names: [&'static str; 2],
+    /// The code registration of version 39: two more words between the generic method pointers and
+    /// the module table, so the generic method pointers sit 0x68 before the module count. Always
+    /// with the adjustor word.
+    pub later_registration: bool,
+    /// ELF only: list every pointer word in a packed relative relocation (`SHT_RELR`) table; the
+    /// words keep their values in place, as such linkers store them.
+    pub packed: bool,
+    /// Mach-O only: the module table's pointer is a bind (an import), not a rebase.
+    pub bind_module_table: bool,
 }
 
 impl Default for Il2cppProgramSample {
     fn default() -> Self {
-        Il2cppProgramSample { generic: true, adjustor: true, relocated: false, module_names: ["mscorlib.dll", "Assembly-CSharp.dll"] }
+        Il2cppProgramSample {
+            generic: true,
+            adjustor: true,
+            relocated: false,
+            module_names: ["mscorlib.dll", "Assembly-CSharp.dll"],
+            later_registration: false,
+            packed: false,
+            bind_module_table: false,
+        }
     }
 }
 
@@ -1061,17 +1090,26 @@ impl Words {
     }
 }
 
-/// A 64-bit little-endian x86-64 ELF holding the structures IL2CPP's generated code keeps, for the
-/// metadata [`il2cpp_metadata`] makes: two modules (mscorlib.dll with no methods, Assembly-CSharp.dll
-/// with four method addresses, one of them zero), and for `generic` a metadata registration with
-/// three generic method instances. Own work: laid out by hand from the public structure shapes.
-pub fn il2cpp_elf(s: &Il2cppProgramSample) -> Il2cppProgram {
-    const BASE: u64 = 0x40_0000;
-    const TEXT: u64 = 0x100;
-    const DATA: u64 = 0x200;
-    let mut w = Words { base: BASE + DATA, bytes: Vec::new() };
-    let (first, shared) = (BASE + TEXT + 0x10, BASE + TEXT + 0x20);
-    let (generic_first, generic_second) = (BASE + TEXT + 0x30, BASE + TEXT + 0x40);
+/// What [`il2cpp_data`] builds: the data section's bytes and where things are in it.
+struct Il2cppData {
+    bytes: Vec<u8>,
+    /// Address of the module pointer array, and of the word that points at it.
+    array: u64,
+    table_word: u64,
+    first: u64,
+    shared: u64,
+    generic_first: u64,
+    generic_second: u64,
+}
+
+/// The data section of a test IL2CPP program placed at `base + data` (code at `base + text`): two
+/// modules (mscorlib.dll with no methods, Assembly-CSharp.dll with four method addresses, one of
+/// them zero), and for `generic` a metadata registration with three generic method instances. Own
+/// work: laid out by hand from the public structure shapes.
+fn il2cpp_data(s: &Il2cppProgramSample, base: u64, text: u64, data_at: u64) -> Il2cppData {
+    let mut w = Words { base: base + data_at, bytes: Vec::new() };
+    let (first, shared) = (base + text + 0x10, base + text + 0x20);
+    let (generic_first, generic_second) = (base + text + 0x30, base + text + 0x40);
 
     let names = [w.text(s.module_names[0]), w.text(s.module_names[1])];
     let methods = w.q(first);
@@ -1148,19 +1186,62 @@ pub fn il2cpp_elf(s: &Il2cppProgramSample) -> Il2cppProgram {
     let mut code = vec![(0u64, 0u64)]; // reverse P/Invoke wrappers
     code.push((if s.generic { 3 } else { 0 }, generic_pointers));
     let mut words: Vec<u64> = code.iter().flat_map(|(c, p)| [*c, *p]).collect();
-    if s.adjustor {
+    if s.adjustor || s.later_registration {
         words.push(0);
     }
-    // Invoker pointers, unresolved calls, interop data and WinRT factories: empty.
+    // Invoker pointers, unresolved calls, interop data and WinRT factories: empty. Version 39 has
+    // two more words here.
     words.extend([0; 8]);
+    if s.later_registration {
+        words.extend([0; 2]);
+    }
     for v in words {
         w.q(v);
     }
     w.q(2);
     let table_word = w.q(if s.relocated { 0 } else { array });
 
-    let data_len = w.bytes.len();
-    let data = w.bytes;
+    Il2cppData { bytes: w.bytes, array, table_word, first, shared, generic_first, generic_second }
+}
+
+/// Words of `data` (placed at `at`) that hold an address inside `[from, to)`: the pointers.
+fn pointer_words(data: &[u8], at: u64, from: u64, to: u64) -> Vec<u64> {
+    data.as_chunks::<8>().0.iter().enumerate().filter(|(_, w)| (from..to).contains(&u64::from_le_bytes(**w))).map(|(i, _)| at + 8 * i as u64).collect()
+}
+
+/// The words of an ELF packed relative relocation table (`SHT_RELR`) listing the sorted, 8-aligned
+/// `addresses`: an address word, then bitmap words (bit 0 set, bit `k` for the word `k` places on)
+/// for the next 63 words each.
+fn packed_relocation_words(addresses: &[u64]) -> Vec<u64> {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < addresses.len() {
+        out.push(addresses[i]);
+        let mut base = addresses[i] + 8;
+        i += 1;
+        loop {
+            let mut bitmap = 0u64;
+            while i < addresses.len() && addresses[i] - base < 63 * 8 {
+                bitmap |= 1 << ((addresses[i] - base) / 8 + 1);
+                i += 1;
+            }
+            if bitmap == 0 {
+                break;
+            }
+            out.push(bitmap | 1);
+            base += 63 * 8;
+        }
+    }
+    out
+}
+
+/// A 64-bit little-endian x86-64 ELF holding the structures IL2CPP's generated code keeps (see
+/// [`il2cpp_data`]), for the metadata [`il2cpp_metadata`] makes.
+pub fn il2cpp_elf(s: &Il2cppProgramSample) -> Il2cppProgram {
+    const BASE: u64 = 0x40_0000;
+    const TEXT: u64 = 0x100;
+    const DATA: u64 = 0x200;
+    let Il2cppData { bytes: data, array, table_word, first, shared, generic_first, generic_second } = il2cpp_data(s, BASE, TEXT, DATA);
+    let data_len = data.len();
     let rela = (table_word, array);
 
     // File: header, .text, .data, [.rela.dyn], .shstrtab, section headers.
@@ -1177,6 +1258,13 @@ pub fn il2cpp_elf(s: &Il2cppProgramSample) -> Il2cppProgram {
         out.extend_from_slice(&rela.1.to_le_bytes());
     }
     let rela_len = out.len() - rela_off;
+    let relr_off = out.len();
+    if s.packed {
+        for w in packed_relocation_words(&pointer_words(&data, BASE + DATA, BASE + TEXT, BASE + DATA + data_len as u64)) {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    let relr_len = out.len() - relr_off;
     let mut shstr = vec![0u8];
     let mut name = |t: &str| {
         let at = shstr.len() as u32;
@@ -1184,7 +1272,7 @@ pub fn il2cpp_elf(s: &Il2cppProgramSample) -> Il2cppProgram {
         shstr.push(0);
         at
     };
-    let (n_text, n_data, n_rela, n_shstr) = (name(".text"), name(".data"), name(".rela.dyn"), name(".shstrtab"));
+    let (n_text, n_data, n_rela, n_relr, n_shstr) = (name(".text"), name(".data"), name(".rela.dyn"), name(".relr.dyn"), name(".shstrtab"));
     let shstr_off = out.len();
     out.extend_from_slice(&shstr);
     while !out.len().is_multiple_of(8) {
@@ -1197,6 +1285,9 @@ pub fn il2cpp_elf(s: &Il2cppProgramSample) -> Il2cppProgram {
     headers.push([u64::from(n_data) | (1 << 32), 3, BASE + DATA, DATA, data_len as u64, 0, 8, 0]);
     if s.relocated {
         headers.push([u64::from(n_rela) | (4 << 32), 2, 0, rela_off as u64, rela_len as u64, 0, 8, 24]);
+    }
+    if s.packed {
+        headers.push([u64::from(n_relr) | (19 << 32), 2, 0, relr_off as u64, relr_len as u64, 0, 8, 8]);
     }
     headers.push([u64::from(n_shstr) | (3 << 32), 0, 0, shstr_off as u64, shstr.len() as u64, 0, 1, 0]);
     let count = headers.len() as u16;
@@ -1229,5 +1320,115 @@ pub fn il2cpp_elf(s: &Il2cppProgramSample) -> Il2cppProgram {
     head.extend_from_slice(&count.to_le_bytes());
     head.extend_from_slice(&(count - 1).to_le_bytes());
     out[..head.len()].copy_from_slice(&head);
+    Il2cppProgram { bytes: out, first, shared, generic_first, generic_second }
+}
+
+/// A 64-bit arm64 Mach-O (a dylib) holding the same structures as [`il2cpp_elf`], with every
+/// pointer stored as a chained fixup of `format` (DYLD_CHAINED_PTR_64 is 2, _64_OFFSET 6, _ARM64E 1,
+/// _ARM64E_USERLAND 9; any other number is written into the table as that format, to be refused).
+/// For the two arm64e formats every second pointer is an authenticated rebase, the others plain.
+/// With `bind_module_table` the module table's pointer is a bind. Own work, laid out from Apple's
+/// published description of the chained fixups format.
+pub fn il2cpp_macho(s: &Il2cppProgramSample, format: u16) -> Il2cppProgram {
+    const BASE: u64 = 0x1_0000_0000;
+    const TEXT: u64 = 0x200;
+    const DATA: u64 = 0x300;
+    const PAGE: u64 = 0x1000;
+    let Il2cppData { bytes: mut data, array: _, table_word, first, shared, generic_first, generic_second } = il2cpp_data(s, BASE, TEXT, DATA);
+    let data_len = data.len() as u64;
+    let arm64e = matches!(format, 1 | 9);
+    let stride = if arm64e { 8 } else { 4 };
+    let offsets = matches!(format, 6 | 9);
+    let pointers = pointer_words(&data, BASE + DATA, BASE + TEXT, BASE + DATA + data_len);
+    // Rewrite each pointer word as the chain entry that links to the next pointer of its page.
+    for (k, at) in pointers.iter().enumerate() {
+        let i = (*at - BASE - DATA) as usize;
+        let target = u64::from_le_bytes(data[i..i + 8].try_into().unwrap_or_default());
+        let next = pointers.get(k + 1).filter(|n| **n / PAGE == *at / PAGE).map_or(0, |n| (n - at) / stride);
+        let raw = if *at == table_word && s.bind_module_table {
+            1 << 63 | next << 51
+        } else if arm64e && k % 2 == 1 {
+            // Authenticated rebase: a 32-bit offset from the image base.
+            1 << 63 | next << 51 | (target - BASE)
+        } else {
+            next << 51 | if offsets { target - BASE } else { target }
+        };
+        data[i..i + 8].copy_from_slice(&raw.to_le_bytes());
+    }
+    // The fixups table: header, one starts-in-segment record for the data segment (the text
+    // segment has none), the page starts.
+    let pages = data_len.div_ceil(PAGE) as usize;
+    let mut blob = vec![0u8; 32];
+    let starts_in_image = 32u32;
+    // seg_count 2, then the text segment's offset (none) and the data segment's.
+    blob.extend_from_slice(&2u32.to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(&12u32.to_le_bytes());
+    blob.extend_from_slice(&((22 + 2 * pages) as u32).to_le_bytes());
+    blob.extend_from_slice(&(PAGE as u16).to_le_bytes());
+    blob.extend_from_slice(&format.to_le_bytes());
+    blob.extend_from_slice(&DATA.to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(&(pages as u16).to_le_bytes());
+    for page in 0..pages as u64 {
+        let first_in_page = pointers.iter().find(|a| (**a - BASE - DATA) / PAGE == page);
+        let start = first_in_page.map_or(0xffff, |a| ((*a - BASE - DATA) % PAGE) as u16);
+        blob.extend_from_slice(&start.to_le_bytes());
+    }
+    blob[0..4].copy_from_slice(&0u32.to_le_bytes());
+    blob[4..8].copy_from_slice(&starts_in_image.to_le_bytes());
+    let end = blob.len() as u32;
+    blob[8..12].copy_from_slice(&end.to_le_bytes()); // imports (none)
+    blob[12..16].copy_from_slice(&end.to_le_bytes()); // symbols (none)
+    blob[20..24].copy_from_slice(&1u32.to_le_bytes()); // imports format
+
+    // Load commands: __TEXT (with __text), __DATA (with __data), the chained fixups.
+    let segment = |name: &str, vmaddr: u64, vmsize: u64, fileoff: u64, filesize: u64, section: &str, sect_addr: u64, sect_off: u64, sect_size: u64| {
+        let mut c = Vec::new();
+        c.extend_from_slice(&0x19u32.to_le_bytes());
+        c.extend_from_slice(&152u32.to_le_bytes());
+        let mut n = [0u8; 16];
+        n[..name.len()].copy_from_slice(name.as_bytes());
+        c.extend_from_slice(&n);
+        for v in [vmaddr, vmsize, fileoff, filesize] {
+            c.extend_from_slice(&v.to_le_bytes());
+        }
+        c.extend_from_slice(&7u32.to_le_bytes());
+        c.extend_from_slice(&7u32.to_le_bytes());
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        let mut sn = [0u8; 16];
+        sn[..section.len()].copy_from_slice(section.as_bytes());
+        c.extend_from_slice(&sn);
+        c.extend_from_slice(&n);
+        c.extend_from_slice(&sect_addr.to_le_bytes());
+        c.extend_from_slice(&sect_size.to_le_bytes());
+        c.extend_from_slice(&(sect_off as u32).to_le_bytes());
+        c.extend_from_slice(&[0; 28]);
+        c
+    };
+    let blob_off = DATA + data_len.next_multiple_of(8);
+    let mut cmds = segment("__TEXT", BASE, DATA, 0, DATA, "__text", BASE + TEXT, TEXT, DATA - TEXT);
+    cmds.extend(segment("__DATA", BASE + DATA, data_len, DATA, data_len, "__data", BASE + DATA, DATA, data_len));
+    cmds.extend_from_slice(&0x8000_0034u32.to_le_bytes());
+    cmds.extend_from_slice(&16u32.to_le_bytes());
+    cmds.extend_from_slice(&(blob_off as u32).to_le_bytes());
+    cmds.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+    out.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&6u32.to_le_bytes()); // dylib
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&cmds);
+    out.resize(TEXT as usize, 0);
+    out.resize(DATA as usize, 0xcc);
+    out.extend_from_slice(&data);
+    out.resize(blob_off as usize, 0);
+    out.extend_from_slice(&blob);
     Il2cppProgram { bytes: out, first, shared, generic_first, generic_second }
 }

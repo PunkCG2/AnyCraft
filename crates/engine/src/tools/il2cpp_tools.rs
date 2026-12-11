@@ -29,7 +29,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "game_unity_code_names_show",
         "Read a Unity game's IL2CPP metadata",
-        "Read a Unity IL2CPP global-metadata.dat (path: the file, or a game's folder, where it's found under *_Data/il2cpp_data/Metadata or Data/il2cpp_data/Metadata): the metadata version, its assemblies (images) and how many types, methods, fields and string literals it names. view picks a list to page: images, types (namespace, name, assembly, method and field counts), methods (name, declaring type, parameter count) strings (the string literals, each shown up to 4096 bytes) or generics (each generic type or method with its type parameters, for versions 24 to 31, checked for consistency; the generic instances a game uses are in its native program, not here); contains keeps rows holding that text (any case). Versions 24 (its later 264-byte-header form), 27, 29, 31 and 39 are read, each only after the file proves it fits; other versions give their header and say so. A version 39 image has no token shown (null). Many games change or encrypt this file: that's stated plainly and nothing is decrypted or guessed. With program (absolute path of the game's GameAssembly.dll, libil2cpp.so or the Mach-O inside UnityFramework; 64-bit little-endian only) the metadata is linked to the native code: the program is searched for IL2CPP's code generation module table (a count equal to the assemblies, each module named as one of them) and each method's native address is read from its assembly's table by token row. Views: addresses (every method with its native address; a zero slot is listed as having no body, shared addresses keep every method) and generic_instances (versions 27, 29 and 31 only: generic method instances with their type arguments and addresses; 24 and 39 say plainly they aren't read). Addresses work for metadata 24 (24.2 and later programs), 27, 29, 31 and 39. A program that doesn't match gives a plain \"couldn't link\" reason and no guess; chained-fixup Mach-O and packed-relocation ELF programs can't be read. Without program only names are given.",
+        "Read a Unity IL2CPP global-metadata.dat (path: the file, or a game's folder, where it's found under *_Data/il2cpp_data/Metadata or Data/il2cpp_data/Metadata): the metadata version, its assemblies (images) and how many types, methods, fields and string literals it names. view picks a list to page: images, types (namespace, name, assembly, method and field counts), methods (name, declaring type, parameter count) strings (the string literals, each shown up to 4096 bytes) or generics (each generic type or method with its type parameters, for versions 24 to 31 and for the second version 39 layout, checked for consistency; the first version 39 layout's generic parameter record isn't measured, so it says so; the generic instances a game uses are in its native program, not here); contains keeps rows holding that text (any case). Versions 24 (its later 264-byte-header form), 27, 29, 31 and 39 are read, each only after the file proves it fits; other versions give their header and say so. A version 39 image has no token shown (null). Many games change or encrypt this file: that's stated plainly and nothing is decrypted or guessed. With program (absolute path of the game's GameAssembly.dll, libil2cpp.so or the Mach-O inside UnityFramework; 64-bit little-endian only) the metadata is linked to the native code: the program is searched for IL2CPP's code generation module table (a count equal to the assemblies, each module named as one of them) and each method's native address is read from its assembly's table by token row. Views: addresses (every method with its native address; a zero slot is listed as having no body, shared addresses keep every method) and generic_instances (versions 27, 29, 31 and 39: generic method instances with their type arguments and addresses; version 24 says plainly it isn't read, as no real version 24 game was available to measure; version 39 was measured on one game only). Addresses work for metadata 24 (24.2 and later programs), 27, 29, 31 and 39. Pointers are read as stored, plus ELF RELATIVE and packed (RELR) relocations, and Mach-O chained fixups in the formats DYLD_CHAINED_PTR_64, _64_OFFSET, _ARM64E and _ARM64E_USERLAND (binds, imports from other libraries, read as not mapped; any other format is refused by name). A program that doesn't match gives a plain \"couldn't link\" reason and no guess. Without program only names are given.",
         "See the names of the code inside a Unity game built with IL2CPP, even though the code itself is compiled.",
         Toolset::Formats,
         Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
@@ -319,7 +319,7 @@ fn link_program(ctx: &mut Ctx<'_>, m: &Metadata<'_>, path: &str, lims: &mut Vec<
     let outcome = il2cpp_link::link(m, &program.bytes, &|| ctx.cancel.check().is_err());
     lims.push(Limitation::new(
         "link_scope",
-        "Addresses come from IL2CPP's code generation module table, found by matching its module names to the metadata's assemblies; generic instances need metadata 27, 29 or 31 and a metadata registration that matches the metadata's type count. 64-bit little-endian programs only; Mach-O chained fixups and packed ELF relocations aren't read. Nothing runs, so addresses are as stored on disk, before any load-time rebasing.",
+        "Addresses come from IL2CPP's code generation module table, found by matching its module names to the metadata's assemblies; generic instances need metadata 27, 29, 31 or 39 and a metadata registration that matches the metadata's type count. 64-bit little-endian programs only. ELF relative and packed relocations and Mach-O chained fixups (formats 1, 2, 6 and 9) are decoded; other chained fixup formats are refused and chained binds read as not mapped. Nothing runs, so addresses are as stored on disk at the program's preferred address, before any load-time rebasing.",
     ));
     let link = match outcome {
         Ok(link) => link,
@@ -357,6 +357,12 @@ fn link_program(ctx: &mut Ctx<'_>, m: &Metadata<'_>, path: &str, lims: &mut Vec<
         "code_generation_modules": {"count_at": hex(link.modules_count_at), "table_at": hex(link.modules_at)},
         "metadata_registration_at": link.metadata_registration_at.map(hex),
         "generic_method_addresses_at": link.generic_pointers_at.map(hex),
+        "relocations": {
+            "elf_relative": link.relocations.relative,
+            "elf_packed": link.relocations.packed,
+            "macho_chained_rebases": link.relocations.chained_rebases,
+            "macho_chained_binds": link.relocations.chained_binds,
+        },
         "methods": methods,
         "generic_instances": generic,
     });
@@ -495,7 +501,7 @@ fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
 mod tests {
     use super::super::native_common::test_support::{call, call_err};
     use crate::Engine;
-    use craft_anything_testkit::games::{Il2cppProgramSample, Il2cppSample, il2cpp_elf, il2cpp_metadata};
+    use craft_anything_testkit::games::{Il2cppProgramSample, Il2cppSample, il2cpp_elf, il2cpp_macho, il2cpp_metadata};
     use serde_json::{Value, json};
     use std::path::Path;
 
@@ -657,6 +663,24 @@ mod tests {
         let limits = limit_codes(&v);
         assert!(limits.contains(&"link_scope"), "{limits:?}");
         assert!(!limits.contains(&"names_only"));
+    }
+
+    #[test]
+    fn a_chained_fixup_program_links_and_reports_what_it_decoded() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = write(dir.path(), "global-metadata.dat", &sample());
+        let macho = write(dir.path(), "UnityFramework", &il2cpp_macho(&Il2cppProgramSample::default(), 6).bytes);
+        let e = engine();
+        let v = call(&e, "game_unity_code_names_show", json!({"path": meta, "program": macho, "view": "generic_instances"}));
+        assert_eq!(v["result"]["link"]["format"], "Mach-O");
+        assert!(v["result"]["link"]["relocations"]["macho_chained_rebases"].as_u64().unwrap() > 0);
+        assert_eq!(v["result"]["link"]["relocations"]["macho_chained_binds"], 0);
+        assert_eq!(v["result"]["generic_instances"].as_array().unwrap().len(), 3);
+        // A pointer format that isn't decoded is named, not guessed.
+        let other = write(dir.path(), "other/UnityFramework", &il2cpp_macho(&Il2cppProgramSample::default(), 12).bytes);
+        let v = call(&e, "game_unity_code_names_show", json!({"path": meta, "program": other, "view": "addresses"}));
+        assert_eq!(v["result"]["link"]["linked"], false);
+        assert!(v["result"]["link"]["why"].as_str().unwrap().contains("pointer format 12"));
     }
 
     #[test]

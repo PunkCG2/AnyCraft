@@ -252,7 +252,7 @@ fn input(ctx: &Ctx<'_>, path: &Option<String>, max: u64) -> Result<(Arc<[u8]>, S
 }
 
 fn builder(ctx: &Ctx<'_>, op: &str, subject: Subject, params: Value) -> EvidenceBuilder {
-    EvidenceBuilder::new(op, subject, Environment::builtin(ctx.session.clean_room())).params(params)
+    EvidenceBuilder::new(op, subject, super::limits_tools::environment(ctx.session)).params(params)
 }
 
 fn native_pe_resources_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {

@@ -537,6 +537,7 @@ fn device_env(ctx: &Ctx<'_>) -> Environment {
         engine_version: None,
         host: craft_anything_evidence::host_triple(),
         language_id: None,
+        profile_digest: None,
     }
 }
 

@@ -89,12 +89,24 @@ pub struct Environment {
     /// existing records are unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language_id: Option<String>,
+    /// SHA-256 of the analysis limits in force when the record was made, set only when they
+    /// differed from the launch values. `None` means the launch profile (or a producer that does
+    /// not record it), so records made under default limits keep their ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_digest: Option<String>,
 }
 
 impl Environment {
     /// The environment for a built-in (clean-room) engine on this host.
     pub fn builtin(clean_room: bool) -> Self {
-        Environment { clean_room, engine: "builtin".into(), engine_version: Some(env!("CARGO_PKG_VERSION").into()), host: host_triple(), language_id: None }
+        Environment {
+            clean_room,
+            engine: "builtin".into(),
+            engine_version: Some(env!("CARGO_PKG_VERSION").into()),
+            host: host_triple(),
+            language_id: None,
+            profile_digest: None,
+        }
     }
 }
 

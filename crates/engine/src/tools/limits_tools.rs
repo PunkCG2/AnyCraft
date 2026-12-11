@@ -75,6 +75,30 @@ pub fn limit(session: &Session, id: &str) -> u64 {
     session.ext.get::<Slot>().and_then(|s| s.lock().unwrap_or_else(PoisonError::into_inner).values.get(id).copied()).unwrap_or(launch)
 }
 
+/// SHA-256 of the limits in force (every id and value, in registry order).
+fn profile_digest_of(value: impl Fn(&LimitDef) -> u64) -> String {
+    let text: String = LIMITS.iter().map(|d| format!("{}={}\n", d.id, value(d))).collect();
+    craft_anything_evidence::sha256_hex(text.as_bytes())
+}
+
+/// The digest of the launch limits: the profile of every record that carries no digest.
+pub fn launch_profile_digest() -> String {
+    profile_digest_of(|d| d.launch)
+}
+
+/// The digest of this session's limits when any differs from its launch value, else `None`
+/// (records made under the launch limits carry no digest, so their ids do not change).
+pub fn changed_profile_digest(session: &Session) -> Option<String> {
+    LIMITS.iter().any(|d| limit(session, d.id) != d.launch).then(|| profile_digest_of(|d| limit(session, d.id)))
+}
+
+/// The evidence environment for built-in engines, carrying the limits profile when it was changed.
+pub fn environment(session: &Session) -> craft_anything_evidence::Environment {
+    let mut env = craft_anything_evidence::Environment::builtin(session.clean_room());
+    env.profile_digest = changed_profile_digest(session);
+    env
+}
+
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {

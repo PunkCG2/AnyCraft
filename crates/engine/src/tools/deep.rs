@@ -765,6 +765,7 @@ fn build_evidence(
         engine_version: provider.engine_version(),
         host: host_triple(),
         language_id: provider.language_id(),
+        profile_digest: None,
     };
     let line_count = df.pseudocode.as_deref().map(|p| p.lines().count()).unwrap_or(0);
     // The entry as every other tool gives it; Ghidra's own only when it differs.

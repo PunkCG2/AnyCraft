@@ -1023,6 +1023,7 @@ fn android_method_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
                 engine_version: None,
                 host: craft_anything_evidence::host_triple(),
                 language_id: None,
+                profile_digest: None,
             };
             lims.push(Limitation::new(
                 "third_party_decompiler",

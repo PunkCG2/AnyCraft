@@ -4,7 +4,7 @@
 
 use crate::target::{Target, TargetKind};
 use crate::tool::Ctx;
-use craft_anything_evidence::{Coverage, CoverageStatus, Environment, ErrorCode, EvidenceBuilder, Subject, ToolError};
+use craft_anything_evidence::{Coverage, CoverageStatus, ErrorCode, EvidenceBuilder, Subject, ToolError};
 use craft_anything_formats::FormatError;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -113,7 +113,7 @@ pub fn load_prefix(ctx: &Ctx<'_>, path: Option<&str>, max: u64) -> Result<Prefix
 
 /// Start an evidence record about `subject` from a built-in engine.
 pub fn builder(ctx: &Ctx<'_>, op: &str, subject: Subject, params: Value) -> EvidenceBuilder {
-    EvidenceBuilder::new(op, subject, Environment::builtin(ctx.session.clean_room())).params(params)
+    EvidenceBuilder::new(op, subject, super::limits_tools::environment(ctx.session)).params(params)
 }
 
 /// A parser error as a tool error, naming what we expected the file to be.

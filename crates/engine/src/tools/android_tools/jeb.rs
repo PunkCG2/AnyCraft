@@ -509,6 +509,7 @@ fn jeb_env(server: &Value) -> Environment {
         engine_version: server.pointer("/serverInfo/version").and_then(Value::as_str).map(String::from),
         host: host_triple(),
         language_id: None,
+        profile_digest: None,
     }
 }
 

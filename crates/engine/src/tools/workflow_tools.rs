@@ -1,7 +1,7 @@
 //! Investigation workflow helpers: reset the session, follow an evidence record's links, and say
 //! which tools apply to a target. None of them reads inside a target.
 
-use super::session_tools::core_evidence_export;
+use super::session_tools::{EvidenceFilter, core_evidence_export};
 use crate::target::TargetKind;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -27,7 +27,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "core_evidence_links_show",
             title: "Evidence links",
-            summary: "One evidence record plus the records it was derived from, transitively, bounded by max_depth and max_records. Links to records that cannot be found are listed as missing, never dropped. view=links gives only the graph (no payloads), summary adds each record's summary view, complete adds full records.",
+            summary: "One evidence record plus the records it was derived from, transitively, bounded by max_depth and max_records. Links to records that cannot be found are listed as missing, never dropped. view=links gives only the graph (no payloads), summary adds each record's summary view, complete adds full records. Optional filters (operation, target_sha256, analysis_profile_digest, procedure_address) mark which visited records match without cutting the walk; the result says how many matched and which filters applied.",
             beginner: "See what a finding was built on.",
             toolset: Toolset::Core,
             effects: Effects::READ_ONLY,
@@ -145,13 +145,27 @@ pub struct LinksParams {
     /// How many records to visit at most (default 50, at most 500).
     #[serde(default)]
     pub max_records: Option<usize>,
+    /// Mark only records produced by this operation as matching (the walk still passes through the others).
+    #[serde(default)]
+    pub operation: Option<String>,
+    /// Mark only records about a target with this SHA-256.
+    #[serde(default)]
+    pub target_sha256: Option<String>,
+    /// Mark only records made under this analysis-limits profile digest (see core_evidence_show).
+    #[serde(default)]
+    pub analysis_profile_digest: Option<String>,
+    /// Mark only records about this procedure address (0x-hex).
+    #[serde(default)]
+    pub procedure_address: Option<String>,
 }
 
 fn core_evidence_links_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: LinksParams = parse_params(params)?;
     let max_depth = p.max_depth.unwrap_or(5).min(20);
     let max_records = p.max_records.unwrap_or(50).clamp(1, 500);
+    let filter = EvidenceFilter::new(p.operation.clone(), None, p.target_sha256.clone(), p.analysis_profile_digest.clone(), p.procedure_address.clone())?;
     let root = ctx.session.resolve_evidence(&p.evidence_id)?;
+    let mut matched = 0usize;
     let mut seen: BTreeSet<String> = BTreeSet::from([root.id.clone()]);
     let mut queue: VecDeque<(String, usize)> = VecDeque::from([(root.id.clone(), 0)]);
     let (mut nodes, mut edges, mut missing) = (Vec::new(), Vec::new(), BTreeSet::new());
@@ -166,7 +180,9 @@ fn core_evidence_links_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
             missing.insert(id);
             continue;
         };
-        let mut node = json!({"id": ev.id, "depth": depth, "operation": ev.operation, "intact": ev.verify(), "links": ev.links});
+        let is_match = filter.matches(&ev);
+        matched += usize::from(is_match);
+        let mut node = json!({"id": ev.id, "depth": depth, "operation": ev.operation, "intact": ev.verify(), "links": ev.links, "matches_filters": is_match});
         match p.view {
             LinkView::Links => {}
             LinkView::Summary => node["record"] = ev.summary_view(),
@@ -190,6 +206,9 @@ fn core_evidence_links_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
         "edges": edges,
         "missing": missing,
         "unvisited": unvisited,
+        "matched": matched,
+        "visited": nodes.len(),
+        "filters": filter.applied(),
         "truncated": {"by_depth": cut_by_depth, "by_record_count": cut_by_count},
         "note": "A missing id means the record is not in this session or its project store, not that it never existed.",
     })))

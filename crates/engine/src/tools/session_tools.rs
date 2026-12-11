@@ -83,7 +83,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "core_evidence_show",
             title: "Evidence so far",
-            summary: "All evidence recorded in this session (detail=summary for a compact list; filter by operation or evidence_id).",
+            summary: "All evidence recorded in this session (detail=summary for a compact list). Filters, all combinable: operation, evidence_id, target_sha256, analysis_profile_digest (records without a digest count as the launch limits profile, whose digest is in the result), procedure_address. The result says how many records matched and which filters applied. Runs nothing.",
             beginner: "Everything we've found so far, with the proof.",
             toolset: Toolset::Core,
             effects: Effects::READ_ONLY,
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "core_evidence_export",
             title: "Export evidence",
-            summary: "Write every evidence record and unknown to a JSON bundle file.",
+            summary: "Write evidence records and every unknown to a JSON bundle file; optional filters operation, target_sha256, analysis_profile_digest and procedure_address write only the matching records (the result says how many matched). Unknowns are always all written.",
             beginner: "Save your findings to a file you can share.",
             toolset: Toolset::Core,
             effects: Effects::WRITES_FILESYSTEM.union(Effects::MAY_DISCARD_DATA),
@@ -322,22 +322,104 @@ pub struct BundleParams {
     /// Only this record.
     #[serde(default)]
     pub evidence_id: Option<String>,
+    /// Only records about a target with this SHA-256 (the record's subject hash).
+    #[serde(default)]
+    pub target_sha256: Option<String>,
+    /// Only records made under this analysis-limits profile (a digest from `profile_digest` in a
+    /// record's environment, or the `launch_profile_digest` this tool reports for records that carry none).
+    #[serde(default)]
+    pub analysis_profile_digest: Option<String>,
+    /// Only records about this procedure address (0x-hex): a record with a matching address location, or one asked about that address.
+    #[serde(default)]
+    pub procedure_address: Option<String>,
+}
+
+/// The filters shared by the evidence views and the export. Absent filters match everything.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct EvidenceFilter {
+    operation: Option<String>,
+    evidence_id: Option<String>,
+    target_sha256: Option<String>,
+    profile: Option<String>,
+    address: Option<u64>,
+}
+
+impl EvidenceFilter {
+    pub(crate) fn new(
+        operation: Option<String>,
+        evidence_id: Option<String>,
+        target_sha256: Option<String>,
+        profile: Option<String>,
+        address: Option<String>,
+    ) -> Result<Self, ToolError> {
+        let address = address.as_deref().map(super::parse_address).transpose()?;
+        let lower = |o: Option<String>| o.map(|v| v.trim().to_ascii_lowercase());
+        Ok(EvidenceFilter { operation, evidence_id, target_sha256: lower(target_sha256), profile: lower(profile), address })
+    }
+
+    pub(crate) fn matches(&self, e: &Evidence) -> bool {
+        if self.operation.as_deref().is_some_and(|o| e.operation != o) || self.evidence_id.as_deref().is_some_and(|i| e.id != i) {
+            return false;
+        }
+        if let Some(h) = &self.target_sha256
+            && e.subject.sha256.as_deref().map(str::to_ascii_lowercase).as_deref() != Some(h.as_str())
+        {
+            return false;
+        }
+        if let Some(d) = &self.profile {
+            let own = e.environment.profile_digest.clone().unwrap_or_else(super::limits_tools::launch_profile_digest);
+            if own.to_ascii_lowercase() != *d {
+                return false;
+            }
+        }
+        self.address.is_none_or(|a| about_address(e, a))
+    }
+
+    /// The filters in force, as `name=value` text (empty when there are none).
+    pub(crate) fn applied(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if let Some(x) = &self.operation {
+            v.push(format!("operation={x}"));
+        }
+        if let Some(x) = &self.evidence_id {
+            v.push(format!("evidence_id={x}"));
+        }
+        if let Some(x) = &self.target_sha256 {
+            v.push(format!("target_sha256={x}"));
+        }
+        if let Some(x) = &self.profile {
+            v.push(format!("analysis_profile_digest={x}"));
+        }
+        if let Some(a) = self.address {
+            v.push(format!("procedure_address={a:#x}"));
+        }
+        v
+    }
+}
+
+/// True when the record points at `addr`: an address location, or the address a tool was asked about.
+fn about_address(e: &Evidence, addr: u64) -> bool {
+    let is = |s: &str| super::parse_address(s).is_ok_and(|a| a == addr);
+    e.locations.iter().any(|l| l.kind == "address" && is(&l.value))
+        || ["address", "function", "procedure"].iter().any(|k| e.params.get(k).and_then(Value::as_str).is_some_and(is))
 }
 
 fn core_evidence_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: BundleParams = parse_params(params)?;
-    let mut records: Vec<Evidence> = ctx
-        .session
-        .ledger()
-        .filter(|e| p.operation.as_deref().is_none_or(|o| e.operation == o))
-        .filter(|e| p.evidence_id.as_deref().is_none_or(|i| e.id == i))
-        .cloned()
-        .collect();
+    let filter = EvidenceFilter::new(
+        p.operation.clone(),
+        p.evidence_id.clone(),
+        p.target_sha256.clone(),
+        p.analysis_profile_digest.clone(),
+        p.procedure_address.clone(),
+    )?;
+    let held = ctx.session.ledger_len();
+    let mut records: Vec<Evidence> = ctx.session.ledger().filter(|e| filter.matches(e)).cloned().collect();
     // A record a large project left on disk still resolves by id (integrity-checked).
     if records.is_empty()
         && let Some(id) = &p.evidence_id
         && let Ok(e) = ctx.session.resolve_evidence(id)
-        && p.operation.as_deref().is_none_or(|o| e.operation == o)
+        && filter.matches(&e)
     {
         records.push(e);
     }
@@ -350,6 +432,10 @@ fn core_evidence_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         "records": records_json,
         "unknowns": unknowns,
         "total": records_json.len(),
+        "matched": records_json.len(),
+        "held_in_session": held,
+        "filters": filter.applied(),
+        "launch_profile_digest": super::limits_tools::launch_profile_digest(),
         "not_loaded": ctx.session.unloaded_evidence(),
     })))
 }
@@ -363,6 +449,18 @@ pub struct ExportParams {
     pub path: String,
     #[serde(default)]
     pub overwrite: bool,
+    /// Only records produced by this operation.
+    #[serde(default)]
+    pub operation: Option<String>,
+    /// Only records about a target with this SHA-256.
+    #[serde(default)]
+    pub target_sha256: Option<String>,
+    /// Only records made under this analysis-limits profile digest (see core_evidence_show).
+    #[serde(default)]
+    pub analysis_profile_digest: Option<String>,
+    /// Only records about this procedure address (0x-hex).
+    #[serde(default)]
+    pub procedure_address: Option<String>,
 }
 
 pub(crate) fn core_evidence_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -374,7 +472,8 @@ pub(crate) fn core_evidence_export(ctx: &mut Ctx<'_>, params: Value) -> Result<T
     if path.exists() && !p.overwrite {
         return Err(ToolError::invalid(format!("{} exists", path.display())).with_remediation("Pass overwrite=true or pick another name."));
     }
-    let records: Vec<&Evidence> = ctx.session.ledger().collect();
+    let filter = EvidenceFilter::new(p.operation.clone(), None, p.target_sha256.clone(), p.analysis_profile_digest.clone(), p.procedure_address.clone())?;
+    let records: Vec<&Evidence> = ctx.session.ledger().filter(|e| filter.matches(e)).collect();
     let unknowns: Vec<&Unknown> = ctx.session.unknowns().collect();
     let bundle = json!({"format": BUNDLE_FORMAT, "version": 1, "records": records, "unknowns": unknowns});
     let bytes = serde_json::to_vec_pretty(&bundle).map_err(|e| ToolError::internal(e.to_string()))?;
@@ -383,6 +482,8 @@ pub(crate) fn core_evidence_export(ctx: &mut Ctx<'_>, params: Value) -> Result<T
         "path": path,
         "bytes": bytes.len(),
         "records": records.len(),
+        "matched": records.len(),
+        "filters": filter.applied(),
         "unknowns": unknowns.len(),
         "not_loaded": ctx.session.unloaded_evidence(),
     })))
@@ -769,5 +870,55 @@ mod tests {
         let e2 = Engine::new(crate::testing::session());
         let r = e2.call("core_evidence_import", json!({"path": path}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert_eq!(r["result"]["unknowns_added"], 1);
+    }
+
+    #[test]
+    fn evidence_views_filter_by_target_address_and_limits_profile() {
+        let call = |e: &Engine, id: &str, p: serde_json::Value| e.call(id, p, CallOptions::new(Caller::Cli)).unwrap().to_json()["result"].clone();
+        let e = Engine::new(crate::testing::session());
+        let f = craft_anything_testkit::temp_file("blob.bin", &[0x90u8; 64]);
+        let open = json!({"path": f.to_string_lossy(), "format": "raw-binary", "architecture": "x86", "entry_point": "0x1000"});
+        let target = call(&e, "core_target_open", open);
+        let sha = target["sha256"].as_str().unwrap().to_string();
+        let first = e.call("native_load_image_show", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json()["id"].as_str().unwrap().to_string();
+
+        // Filters narrow the list, and the answer says how many matched and what applied.
+        let all = call(&e, "core_evidence_show", json!({"detail": "summary"}));
+        let by_sha = call(&e, "core_evidence_show", json!({"detail": "summary", "target_sha256": sha.to_uppercase()}));
+        assert!(by_sha["matched"].as_u64().unwrap() >= 1 && by_sha["matched"].as_u64().unwrap() <= all["matched"].as_u64().unwrap());
+        assert_eq!(by_sha["filters"].as_array().unwrap().len(), 1);
+        assert_eq!(call(&e, "core_evidence_show", json!({"target_sha256": "00".repeat(32)}))["matched"], 0);
+        let at = call(&e, "core_evidence_show", json!({"procedure_address": "0x1000"}));
+        assert!(at["records"].as_array().unwrap().iter().any(|r| r["id"] == first.as_str()));
+        assert_eq!(call(&e, "core_evidence_show", json!({"procedure_address": "0x2000"}))["matched"], 0);
+
+        // Records made under changed limits carry another profile digest; the rest count as the launch profile.
+        let launch = all["launch_profile_digest"].as_str().unwrap().to_string();
+        let on_launch = call(&e, "core_evidence_show", json!({"analysis_profile_digest": launch}));
+        assert!(on_launch["records"].as_array().unwrap().iter().any(|r| r["id"] == first.as_str()));
+        call(&e, "settings_limits_set", json!({"set": {"static_read_max_bytes": 3 * 1024 * 1024}}));
+        let second = e.call("native_load_image_show", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json()["id"].as_str().unwrap().to_string();
+        assert_ne!(first, second, "the limits profile is part of the record's identity once it differs");
+        let rec = call(&e, "core_evidence_show", json!({"evidence_id": second}));
+        let digest = rec["records"][0]["environment"]["profile_digest"].as_str().unwrap().to_string();
+        let on_new = call(&e, "core_evidence_show", json!({"analysis_profile_digest": digest, "detail": "summary"}));
+        assert_eq!(on_new["matched"], 1);
+        assert!(
+            !call(&e, "core_evidence_show", json!({"analysis_profile_digest": launch}))["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == second.as_str())
+        );
+
+        // Links and export take the same filters; export writes only what matched.
+        let links = call(&e, "core_evidence_links_show", json!({"evidence_id": second, "target_sha256": "00".repeat(32)}));
+        assert_eq!((links["matched"].as_u64(), links["visited"].as_u64()), (Some(0), Some(1)));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.json");
+        let x = call(&e, "core_evidence_export", json!({"path": path, "procedure_address": "0x1000", "analysis_profile_digest": digest}));
+        assert_eq!(x["records"], 1);
+        assert_eq!(x["filters"].as_array().unwrap().len(), 2);
+        assert!(e.call("core_evidence_show", json!({"procedure_address": "nonsense"}), CallOptions::new(Caller::Cli)).is_err());
     }
 }

@@ -16,7 +16,7 @@
 //! error, whenever the result is a retained evidence record.
 
 use crate::session::Session;
-use craft_anything_evidence::{Environment, EvidenceBuilder, ToolError};
+use craft_anything_evidence::{EvidenceBuilder, ToolError};
 
 pub mod investigation_tools;
 // Readable Markdown/HTML investigation reports from findings + evidence.
@@ -28,6 +28,7 @@ pub mod native_common;
 pub mod native_formats;
 pub mod native_function;
 pub mod native_listing;
+pub mod native_load_image;
 pub mod native_workflows;
 pub mod report_tools;
 pub mod session_tools;
@@ -173,6 +174,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(native_annotate::specs());
     v.extend(native_workflows::specs());
     v.extend(native_formats::specs());
+    v.extend(native_load_image::specs());
     v.extend(apple_tools::specs());
     v.extend(android_tools::specs());
     v.extend(java_tools::specs());
@@ -263,7 +265,7 @@ pub fn detailed(
 /// Start an evidence record about the active target with the session's environment.
 pub fn evidence_for_active(session: &Session, operation: &str) -> Result<EvidenceBuilder, ToolError> {
     let t = session.active()?;
-    Ok(EvidenceBuilder::new(operation, t.target.subject(), Environment::builtin(session.clean_room())))
+    Ok(EvidenceBuilder::new(operation, t.target.subject(), limits_tools::environment(session)))
 }
 
 /// Parse an address given as `0x…` hex, plain hex with a leading letter, or decimal.

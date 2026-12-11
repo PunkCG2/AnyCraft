@@ -312,7 +312,14 @@ mod macos {
     use std::time::Duration;
 
     fn env(ctx: &Ctx<'_>, engine: &str) -> Environment {
-        Environment { clean_room: ctx.session.clean_room(), engine: engine.into(), engine_version: None, host: host_triple(), language_id: None }
+        Environment {
+            clean_room: ctx.session.clean_room(),
+            engine: engine.into(),
+            engine_version: None,
+            host: host_triple(),
+            language_id: None,
+            profile_digest: None,
+        }
     }
 
     /// A private owner-only working directory for a run.
@@ -534,7 +541,14 @@ mod windows {
     const UI_PS1: &str = include_str!("apple_runtime/native_ui_windows.ps1");
 
     fn env(ctx: &Ctx<'_>) -> Environment {
-        Environment { clean_room: ctx.session.clean_room(), engine: "ui-automation".into(), engine_version: None, host: host_triple(), language_id: None }
+        Environment {
+            clean_room: ctx.session.clean_room(),
+            engine: "ui-automation".into(),
+            engine_version: None,
+            host: host_triple(),
+            language_id: None,
+            profile_digest: None,
+        }
     }
 
     /// Run the UI Automation script with `request` (see its header). An error when the process

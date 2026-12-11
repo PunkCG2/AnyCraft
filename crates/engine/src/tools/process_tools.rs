@@ -426,6 +426,7 @@ fn runtime_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         engine_version: Some(env!("CARGO_PKG_VERSION").into()),
         host: host_triple(),
         language_id: None,
+        profile_digest: None,
     };
     let subject = Subject { kind: "capture".into(), sha256: cap.manifest.executable_sha256.clone(), name: Some(cap.manifest.executable_name.clone()) };
 

@@ -653,7 +653,7 @@ pub(crate) fn write_new_file(root: &Path, rel: &[String], bytes: &[u8]) -> Resul
 
 /// The evidence environment for built-in engines.
 pub(crate) fn env(ctx: &Ctx<'_>) -> Environment {
-    Environment::builtin(ctx.session.clean_room())
+    super::limits_tools::environment(ctx.session)
 }
 
 // ---------------------------------------------------------------------------------------------

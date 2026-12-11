@@ -108,6 +108,7 @@ pub mod byte_search;
 pub mod rust_tools;
 // Imports, exports, signature blocks, AI model headers, matching builds, exporting pseudo-C.
 pub mod c_type_tools;
+pub mod dwarf_type_tools;
 pub mod elf_static_tools;
 pub mod firmware_vector_tools;
 pub mod pe_macho_static_tools;
@@ -202,6 +203,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(rust_tools::specs());
     v.extend(program_facts_tools::specs());
     v.extend(elf_static_tools::specs());
+    v.extend(dwarf_type_tools::specs());
     v.extend(pe_macho_static_tools::specs());
     v.extend(firmware_vector_tools::specs());
     v.extend(c_type_tools::specs());

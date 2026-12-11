@@ -40,7 +40,7 @@ pub struct DwarfUnits {
     pub issues: Vec<String>,
 }
 
-fn section<'d>(file: &object::File<'d>, name: &str, issues: &mut Vec<String>) -> Cow<'d, [u8]> {
+pub(crate) fn section<'d>(file: &object::File<'d>, name: &str, issues: &mut Vec<String>) -> Cow<'d, [u8]> {
     let mach = format!("__{}", name.trim_start_matches('.'));
     let Some(s) = file.section_by_name(name).or_else(|| file.section_by_name(&mach)) else { return Cow::Borrowed(&[]) };
     match s.compressed_data() {

@@ -62,7 +62,7 @@ when: The target is an ELF executable, shared object or kernel module.
 `core_target_open`, `core_target_triage`, `native_layout_show`.
 
 ### Dependencies and build facts
-`native_elf_dependencies_show` lists needed libraries, SONAME and search paths. `native_elf_notes_list` reads build-id and ABI notes. `native_debug_link_show` tells where separate debug files would be found. `native_dwarf_units_list` lists compile units when debug data exists.
+`native_elf_dependencies_show` lists needed libraries, SONAME and search paths. `native_elf_notes_list` reads build-id and ABI notes. `native_debug_link_show` tells where separate debug files would be found. `native_dwarf_units_list` lists compile units when debug data exists. `native_dwarf_types_list` and `native_dwarf_type_show` recover struct, enum and array layouts and global variable types from DWARF.
 
 ### Entry points that run early
 `native_initializers_list` lists constructors and destructors; `native_unwind_ranges_list` recovers function boundaries from exception tables in stripped files.

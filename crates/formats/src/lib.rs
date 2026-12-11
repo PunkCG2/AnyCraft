@@ -31,6 +31,10 @@ pub mod dol;
 pub mod dos;
 pub mod dotnet;
 pub mod dotnet_bundle;
+pub mod dwarf_type_layout;
+pub mod dwarf_types;
+#[cfg(test)]
+mod dwarf_types_tests;
 pub mod dwarf_units;
 pub mod efi_compress;
 pub mod elf;

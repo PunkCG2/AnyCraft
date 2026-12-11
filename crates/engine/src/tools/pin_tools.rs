@@ -165,6 +165,12 @@ fn open_project(project: &Path) -> Result<Workspace, ToolError> {
 }
 
 /// The Godot a Godot project opens in.
+/// Godot, only for an app that is a Godot project (`project.godot`): finding it searches the
+/// usual install folders, which takes seconds on a busy disk, and only a Godot project runs on it.
+pub(crate) fn godot_for(ctx: &Ctx<'_>, app: &Path) -> Option<PathBuf> {
+    app.join("project.godot").is_file().then(|| godot(ctx)).flatten()
+}
+
 pub(crate) fn godot(ctx: &Ctx<'_>) -> Option<PathBuf> {
     let store = ctx.session.settings.engine_store_dir();
     craft_anything_engines::game::inventory(&craft_anything_engines::game::Places::here(store))
@@ -199,7 +205,7 @@ fn sites(ctx: &mut Ctx<'_>) -> Arc<Sites> {
 /// Start what `app` holds through the run list, logging to `log`, and describe what happened. A
 /// program that quit straight away with an error is an error carrying its last output.
 pub(crate) fn start(ctx: &mut Ctx<'_>, app: &Path, log: &Path, another: bool, label: &str) -> Result<Value, ToolError> {
-    let Some((program, args)) = crate::outputs::launch_now(app, godot(ctx).as_deref()) else {
+    let Some((program, args)) = crate::outputs::launch_now(app, godot_for(ctx, app).as_deref()) else {
         return Err(ToolError::new(ErrorCode::NotFound, "There's nothing to start: no built program here.")
             .with_remediation("Finish a build first (rebuild), or open the folder to look."));
     };
@@ -251,7 +257,7 @@ fn start_program(ctx: &mut Ctx<'_>, app: &Path, log: &Path, again: Again, label:
 fn project_pin_create(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: CreateParams = parse_params(params)?;
     let ws = open_project(&p.project).map_err(|e| e.with_details(json!({"project": &p.project, "estimate": p.estimate})))?;
-    let godot = godot(ctx);
+    let godot = godot_for(ctx, &ws.app_dir());
     if p.estimate {
         let size = pins::estimate(&ws, godot.as_deref()).map_err(|e| e.with_details(json!({"project": &ws.root, "estimate": true})))?;
         return Ok(ToolOutput::Value(json!({"project": &ws.root, "estimate": size})));
@@ -317,7 +323,7 @@ fn project_pin_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         }
         return Ok(ToolOutput::Value(json!({"pin": pin.id, "already_running": already_running, "url": url})));
     }
-    let launch = pin.launch(&ws, godot(ctx).as_deref(), &ctx.session.cargo())?;
+    let launch = pin.launch(&ws, godot_for(ctx, &pin.app_dir(&ws)).as_deref(), &ctx.session.cargo())?;
     let mut out = start_program(ctx, &pin.app_dir(&ws), &pin.log_path(&ws), Again { another: p.another, to_front: true }, &pin.name, launch)?;
     if let Some(o) = out.as_object_mut() {
         o.insert("pin".into(), json!(pin.id));

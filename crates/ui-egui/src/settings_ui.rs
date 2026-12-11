@@ -2932,7 +2932,9 @@ mod model_options_tests {
         app.set_model_options(params);
         assert!(app.model_tuning["Copilot test"].saving);
         let started = std::time::Instant::now();
-        while app.model_tuning["Copilot test"].saving && started.elapsed() < std::time::Duration::from_secs(3) {
+        // The save runs on a worker and writes files: about 0.1 s, but up to a few seconds on a
+        // busy machine. The bound only stops a save that never ends.
+        while app.model_tuning["Copilot test"].saving && started.elapsed() < std::time::Duration::from_secs(10) {
             for finished in app.jobs.poll() {
                 app.handle_done(finished);
             }

@@ -12,7 +12,7 @@ fn harness(mut settings: Settings, dir: &Path) -> Harness<'static, CraftApp> {
     settings.engines.store_dir = Some(dir.join("engines"));
     settings.projects_dir = Some(dir.join("projects"));
     Harness::builder().with_size(egui::vec2(1280.0, 1120.0)).with_max_steps(32).build_eframe(move |cc| {
-        CraftApp::setup_context(&cc.egui_ctx);
+        CraftApp::setup_test_context(&cc.egui_ctx);
         let engine = demo::engine(Mode::Beginner, true);
         {
             // The home/settings scenario needs no sample target. Isolate the session and set
@@ -285,7 +285,7 @@ fn engine_install_screens_are_in_spanish() {
     let mut h = Harness::builder().with_size(egui::vec2(900.0, 1100.0)).build_ui_state(
         move |ui, app: &mut CraftApp| {
             if !ready {
-                CraftApp::setup_context(ui.ctx());
+                CraftApp::setup_test_context(ui.ctx());
                 ready = true;
                 return;
             }

@@ -31,7 +31,7 @@ fn harness(mode: Mode, size: egui::Vec2, zoom: f32, lang: &str) -> Harness<'stat
     let mut h = Harness::builder().with_size(size).with_max_steps(64).build_ui_state(
         move |ui, app| {
             if first {
-                CraftApp::setup_context(ui.ctx());
+                CraftApp::setup_test_context(ui.ctx());
                 ui.ctx().set_zoom_factor(zoom);
                 first = false;
                 // Font definitions bind at the start of the next pass.
@@ -343,7 +343,7 @@ fn translated_key_rows_fit(mode: Mode, failures: &mut Vec<String>) {
             let mut h = Harness::builder().with_size(egui::vec2(width + 16.0, 500.0)).build_ui_state(
                 move |ui, app| {
                     if first {
-                        CraftApp::setup_context(ui.ctx());
+                        CraftApp::setup_test_context(ui.ctx());
                         first = false;
                         return;
                     }
@@ -404,7 +404,7 @@ fn repeated_errors_return_into_view(mode: Mode, failures: &mut Vec<String>) {
 fn settings_errors_have_one_visible_copy(mode: Mode, failures: &mut Vec<String>) {
     let error = "Couldn't save your settings. This error belongs inside Settings.".repeat(5);
     let mut h = Harness::builder().with_size(egui::vec2(760.0, 520.0)).with_max_steps(64).build_eframe(move |cc| {
-        CraftApp::setup_context(&cc.egui_ctx);
+        CraftApp::setup_test_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(mode, true));
         app.settings.projects_dir = Some("/samples/projects".into());
         app.state.settings_open = true;

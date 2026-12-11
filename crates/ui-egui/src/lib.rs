@@ -903,6 +903,13 @@ impl CraftApp {
         });
     }
 
+    /// [`Self::setup_context`] for a test: text waits for the system font index, so a character
+    /// only an installed font has (⌘, Chinese) draws whatever the machine's load.
+    pub fn setup_test_context(ctx: &egui::Context) {
+        theme::wait_for_system_fonts();
+        Self::setup_context(ctx);
+    }
+
     /// Gives the macOS app its menu bar (nothing elsewhere). Call once the window is open.
     pub fn install_menu_bar(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "macos")]

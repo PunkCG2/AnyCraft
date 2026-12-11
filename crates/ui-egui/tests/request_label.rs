@@ -95,7 +95,7 @@ fn finish(h: &mut Harness<'static, CraftApp>, chat: &mut Box<dyn Conversation>) 
 #[test]
 fn the_title_bar_shows_the_request_figures_after_the_first_request() {
     let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).with_max_steps(32).build_eframe(|cc| {
-        CraftApp::setup_context(&cc.egui_ctx);
+        CraftApp::setup_test_context(&cc.egui_ctx);
         demo::app(demo::engine(Mode::Beginner, true))
     });
     h.run_steps(4);

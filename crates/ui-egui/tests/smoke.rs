@@ -14,7 +14,7 @@ fn harness(make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftA
 
 fn harness_sized(size: egui::Vec2, make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftApp> {
     Harness::builder().with_size(size).with_max_steps(32).build_eframe(move |cc| {
-        CraftApp::setup_context(&cc.egui_ctx);
+        CraftApp::setup_test_context(&cc.egui_ctx);
         make()
     })
 }
@@ -1617,6 +1617,9 @@ fn a_long_answer_scrolls_with_the_conversation_and_comes_back_after_a_restart() 
         a.open_workspace(ws);
         a
     });
+    // The project, its conversation and the project list are read in the background; one that
+    // ends during the click moves the button from under the pointer (seen on a busy machine).
+    assert!(wait(&mut h, |a| a.jobs.running().next().is_none()), "the project was read");
     h.run_steps(3);
     let bottom = h.ctx.content_rect().bottom();
     assert!(h.get_by_label("Ask for a change").rect().bottom() <= bottom, "the prompt box is on the screen");
@@ -3003,7 +3006,7 @@ fn saved_ui_scale_and_keyboard_reset_do_not_change_native_display_scale() {
     // Physical 760×520 at a native 150%. The app independently loads a saved 150%.
     let size = egui::vec2(760.0, 520.0) / 1.5;
     let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
-        CraftApp::setup_context(&cc.egui_ctx);
+        CraftApp::setup_test_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, false));
         app.settings.ui_scale = Some(1.5);
         app.state.first_run = FirstRunStep::Brain;
@@ -3036,7 +3039,7 @@ fn ui_scale_settings_have_a_keyboard_reachable_reset() {
 
     let size = egui::vec2(760.0, 520.0) / 1.5;
     let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
-        CraftApp::setup_context(&cc.egui_ctx);
+        CraftApp::setup_test_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
         app.settings.ui_scale = Some(1.5);
         app.state.settings_open = true;

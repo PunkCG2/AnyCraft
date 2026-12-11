@@ -6,7 +6,7 @@ use egui_kittest::{Harness, kittest::Queryable};
 #[test]
 fn a_formatted_glossary_word_after_unicode_still_has_its_hover_hint() {
     let mut h = Harness::builder().with_size(egui::vec2(1280.0, 820.0)).build_eframe(|cc| {
-        CraftApp::setup_context(&cc.egui_ctx);
+        CraftApp::setup_test_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
         demo::fill_project(&mut app);
         app.state.feed = vec![FeedItem::Agent { text: "ação **IPC** e `source.rs`".into(), streaming: false }];

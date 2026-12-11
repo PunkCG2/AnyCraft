@@ -253,7 +253,26 @@ fn craft_faces() -> Vec<EmbeddedFace> {
 /// Build the UI font configuration: Figtree (three weights: text, labels, and semibold for
 /// headings), JetBrains Mono (code), any embedded `CRAFT_FONTS`, and OS system font fallback on
 /// native targets.
+/// Whether a character no face has waits for the index of installed system fonts. The app doesn't
+/// wait (the index builds in the background and the text draws again once it is there); a test
+/// does, so what it lays out doesn't depend on how fast that index was built (a test harness that
+/// refuses missing glyphs would otherwise fail on a busy machine).
+static WAIT_FOR_SYSTEM_FONTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(test));
+
+/// For tests: fonts installed from now on wait for the system font index (see above).
+pub fn wait_for_system_fonts() {
+    WAIT_FOR_SYSTEM_FONTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn ui_fonts_for(ui_language: &str, craft_faces: &[EmbeddedFace]) -> UiFonts<'static> {
+    let fonts = ui_fonts_without_waiting(ui_language, craft_faces);
+    match WAIT_FOR_SYSTEM_FONTS.load(std::sync::atomic::Ordering::Relaxed).then(|| craft_ui::fonts::system_font_provider(ui_language)).flatten() {
+        Some(provider) => fonts.system_provider(provider),
+        None => fonts,
+    }
+}
+
+fn ui_fonts_without_waiting(ui_language: &str, craft_faces: &[EmbeddedFace]) -> UiFonts<'static> {
     let tweak = |weight: f32| FontTweak { coords: VariationCoords::new([(*b"wght", weight)]), ..Default::default() };
     UiFonts::new(&I18nScripts)
         .app_face("Figtree", FontData::from_static(FIGTREE).tweak(tweak(400.0)), &[FontRef::proportional()])

@@ -59,14 +59,16 @@ fn exit_save_preserves_latest_ai_and_pending_app_settings() {
             let mut session = worker_engine.session();
             session.label("Test running tool");
             ready_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            // Held until shutdown has returned: a shutdown that waited for the session would
+            // never return, and the parent's 30 s limit fails the test.
+            let _ = release_rx.recv();
             session.settings.ai = committed;
             session.settings.save().unwrap();
         });
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let start = std::time::Instant::now();
+        // Returns while the tool still holds the session (shutdown must not wait for the tool).
+        // Not timed: writing the pending file alone took over a second on a busy disk.
         app.on_exit();
-        assert!(start.elapsed() < Duration::from_secs(1), "shutdown must not wait for the tool");
         assert!(Settings::path().with_extension("pending.toml").exists());
         release_tx.send(()).unwrap();
         worker.join().unwrap();

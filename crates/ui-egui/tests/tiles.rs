@@ -9,7 +9,7 @@ use egui_kittest::kittest::Queryable;
 
 fn harness(lang: &'static str, width: f32) -> Harness<'static, CraftApp> {
     Harness::builder().with_size(egui::vec2(width, 900.0)).with_max_steps(32).build_eframe(move |cc| {
-        CraftApp::setup_context(&cc.egui_ctx);
+        CraftApp::setup_test_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
         app.settings.language = lang.into();
         i18n::set_language(lang);

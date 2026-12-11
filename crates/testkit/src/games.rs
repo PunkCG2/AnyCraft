@@ -898,15 +898,19 @@ fn il2cpp_metadata_39(s: &Il2cppSample) -> Vec<u8> {
     }
     literals.extend_from_slice(&(literal_data.len() as u32).to_le_bytes());
 
-    // The declaring type is a two-byte index.
+    // The declaring type is a two-byte index. A 30-byte method (the shorter version 39 row) also has
+    // a two-byte return type, which moves the later fields back by two; a 76-byte type has its
+    // first three type indexes in two bytes, which moves its later fields back by six.
+    let back = 32 - s.method_size;
+    let tback = 82 - s.type_size;
     let mut methods = Vec::new();
     for (i, (named, owner, params, flags)) in [(0usize, 1u16, 0u16, 0x81u16), (1, 2, 0, 0x1886), (2, 2, 0, 0x81), (3, 2, 2, 0x86)].iter().enumerate() {
         let mut rec = vec![0u8; s.method_size];
         put(&mut rec, 0, methods_named[*named]);
         put16(&mut rec, 4, *owner);
-        put(&mut rec, 20, 0x0600_0001 + i as u32);
-        put16(&mut rec, 24, *flags);
-        put16(&mut rec, 30, *params);
+        put(&mut rec, 20 - back, 0x0600_0001 + i as u32);
+        put16(&mut rec, 24 - back, *flags);
+        put16(&mut rec, 30 - back, *params);
         methods.extend_from_slice(&rec);
     }
 
@@ -915,11 +919,11 @@ fn il2cpp_metadata_39(s: &Il2cppSample) -> Vec<u8> {
         let mut rec = vec![0u8; s.type_size];
         put(&mut rec, 0, types_named[i].0);
         put(&mut rec, 4, types_named[i].1);
-        put(&mut rec, 22, *flags);
-        put(&mut rec, 30, *start as u32);
-        put16(&mut rec, 58, *count);
-        put16(&mut rec, 62, *fields);
-        put(&mut rec, 78, 0x0200_0001 + i as u32);
+        put(&mut rec, 22 - tback, *flags);
+        put(&mut rec, 30 - tback, *start as u32);
+        put16(&mut rec, 58 - tback, *count);
+        put16(&mut rec, 62 - tback, *fields);
+        put(&mut rec, 78 - tback, 0x0200_0001 + i as u32);
         types.extend_from_slice(&rec);
     }
 

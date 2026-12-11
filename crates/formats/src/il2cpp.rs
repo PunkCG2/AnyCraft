@@ -225,6 +225,33 @@ pub const LAYOUTS: &[Layout] = &[
         // No word of the measured images reads as a token, so none is claimed.
         image_token: None,
     },
+    // Version 39 again, measured from a second shipped game (Unity 6000.3; 9,926 types, 81,091
+    // methods, 76 images). Its type records are 6 bytes shorter and its method records 2: the three
+    // type-record fields before the flags and the method's return type each take two bytes instead
+    // of four, as that file names fewer types. Every later field moves back by the same amount;
+    // each was matched against the rest of that file as for the row above.
+    Layout {
+        version: 39,
+        header: Header::Triples,
+        header_size: 380,
+        literals: Literals::Starts,
+        type_index: 2,
+        type_size: 76,
+        type_flags: 16,
+        type_method_start: 24,
+        type_method_count: 52,
+        type_field_count: 56,
+        type_token: 72,
+        method_size: 30,
+        method_type: 4,
+        method_token: 18,
+        method_flags: 22,
+        method_parameters: 28,
+        image_size: 36,
+        image_type_start: 8,
+        image_type_count: 10,
+        image_token: None,
+    },
 ];
 
 /// The metadata versions a row exists for.
@@ -738,9 +765,10 @@ mod tests {
                 39 => 380,
                 _ => 256,
             },
-            type_size: match version {
-                24 => 92,
-                39 => 82,
+            type_size: match (version, method_size) {
+                (24, _) => 92,
+                (39, 30) => 76,
+                (39, _) => 82,
                 _ => 88,
             },
             method_size,

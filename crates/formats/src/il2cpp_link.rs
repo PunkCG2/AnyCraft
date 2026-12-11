@@ -17,8 +17,11 @@
 //!   table of generic method addresses sits just before the module table in the code registration;
 //!   it's accepted only when it has the shape the generic method table needs.
 //!
-//! Not supported, and said so rather than guessed: metadata version 39 (its module layout hasn't
-//! been checked), generic instances for versions 24 and 39, 32-bit and big-endian programs, Mach-O
+//! Version 39's module table was checked against one shipped game (Unity 6000.3, arm64 Android):
+//! one table matched all 76 assemblies by name, every slot was zero or in code, every abstract method
+//! had a zero slot, and the first slots' code read as those methods' bodies.
+//!
+//! Not supported, and said so rather than guessed: generic instances for versions 24 and 39, 32-bit and big-endian programs, Mach-O
 //! programs whose pointers are chained fixups, and ELF programs that relocate with packed (RELR)
 //! tables. A slot holding zero is a method with no native body; it stays in the list as such.
 //!
@@ -323,11 +326,6 @@ fn registration(p: &Program<'_>, at: u64, type_count: u64) -> Option<Registratio
 /// `cancelled` is asked now and then during the search.
 pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Link, LinkError> {
     let version = m.version();
-    if version == 39 {
-        return fail(
-            "metadata version 39 isn't linked: the layout of its programs' code generation modules hasn't been checked here, and a layout is never guessed",
-        );
-    }
     let (images, types, methods) = (m.image_count(), m.type_count(), m.method_count());
     if images == 0 || images > MAX_IMAGES {
         return fail(format!("the metadata names {images} assemblies, which can't be matched to a program's module table"));
@@ -745,14 +743,12 @@ mod tests {
     }
 
     #[test]
-    fn versions_24_and_39_are_stated_not_guessed() {
+    fn versions_24_and_39_link_addresses_and_state_that_generics_are_not_read() {
         let prog = il2cpp_elf(&Il2cppProgramSample::default());
-        let v24 = run(24, &prog.bytes).unwrap();
-        assert_eq!(address(v24.methods[0]), prog.first);
-        assert!(v24.generic.unwrap_err().contains("version 24"));
-        match run(39, &prog.bytes) {
-            Err(LinkError::Failed(why)) => assert!(why.contains("version 39")),
-            other => panic!("{other:?}"),
+        for version in [24, 39] {
+            let link = run(version, &prog.bytes).unwrap();
+            assert_eq!(address(link.methods[0]), prog.first, "version {version}");
+            assert!(link.generic.unwrap_err().contains(&format!("version {version}")));
         }
     }
 

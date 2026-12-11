@@ -71,9 +71,9 @@
 //!   binary was at hand. A binary of the older rebase-opcode kind stores plain addresses and needs
 //!   no step.
 
+use crate::bytes::Reader;
 use crate::il2cpp::Metadata;
 use object::{Architecture, BinaryFormat, Endianness, Object, ObjectSection, RelocationFlags, SectionKind};
-use crate::bytes::Reader;
 use std::collections::{HashMap, HashSet};
 
 /// Longest assembly or module name read.
@@ -331,10 +331,8 @@ impl<'a> Program<'a> {
             at += size as usize;
         }
         let Some((offset, size)) = fixups else { return Ok(()) };
-        let data = self
-            .bytes
-            .get(offset as usize..(offset as usize).saturating_add(size as usize))
-            .ok_or("the program's chained fixups lie outside the file")?;
+        let data =
+            self.bytes.get(offset as usize..(offset as usize).saturating_add(size as usize)).ok_or("the program's chained fixups lie outside the file")?;
         let base = base.ok_or("the program has chained fixups but no segment at file offset 0 to take the image base from")?;
         let r = Reader::new(data);
         let bad = || "the program's chained fixups table is cut short or inconsistent".to_string();

@@ -7,7 +7,7 @@
 //! results mark those as unknown rather than guess.
 
 use crate::c_decl;
-use crate::dwarf_types::{Die, DwarfTypes, Encoding, Kind, RawValue};
+use crate::dwarf_types::{Die, DwarfTypes, Encoding, Kind, Member, RawValue};
 use crate::hex_addr;
 use serde::Serialize;
 use serde_json::Number;
@@ -78,6 +78,9 @@ pub struct TypeLayout {
     pub unit: Option<UnitRef>,
     pub kind: Kind,
     pub name: Option<String>,
+    /// The name with its enclosing C++ namespaces and records, when it has any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qualified_name: Option<String>,
     pub text: String,
     /// The entry is a declaration only: the type is defined elsewhere and has no layout here.
     pub incomplete: bool,
@@ -198,8 +201,27 @@ impl DwarfTypes {
                     return None;
                 }
                 let mut best = 1;
+                let mut packed_to = u64::MAX;
                 for m in &die.members {
-                    best = best.max(self.align_walk(m.ty, depth + 1)?.0);
+                    let a = self.align_walk(m.ty, depth + 1)?.0;
+                    best = best.max(a);
+                    // A member the compiler placed off its own alignment means the record was
+                    // packed: its alignment is then at most what its offsets allow.
+                    if m.bit_size.is_none()
+                        && let Some(o) = m.location
+                        && a > 0
+                        && o % a != 0
+                    {
+                        packed_to = packed_to.min(1u64 << o.trailing_zeros());
+                    }
+                }
+                if packed_to != u64::MAX
+                    && let Some(size) = die.byte_size
+                {
+                    if size > 0 {
+                        packed_to = packed_to.min(1u64 << size.trailing_zeros());
+                    }
+                    best = best.min(packed_to);
                 }
                 Some((best, "derived"))
             }
@@ -406,6 +428,7 @@ impl DwarfTypes {
             unit: self.unit_of(die).map(|u| UnitRef { offset: u.offset, name: u.name.clone() }),
             kind: die.kind,
             name: die.name.clone(),
+            qualified_name: die.qualified_name.clone(),
             text: self.spell(Some(off)),
             incomplete: die.declaration,
             size: self.size_of(Some(off)),
@@ -634,7 +657,16 @@ impl Emitter<'_> {
     }
 
     fn members(&mut self, die: &Die, s: &mut String, depth: usize) -> Result<(), String> {
+        // Where the debug data places each member, so gaps the C reader would not reproduce by
+        // itself (a `: 0` bit-field, another ABI's bit-field rules, a raised alignment) become
+        // explicit padding. Unions start every member at 0, so they need none.
+        let placed = (die.kind != Kind::Union).then(|| self.t.layout(die.offset)).flatten().map(|l| l.fields).filter(|f| f.len() == die.members.len());
+        let mut pos_bits = 0u64;
+        let mut pads = 0usize;
         for (i, m) in die.members.iter().enumerate() {
+            if let Some(f) = placed.as_ref().and_then(|p| p.get(i)) {
+                self.pad_before(m, f, &mut pos_bits, &mut pads, s, depth)?;
+            }
             let name = match (&m.name, m.base_class) {
                 (_, true) => {
                     self.warn("a base class is written as a first member named _base".into());
@@ -658,6 +690,47 @@ impl Emitter<'_> {
                 None => {
                     let _ = write!(s, "{decl}; ");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the padding that puts member `m` where the debug data placed it (`f`), given that
+    /// the previous member ended at `pos_bits`; then move `pos_bits` past `m`.
+    fn pad_before(&mut self, m: &Member, f: &Field, pos_bits: &mut u64, pads: &mut usize, s: &mut String, depth: usize) -> Result<(), String> {
+        match (m.bit_size, f.bit_offset) {
+            (Some(width), Some(at)) => {
+                let unit_bits = self.t.size_of(m.ty).unwrap_or(0).saturating_mul(8);
+                if at > *pos_bits && unit_bits > 0 {
+                    let ty = self.declare(m.ty, String::new(), true, depth + 1)?;
+                    let unit_start = at / unit_bits * unit_bits;
+                    if *pos_bits < unit_start {
+                        let _ = write!(s, "{ty} : 0; ");
+                        *pos_bits = (*pos_bits).div_ceil(unit_bits) * unit_bits;
+                    }
+                    if at > *pos_bits {
+                        let _ = write!(s, "{ty} : {}; ", at - *pos_bits);
+                    }
+                    self.warn("unnamed bit-fields were added to keep the bit-field positions".into());
+                }
+                *pos_bits = at.saturating_add(width);
+            }
+            _ => {
+                let Some(off) = f.offset else {
+                    *pos_bits = u64::MAX / 2;
+                    return Ok(());
+                };
+                let start = (*pos_bits).div_ceil(8);
+                let natural = match self.t.align_of(m.ty) {
+                    Some((a, _)) if a > 0 => start.div_ceil(a) * a,
+                    _ => start,
+                };
+                if off > natural && *pos_bits < u64::MAX / 2 {
+                    let _ = write!(s, "unsigned char _pad{} [{}]; ", *pads, off - start);
+                    *pads += 1;
+                    self.warn("padding arrays named _pad were added to keep the member offsets".into());
+                }
+                *pos_bits = off.saturating_add(f.size.unwrap_or(0)).saturating_mul(8);
             }
         }
         Ok(())

@@ -32,7 +32,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_dwarf_type_show",
             "Show a type from DWARF debug data",
-            "Show one type recovered from DWARF debug information, chosen by exact name (`foo`, or `struct foo`, `union foo`, `enum foo`), by debug-entry offset (die_offset, from native_dwarf_types_list), or by the address of a global variable (the type of the data object that starts there, or the one that holds the address, with the offset inside it). Returns size, alignment when known, a packing hint (natural, likely_packed or unknown, from member offsets), fields with byte offsets, bit-fields with bit offset and size, enumerator values, array dimensions, the typedef/pointer/const/volatile chain and the entry offset of each child type. Source-level authority (macros, pragma pack, attributes) and whether a trailing array is a flexible array member are marked unknown. A name defined identically in several compile units is shown once with the units listed; a name with different definitions lists every candidate with its unit and offset instead (narrow with unit or die_offset). With c_declaration=true it also returns C declaration text for the type and what it holds by value, parsed back with this app's C reader and size-checked; it stores nothing: pass the text to native_c_types_define to keep it. Only DWARF is read, not PDB.",
+            "Show one type recovered from DWARF debug information, chosen by exact name (`foo`, or `struct foo`, `union foo`, `enum foo`, or a C++ name with its namespaces and enclosing records such as `game::Player`), by debug-entry offset (die_offset, from native_dwarf_types_list), or by the address of a global variable (the type of the data object that starts there, or the one that holds the address, with the offset inside it). Returns size, alignment when known, a packing hint (natural, likely_packed or unknown, from member offsets), fields with byte offsets, bit-fields with bit offset and size, enumerator values, array dimensions, the typedef/pointer/const/volatile chain and the entry offset of each child type. Source-level authority (macros, pragma pack, attributes) and whether a trailing array is a flexible array member are marked unknown. A name defined identically in several compile units is shown once with the units listed; a name with different definitions lists every candidate with its unit and offset instead (narrow with unit or die_offset). With c_declaration=true it also returns C declaration text for the type and what it holds by value, parsed back with this app's C reader and size-checked; it stores nothing: pass the text to native_c_types_define to keep it. Only DWARF is read, not PDB.",
             "Look at the exact layout of a data structure from a program's debug information.",
             f,
             e,
@@ -188,6 +188,7 @@ fn type_row(t: &DwarfTypes, i: usize) -> Value {
         "die_offset": format!("{:#x}", d.offset),
         "kind": d.kind.word(),
         "name": d.name,
+        "qualified_name": d.qualified_name,
         "size": t.size_of(Some(d.offset)),
         "text": t.spell(Some(d.offset)),
         "incomplete": d.declaration,
@@ -241,7 +242,7 @@ fn native_dwarf_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
                 (None, Some("all")) => true,
                 _ => default_kinds.contains(&d.kind),
             };
-            if kind_ok && hit(&d.name) {
+            if kind_ok && (hit(&d.name) || (d.qualified_name.is_some() && hit(&d.qualified_name))) {
                 items.push((false, i));
             }
         }

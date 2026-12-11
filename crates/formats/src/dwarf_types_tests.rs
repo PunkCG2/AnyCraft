@@ -396,3 +396,61 @@ fn hostile_debug_data_never_panics() {
         let _ = read(&image(bad, info.clone()), Limits::default());
     }
 }
+
+const NAMESPACE: u8 = 0x39;
+const DECLARATION: u8 = 0x3c;
+const SPECIFICATION: u8 = 0x47;
+
+/// C++ scopes and a static data member, plus records whose layout the C reader would not
+/// reproduce without padding: a `: 0` bit-field and a member placed past its natural offset.
+fn scoped_fixture() -> Vec<N> {
+    vec![
+        n(CU, 0, vec![(NAME, V::S("t.cpp"))]),
+        n(BASE, 1, vec![(NAME, V::S("unsigned int")), (SIZE, V::B(4)), (ENC, V::B(7))]),
+        n(BASE, 1, vec![(NAME, V::S("char")), (SIZE, V::B(1)), (ENC, V::B(6))]),
+        n(NAMESPACE, 1, vec![(NAME, V::S("game"))]),
+        n(STRUCT, 2, vec![(NAME, V::S("Player")), (SIZE, V::B(4))]),
+        n(MEMBER, 3, vec![(NAME, V::S("hp")), (TYPE, V::R(1)), (LOC, V::B(0))]),
+        // Node 6: the static member's declaration inside the record.
+        n(VARIABLE, 3, vec![(NAME, V::S("count")), (TYPE, V::R(1)), (DECLARATION, V::F), (EXTERNAL, V::F)]),
+        n(VARIABLE, 1, vec![(SPECIFICATION, V::R(6)), (LOCATION, V::X(addr_expr(0x40_5000)))]),
+        n(STRUCT, 1, vec![(NAME, V::S("zero_width")), (SIZE, V::B(8))]),
+        n(MEMBER, 2, vec![(NAME, V::S("a")), (TYPE, V::R(1)), (BITS, V::B(1)), (DBIT, V::B(0))]),
+        n(MEMBER, 2, vec![(NAME, V::S("b")), (TYPE, V::R(1)), (BITS, V::B(4)), (DBIT, V::B(32))]),
+        n(STRUCT, 1, vec![(NAME, V::S("other_abi")), (SIZE, V::B(12))]),
+        n(MEMBER, 2, vec![(NAME, V::S("a")), (TYPE, V::R(1)), (BITS, V::B(1)), (DBIT, V::B(0))]),
+        n(MEMBER, 2, vec![(NAME, V::S("t")), (TYPE, V::R(2)), (LOC, V::B(8))]),
+    ]
+}
+
+#[test]
+fn cpp_scopes_qualify_names_and_static_members_keep_their_names() {
+    for version in [4, 5] {
+        let (a, i) = build(&scoped_fixture(), version);
+        let t = read(&image(a, i), Limits::default()).unwrap();
+        let by_qualified = t.find_types("game::Player", None);
+        assert_eq!(by_qualified, t.find_types("Player", None), "the qualified and the plain name find the same entry");
+        assert_eq!(by_qualified.len(), 1);
+        let g = t.globals.iter().find(|g| g.address == 0x40_5000).expect("the static member's definition is kept");
+        assert!(g.name.as_deref().is_some_and(|n| n.contains("count") && n.contains("Player")), "{:?}", g.name);
+    }
+}
+
+#[test]
+fn packed_records_align_to_their_offsets() {
+    let t = types(5);
+    let pk = t.layout(die_named(&t, "pk")).unwrap();
+    let int_align = t.align_of(Some(t.dies[t.find_types("int", None)[0]].offset)).unwrap().0;
+    assert!(pk.alignment.unwrap() < int_align, "a packed record is less aligned than the member it packs");
+}
+
+#[test]
+fn c_declarations_keep_member_positions_the_c_reader_would_not_choose() {
+    let (a, i) = build(&scoped_fixture(), 5);
+    let t = read(&image(a, i), Limits::default()).unwrap();
+    for name in ["zero_width", "other_abi"] {
+        let d = t.c_declaration(die_named(&t, name)).unwrap();
+        assert!(d.parses, "{name}: {:?}", d.parse_error);
+        assert_eq!(d.size_matches, Some(true), "{name}: {}", d.text);
+    }
+}

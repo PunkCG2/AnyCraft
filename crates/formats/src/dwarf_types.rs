@@ -176,6 +176,8 @@ pub struct Die {
     pub unit: usize,
     pub kind: Kind,
     pub name: Option<String>,
+    /// The name with its enclosing C++ namespaces and records (`game::Player`), when it has any.
+    pub qualified_name: Option<String>,
     pub byte_size: Option<u64>,
     /// `DW_AT_alignment` (DWARF 5), when present.
     pub alignment: Option<u64>,
@@ -282,7 +284,7 @@ impl DwarfTypes {
         }
         let mut hits: Vec<usize> = Vec::new();
         for (i, d) in self.dies.iter().enumerate() {
-            if d.name.as_deref() == Some(bare) && want.is_none_or(|k| k == d.kind) {
+            if (d.name.as_deref() == Some(bare) || d.qualified_name.as_deref() == Some(bare)) && want.is_none_or(|k| k == d.kind) {
                 hits.push(i);
             }
         }
@@ -313,6 +315,15 @@ impl DwarfTypes {
 struct Frame {
     die: Option<usize>,
     in_function: bool,
+    /// Enclosing namespaces and records, `a::b`, for the entries below this one.
+    scope: Option<String>,
+}
+
+fn scoped(scope: Option<&str>, name: &str) -> String {
+    match scope {
+        Some(s) => clip(format!("{s}::{name}")),
+        None => name.to_string(),
+    }
 }
 
 fn clip(s: String) -> String {
@@ -578,20 +589,30 @@ fn read_unit(
         let tag = entry.tag();
         let in_function =
             parent.is_some_and(|p| p.in_function) || matches!(tag, gimli::DW_TAG_subprogram | gimli::DW_TAG_lexical_block | gimli::DW_TAG_inlined_subroutine);
-        let mut frame = Frame { die: None, in_function };
+        let parent_scope = parent.and_then(|p| p.scope.clone());
+        let mut frame = Frame { die: None, in_function, scope: if in_function { None } else { parent_scope.clone() } };
         let parent_die = parent.and_then(|p| p.die);
         if depth == 0 {
             if let Some(u) = out.units.get_mut(unit_index) {
                 u.offset = global_offset.saturating_sub(entry.offset().0 as u64);
                 u.name = text(dwarf, unit, entry, gimli::DW_AT_name);
             }
+        } else if tag == gimli::DW_TAG_namespace && !in_function {
+            let name = text(dwarf, unit, entry, gimli::DW_AT_name).unwrap_or_else(|| "(anonymous namespace)".into());
+            frame.scope = Some(scoped(parent_scope.as_deref(), &name));
         } else if let Some(kind) = kind_of(tag) {
             let target = reference(base, entry, gimli::DW_AT_type);
+            let name = text(dwarf, unit, entry, gimli::DW_AT_name);
+            let qualified_name = name.as_deref().filter(|_| !in_function).and_then(|n| parent_scope.as_deref().map(|s| scoped(Some(s), n)));
+            if kind.is_record() && !in_function {
+                frame.scope = name.as_deref().map(|n| scoped(parent_scope.as_deref(), n));
+            }
             let die = Die {
                 offset: global_offset,
                 unit: unit_index,
                 kind,
-                name: text(dwarf, unit, entry, gimli::DW_AT_name),
+                name,
+                qualified_name,
                 byte_size: number(entry, gimli::DW_AT_byte_size),
                 alignment: number(entry, gimli::DW_AT_alignment),
                 target,
@@ -609,11 +630,23 @@ fn read_unit(
             frame.die = Some(out.dies.len());
             out.dies.push(die);
         } else if let Some(pi) = parent_die {
+            // A static data member's declaration: DW_TAG_variable inside the record (DWARF 5) or
+            // an external or declared DW_TAG_member (earlier versions). Its definition outside the
+            // record names it by DW_AT_specification.
+            if !in_function
+                && (tag == gimli::DW_TAG_variable
+                    || (tag == gimli::DW_TAG_member && (flag(entry, gimli::DW_AT_external) || flag(entry, gimli::DW_AT_declaration))))
+                && decls.len() < MAX_RETAINED
+            {
+                let name = text(dwarf, unit, entry, gimli::DW_AT_name).map(|n| scoped(parent_scope.as_deref(), &n));
+                let linkage_name = text(dwarf, unit, entry, gimli::DW_AT_linkage_name).or_else(|| text(dwarf, unit, entry, gimli::DW_AT_MIPS_linkage_name));
+                decls.insert(global_offset, VarDecl { name, linkage_name, ty: reference(base, entry, gimli::DW_AT_type) });
+            }
             if let Some(parent_die) = out.dies.get_mut(pi) {
                 add_child(dwarf, unit, base, entry, tag, parent_die);
             }
         } else if tag == gimli::DW_TAG_variable && !in_function {
-            variable(dwarf, unit, base, entry, global_offset, unit_index, out, decls, pending);
+            variable(dwarf, unit, base, entry, global_offset, unit_index, parent_scope.as_deref(), out, decls, pending);
         }
         stack.push(frame);
     }
@@ -685,11 +718,12 @@ fn variable(
     e: &gimli::DebuggingInformationEntry<R<'_>>,
     offset: u64,
     unit_index: usize,
+    scope: Option<&str>,
     out: &mut DwarfTypes,
     decls: &mut HashMap<u64, VarDecl>,
     pending: &mut Vec<PendingGlobal>,
 ) {
-    let name = text(dwarf, unit, e, gimli::DW_AT_name);
+    let name = text(dwarf, unit, e, gimli::DW_AT_name).map(|n| scoped(scope, &n));
     let linkage_name = text(dwarf, unit, e, gimli::DW_AT_linkage_name).or_else(|| text(dwarf, unit, e, gimli::DW_AT_MIPS_linkage_name));
     let ty = reference(base, e, gimli::DW_AT_type);
     if flag(e, gimli::DW_AT_declaration) {

@@ -3377,7 +3377,10 @@ fn a_check_shows_the_claims_that_dont_hold_and_the_rest_on_request() {
     h.get_by_label("2 of 3 requirements met");
     h.get_by_label("/about doesn't scroll sideways at 390 px: it's 412 px wide");
     assert!(h.query_by_label("The start page loads every file it asks for").is_none(), "the ones that hold wait behind a click");
-    h.get_by_label("Show the ones that are met").click();
+    // Where the page is scrolled depends on what was still loading in the first frames: on a busy
+    // machine the feed has scrolled the card up under the top bar, where a pointer click lands on
+    // the bar. The control is pressed the way assistive technology presses it.
+    h.get_by_label("Show the ones that are met").click_accesskit();
     h.run_steps(3);
     h.get_by_label("The start page loads every file it asks for");
 }

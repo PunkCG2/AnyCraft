@@ -997,6 +997,14 @@ impl AiHub {
             .into_iter()
             .filter(|b| b.config.kind == BackendKind::AgentCli && b.config.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty()))
             .filter_map(|b| {
+                // Only a saved program path that is gone can have been replaced, and that is cheap
+                // to see; finding the program used instead searches PATH and the desktop apps,
+                // seconds on a busy disk, so it is only done for those.
+                let saved = b.options.command.as_deref().map(str::trim).filter(|c| !c.is_empty())?;
+                let saved = std::path::Path::new(saved);
+                if !(saved.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !saved.exists()) {
+                    return None;
+                }
                 let program = cli_agents::program_of(&b.config, &b.options).ok()?;
                 cli_agents::replaced_program(&b.options, &program)?;
                 Some((b.config.name, program))

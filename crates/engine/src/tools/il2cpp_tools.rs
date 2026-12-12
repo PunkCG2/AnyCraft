@@ -32,7 +32,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "game_unity_code_names_show",
         "Read a Unity game's IL2CPP metadata",
-        "Read a Unity IL2CPP global-metadata.dat (path: the file, a game's folder, where it's found under *_Data/il2cpp_data/Metadata or Data/il2cpp_data/Metadata, or a Unity WebGL build: its *.data or *.data.unityweb file or its Build folder, where the metadata is taken out of the build's UnityWebData1.0 container; the file may be uncompressed, gzip or brotli): the metadata version, its assemblies (images) and how many types, methods, fields and string literals it names. view picks a list to page: images, types (namespace, name, assembly, method and field counts), methods (name, declaring type, parameter count) strings (the string literals, each shown up to 4096 bytes) or generics (each generic type or method with its type parameters, for versions 24 to 31 and for the second version 39 layout, checked for consistency; the first version 39 layout's generic parameter record isn't measured, so it says so; the generic instances a game uses are in its native program, not here); contains keeps rows holding that text (any case). Versions 24 (its later 264-byte-header form), 27, 29, 31 and 39 are read, each only after the file proves it fits; other versions give their header and say so. A version 39 image has no token shown (null). Many games change or encrypt this file: that's stated plainly and nothing is decrypted or guessed. With program (absolute path of the game's GameAssembly.dll, libil2cpp.so, the Mach-O inside UnityFramework, or a WebGL build's *.wasm, *.wasm.unityweb or *.wasm.code.unityweb; 64-bit little-endian native programs and WebAssembly; for a WebGL path the program is found beside the data file when not given) the metadata is linked to the native code: the program is searched for IL2CPP's code generation module table (a count equal to the assemblies, each module named as one of them) and each method's native address is read from its assembly's table by token row. Views: addresses (every method with its native address; a zero slot is listed as having no body, shared addresses keep every method) and generic_instances (versions 27, 29, 31 and 39: generic method instances with their type arguments and addresses; version 24 in a native program says plainly it isn't read, as no native version 24 game was measured; native version 39 was measured on one game only). Addresses work for metadata 24 (24.2 and later programs), 27, 29, 31 and 39. In a WebAssembly program a method's address is a function table index: its row gives table_index, function_index and function_name (the module's own name for it, when it has a name section; none of the measured builds did) and the link reports how the functions' parameter counts agree with the methods'. Generic instances are read in WebAssembly programs for metadata 29 and 39 and for 24, only where the build keeps its registrations in its data (some builds fill them in when they start; that is said, nothing is guessed); 27 and 31 say they weren't measured. Builds made by Unity 2019 or earlier keep one function table per signature: a slot there shows the method has a body (body wasm_indirect) but the value doesn't say which function it is. Pointers are read as stored, plus ELF RELATIVE and packed (RELR) relocations, and Mach-O chained fixups in the formats DYLD_CHAINED_PTR_64, _64_OFFSET, _ARM64E and _ARM64E_USERLAND (binds, imports from other libraries, read as not mapped; any other format is refused by name). A program that doesn't match gives a plain \"couldn't link\" reason and no guess. Without program only names are given.",
+        "Read a Unity IL2CPP global-metadata.dat (path: the file, a game's folder, where it's found under *_Data/il2cpp_data/Metadata or Data/il2cpp_data/Metadata, or a Unity WebGL build: its *.data or *.data.unityweb file or its Build folder, where the metadata is taken out of the build's UnityWebData1.0 container; the file may be uncompressed, gzip or brotli): the metadata version, its assemblies (images) and how many types, methods, fields and string literals it names. view picks a list to page: images, types (namespace, name, assembly, method and field counts), methods (name, declaring type, parameter count) strings (the string literals, each shown up to 4096 bytes) or generics (each generic type or method with its type parameters, for versions 24 to 31 and for the second version 39 layout, checked for consistency; the first version 39 layout's generic parameter record isn't measured, so it says so; the generic instances a game uses are in its native program, not here); contains keeps rows holding that text (any case). Versions 24 (its later 264-byte-header form), 27, 29, 31 and 39 are read, each only after the file proves it fits; other versions give their header and say so. A version 39 image has no token shown (null). Many games change or encrypt this file: that's stated plainly and nothing is decrypted or guessed. With program (absolute path of the game's GameAssembly.dll, libil2cpp.so, the Mach-O inside UnityFramework, or a WebGL build's *.wasm, *.wasm.unityweb or *.wasm.code.unityweb; 64-bit little-endian native programs and WebAssembly; for a WebGL path the program is found beside the data file when not given) the metadata is linked to the native code: the program is searched for IL2CPP's code generation module table (a count equal to the assemblies, each module named as one of them) and each method's native address is read from its assembly's table by token row. Views: addresses (every method with its native address; a zero slot is listed as having no body, shared addresses keep every method) and generic_instances (versions 27, 29, 31 and 39: generic method instances with their type arguments and addresses; version 24 in a native program says plainly it isn't read, as no native version 24 game was measured; native version 39 was measured on one game only). Addresses work for metadata 24 (24.2 and later programs), 27, 29, 31 and 39. In a WebAssembly program a method's address is a function table index: its row gives table_index, function_index and function_name (the module's own name for it, when it has a name section; none of the measured builds did) and the link reports how the functions' parameter counts agree with the methods'. Generic instances are read in WebAssembly programs for metadata 29 and 39 and for 24, only where the build keeps its registrations in its data (some builds fill them in when they start or fold them into code; that is said, nothing is guessed); 27 and 31 say they weren't measured. Builds made by Unity 2019 or earlier keep one function table per signature: a slot there is an index inside its signature's part of the table. Each method's wasm signature is derived from its C# types and placed through the module's own dynCall_ exports (webassembly.per_signature_resolution says how many agreed); a slot is given a function (body wasm_function, with signature_slot) only where that function's own types equal the derived signature, and otherwise stays body wasm_indirect (it has a body, which function isn't told). Generic instances of those builds stay wasm_indirect. A type argument that is itself a generic instance is named in full, nested (a class that lists itself is shown as ?). Builds that fold their registrations into code (all version 31 and about half of the version 39 builds measured) have no generic instances to read, and say so. Pointers are read as stored, plus ELF RELATIVE and packed (RELR) relocations, and Mach-O chained fixups in the formats DYLD_CHAINED_PTR_64, _64_OFFSET, _ARM64E and _ARM64E_USERLAND (binds, imports from other libraries, read as not mapped; any other format is refused by name). A program that doesn't match gives a plain \"couldn't link\" reason and no guess. Without program only names are given.",
         "See the names of the code inside a Unity game built with IL2CPP, even though the code itself is compiled.",
         Toolset::Formats,
         Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
@@ -328,6 +328,17 @@ fn add_slot(row: &mut Value, slot: Slot, link: &Link) {
             }
             (None, "wasm_function", None)
         }
+        Slot::SignatureFunction { value, table_index, function_index } => {
+            row["signature_slot"] = json!(value);
+            row["table_index"] = json!(table_index);
+            row["function_index"] = json!(function_index);
+            row["function_name"] = json!(link.function_name(function_index));
+            if let Some((params, results)) = link.function_signature(function_index) {
+                row["function_parameters"] = json!(params);
+                row["function_results"] = json!(results);
+            }
+            (None, "wasm_function", None)
+        }
         Slot::Indirect { table_index } => {
             row["table_index"] = json!(table_index);
             (
@@ -363,7 +374,7 @@ fn slot_counts<'a>(slots: impl Iterator<Item = &'a Slot>) -> Value {
                 native += 1;
                 distinct.insert(*a);
             }
-            Slot::Function { function_index, .. } => {
+            Slot::Function { function_index, .. } | Slot::SignatureFunction { function_index, .. } => {
                 functions += 1;
                 distinct.insert(u64::from(*function_index));
             }
@@ -461,6 +472,7 @@ fn link_program(ctx: &mut Ctx<'_>, m: &Metadata<'_>, path: &str, lims: &mut Vec<
             "named_functions": named,
             "notes": image.notes,
             "per_signature_tables": image.per_signature_tables,
+            "per_signature_resolution": link.indirect.as_ref().map(|c| json!({"methods_with_slot": c.with_slot, "signature_derived": c.derived, "with_dyncall_of_that_signature": c.with_region, "function_type_equal": c.matched, "distinct_functions": c.distinct_functions, "accepted": c.accepted, "note": c.note})),
             "signature_check": link.signatures.map(|s| json!({"checked": s.checked, "exact": s.exact, "one_more_parameter": s.one_more, "other": s.other, "abstract_methods": s.abstract_methods, "abstract_without_body": s.abstract_without_body, "generic_checked": s.generic_checked, "generic_exact": s.generic_exact, "generic_one_more_parameter": s.generic_one_more, "generic_other": s.generic_other})),
         });
         if named == 0 {
@@ -470,9 +482,14 @@ fn link_program(ctx: &mut Ctx<'_>, m: &Metadata<'_>, path: &str, lims: &mut Vec<
             ));
         }
         if image.per_signature_tables {
+            let accepted = link.indirect.as_ref().is_some_and(|c| c.accepted);
             lims.push(Limitation::new(
                 "per_signature_tables",
-                "This module was made by an older toolchain that keeps one function table per signature: a method's slot is an index inside its signature's table, so the slot shows the method has a body but not which function it is. Method names, counts and which methods have no body are read; function indexes are not given.",
+                if accepted {
+                    "This module was made by an older toolchain that keeps one function table per signature: a method's slot is an index inside its signature's part of the table. Each slot was placed through the part its dynCall_ export names for the signature derived from the method's C# types, and is given a function only when that function's own parameter and result types equal the derived ones; a method whose derived signature found nothing equal keeps body wasm_indirect (it has a body, which function isn't told). Which of several same-signature functions a slot names rests on the slot value alone: it is not checked against anything else."
+                } else {
+                    "This module was made by an older toolchain that keeps one function table per signature: a method's slot is an index inside its signature's table, so the slot shows the method has a body but not which function it is. Method names, counts and which methods have no body are read; function indexes are not given (see per_signature_resolution for why the signature-based resolution wasn't taken)."
+                },
             ));
         }
         format!(
@@ -919,6 +936,27 @@ mod tests {
         assert_eq!(row["body"], "wasm_indirect");
         assert!(row["function_index"].is_null() && row["table_index"].is_u64());
         assert_eq!(v["result"]["link"]["methods"]["with_indirect_pointer"], 3);
+        assert!(limit_codes(&v).contains(&"per_signature_tables"));
+    }
+
+    #[test]
+    fn per_signature_slots_get_functions_only_where_the_signature_agrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = write(dir.path(), "global-metadata.dat", &il2cpp_metadata(&Il2cppSample { version: 24, header_size: 264, type_size: 92, method_size: 32 }));
+        let wasm = il2cpp_wasm(&Il2cppWasmSample { per_signature_tables: true, signature_regions: true, ..Default::default() });
+        let program = write(dir.path(), "old.wasm", &wasm.bytes);
+        let v = call(&engine(), "game_unity_code_names_show", json!({"path": meta, "program": program, "view": "addresses"}));
+        let rows = v["result"]["addresses"].as_array().unwrap();
+        let (value, table_index, function) = wasm.signature_functions[0];
+        assert_eq!(rows[0]["body"], "wasm_function");
+        assert_eq!(
+            (rows[0]["signature_slot"].as_u64(), rows[0]["table_index"].as_u64(), rows[0]["function_index"].as_u64()),
+            (Some(value.into()), Some(table_index.into()), Some(function.into()))
+        );
+        // The check behind it is reported, and the limits say what rests on the value alone.
+        let check = &v["result"]["link"]["webassembly"]["per_signature_resolution"];
+        assert_eq!(check["accepted"], true);
+        assert!(check["function_type_equal"].as_u64() >= check["signature_derived"].as_u64());
         assert!(limit_codes(&v).contains(&"per_signature_tables"));
     }
 

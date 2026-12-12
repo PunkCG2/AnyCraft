@@ -96,6 +96,7 @@ const STRINGS: usize = 2;
 const METHODS: usize = 5;
 const TYPES: usize = 19;
 const IMAGES: usize = 20;
+const PARAMETERS: usize = 10;
 const GENERIC_PARAMETERS: usize = 12;
 const GENERIC_CONTAINERS: usize = 14;
 
@@ -169,6 +170,9 @@ pub struct Layout {
     image_token: Option<usize>,
     /// Where a generic parameter record keeps its fields, when that was measured for this row.
     generic_parameter: Option<GenericParameterLayout>,
+    /// Whether methods' return and parameter types, and a type's value-type record and enum
+    /// underlying type, are read (see [`Metadata::method_signature`]); measured for version 24 only.
+    signatures: bool,
 }
 
 /// A generic parameter record: its size and where each field sits (the container record is 16 bytes
@@ -221,6 +225,7 @@ const fn classic(version: i32, header_size: u32, type_size: usize, method_size: 
             position: 12,
             flags: 14,
         }),
+        signatures: version == 24,
     }
 }
 
@@ -256,6 +261,7 @@ pub const LAYOUTS: &[Layout] = &[
         image_token: None,
         // Not measured for this row (the game it came from isn't at hand).
         generic_parameter: None,
+        signatures: false,
     },
     // Version 39 again, measured from a second shipped game (Unity 6000.3; 9,926 types, 81,091
     // methods, 76 images). Its type records are 6 bytes shorter and its method records 2: the three
@@ -295,6 +301,7 @@ pub const LAYOUTS: &[Layout] = &[
             position: 10,
             flags: 12,
         }),
+        signatures: false,
     },
 ];
 
@@ -391,6 +398,13 @@ pub struct GenericContainer {
     pub owner_is_method: bool,
     pub owner_name: Option<String>,
     pub parameters: Vec<GenericParameter>,
+}
+
+/// What a method's return and parameter types are, as indexes into the program's type table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodSignature {
+    pub return_type: i32,
+    pub parameter_types: Vec<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -665,6 +679,47 @@ impl<'a> Metadata<'a> {
             flags: r.u16_le(l.method_flags)?,
             token: r.u32_le(l.method_token)?,
         })
+    }
+
+    /// A method's return type and parameter types as indexes into the program's type table (the
+    /// metadata registration's), for the layouts that read them (version 24).
+    ///
+    /// A method record names its return type at byte 8 and the first of its parameters at byte 12;
+    /// a parameter record is 12 bytes (name, token, type). The checks that measure the offsets are
+    /// in the tests and in the link: every parameter range lies inside the parameter section and
+    /// the types name entries of the program's type table.
+    pub fn method_signature(&self, method: usize) -> Option<MethodSignature> {
+        let l = &self.layout;
+        if !l.signatures {
+            return None;
+        }
+        let r = self.record(METHODS, l.method_size, method)?;
+        let (first, count) = (r.u32_le(12)? as usize, usize::from(r.u16_le(l.method_parameters)?));
+        let parameters = Reader::new(self.section(PARAMETERS));
+        let mut parameter_types = Vec::with_capacity(count);
+        for k in 0..count {
+            let at = first.checked_add(k)?.checked_mul(12)?.checked_add(8)?;
+            parameter_types.push(parameters.u32_le(at)? as i32);
+        }
+        Some(MethodSignature { return_type: r.u32_le(8)? as i32, parameter_types })
+    }
+
+    /// A type definition's own type record index (its by-value type) and, for an enum, the type of
+    /// its underlying integer (-1 for any other type), as indexes into the program's type table;
+    /// for the layouts that read signatures (version 24).
+    ///
+    /// A definition names its by-value type at byte 8 and an "element type" at byte 24; for any
+    /// type but an enum the two are the same record (measured on 45 builds' worth of value types:
+    /// the by-value record's data is the definition's own index), and for an enum the second is the
+    /// integer type it is built on.
+    pub fn type_value_records(&self, index: usize) -> Option<(i32, i32)> {
+        let l = &self.layout;
+        if !l.signatures {
+            return None;
+        }
+        let r = self.record(TYPES, l.type_size, index)?;
+        let (by_value, element) = (r.u32_le(8)? as i32, r.u32_le(24)? as i32);
+        Some((by_value, if element == by_value { -1 } else { element }))
     }
 
     /// A string literal, at most `max_bytes` of it. `None` when its record or bytes lie outside.

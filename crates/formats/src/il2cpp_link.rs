@@ -71,15 +71,41 @@
 //!   the adjustor word, and the generic method table's rows are 12 or 16 bytes). Each generic
 //!   instance's function agrees with its generic method's parameter count in every one of them.
 //!   Version 27 wasn't available and version 31 builds never had their registrations in the data, so
-//!   those say why and give no instances.
+//!   those say why and give no instances. A generic argument that is itself a generic instance
+//!   (Il2CppType kind GENERICINST) is named by reading its generic class record: the type definition
+//!   (an index, or a pointer to a class or value type record that holds it; native version 39 uses
+//!   the pointer) and the class instance's own argument list, to a depth of 6 and 4,096 records per
+//!   instance, and a class that lists itself is `?`.
+//! - The other builds (version 31: all 5; version 39: 8 of 14; 1 of 29) fill their registrations in
+//!   when they start, or fold them into code: measured on those 14 builds, the module table's
+//!   address is a constant of one inlined function and appears nowhere in memory and in no store, and
+//!   the registrations' count words (the module count 57, the type count) are constants of that code
+//!   too, not stored words. Nothing stores the structure that could be read as constants, so the
+//!   generic instances of those builds aren't read: that needs running the code, not reading it.
 //! - Version 24 builds of Unity 2019 and before (the older toolchain, which lays the function table
 //!   out per signature, its element segment starting at the imported `tableBase`): a method's slot is
-//!   an index inside its signature's table, so many methods share the same value and the value doesn't
-//!   say which function it is. Measured: only a few thousand distinct values for tens of thousands of
-//!   methods, and parameter counts that match no better than chance. Such a slot is reported as
-//!   [`Slot::Indirect`] (the method has a body; which function isn't told), and a zero slot is still
-//!   no body. Methods' names and counts, abstract methods and generic instances' names are still
-//!   right.
+//!   an index inside its signature's part of the table, so many methods share the same value and the
+//!   value alone doesn't say which function it is (only a few thousand distinct values for tens of
+//!   thousands of methods). Such a slot is [`Slot::Indirect`] unless it can be placed:
+//!   the method's wasm signature is derived from its C# types (a `this` pointer unless static, each
+//!   parameter, a trailing method-info pointer; i32 for integers up to 32 bits, enums as their
+//!   integer, references and pointers, and structures (passed by pointer); i64, f32, f64 for long,
+//!   float and double; a returned structure becomes a hidden first pointer), which names one of the
+//!   module's exported `dynCall_<signature>` functions. Each of those has a body of one fixed shape
+//!   (`(index & mask) + base`, then a call through table 0; see [`WasmImage::dynamic_calls`]), which
+//!   gives the part of the table that signature owns, and the slot's value is an index in it.
+//!   Measured on all 17 version 24 builds (17 of 17 had the same result): every method with a slot
+//!   had a derivable signature, 99.9% had an exported `dynCall_` of it (the rest are signatures
+//!   whose exports the module doesn't have), and the function at the slot's place had exactly the
+//!   derived parameter and result types for 99.9% of those (the others have a slot value past their
+//!   part's size). A slot is resolved ([`Slot::SignatureFunction`]) only where those types agree, and
+//!   only when at least 99% agree in a build ([`IndirectCheck`]); otherwise every slot stays
+//!   [`Slot::Indirect`]. That the type equals the derived one is the check; which of several
+//!   same-signature functions a slot value names rests on the value alone, with one more
+//!   consistency measure: consecutive resolved methods of the same build have increasing function
+//!   indexes 72% of the time (and decreasing 26%), where unrelated functions would split evenly.
+//!   Generic instances' slots in these builds stay [`Slot::Indirect`]: their signatures depend on
+//!   the type arguments.
 //! - No build had a `name` section: functions have indexes, not names, unless a module has one.
 //!
 //! Not supported, and said so rather than guessed: native 32-bit and big-endian programs, Mach-O programs
@@ -164,6 +190,11 @@ pub enum Slot {
     /// but the value is an index inside the table of one function signature, so which function it
     /// is isn't told by the value (see [`WasmImage::per_signature_tables`]).
     Indirect { table_index: u32 },
+    /// A WebAssembly program of the older toolchain whose slot was resolved: the value is an index
+    /// inside the table of the signature derived from the method's C# types, which places it at
+    /// `table_index` of the whole table, which holds `function_index`. Given only where that
+    /// function's own type equals the derived signature (see [`IndirectCheck`]).
+    SignatureFunction { value: u32, table_index: u32, function_index: u32 },
     /// The slot holds a nonzero value outside every executable section (for a WebAssembly program:
     /// a table index that no defined function answers to).
     OutsideCode(u64),
@@ -224,6 +255,35 @@ pub struct Link {
     pub wasm: Option<WasmImage>,
     /// For a WebAssembly program: how the functions' signatures agree with the metadata.
     pub signatures: Option<SignatureCheck>,
+    /// For a WebAssembly program of the older toolchain: how resolving each method's slot to a
+    /// function by its signature went.
+    pub indirect: Option<IndirectCheck>,
+}
+
+/// How resolving per-signature table slots (metadata 24, Unity 2019 and before) went.
+///
+/// A method's wasm signature is derived from its C# types (`this`, parameters, a method-info
+/// pointer; a returned structure becomes a hidden first pointer; each type is i32, i64, f32 or f64),
+/// which names a `dynCall_<signature>` export; that export's body gives the part of the function
+/// table the signature owns, and the method's slot is an index inside it. A slot is resolved only
+/// when the function there has exactly the derived signature.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndirectCheck {
+    /// Methods whose slot was nonzero (a body whose function wasn't told).
+    pub with_slot: usize,
+    /// Of those, methods whose signature could be derived from the metadata and the type table.
+    pub derived: usize,
+    /// Of those, methods for which the build has a `dynCall_` export of the derived signature.
+    pub with_region: usize,
+    /// Of those, methods whose slot lies inside the region and names a function the module defines
+    /// whose own parameter and result types equal the derived signature.
+    pub matched: usize,
+    /// Distinct functions the matched slots name.
+    pub distinct_functions: usize,
+    /// True when the matches were taken (otherwise every slot stays [`Slot::Indirect`]).
+    pub accepted: bool,
+    /// Why they weren't, or what limits them.
+    pub note: String,
 }
 
 impl Link {
@@ -661,6 +721,7 @@ struct ModuleTable {
 /// The registration tables of the metadata registration, for versions 27, 29 and 31.
 struct Registration {
     at: u64,
+    types: (u64, u64),
     insts: (u64, u64),
     table: (u64, u64),
     specs: (u64, u64),
@@ -769,7 +830,7 @@ fn registration(p: &Program<'_>, at: u64, type_count: u64) -> Option<Registratio
             return None;
         }
     }
-    Some(Registration { at, insts, table, specs })
+    Some(Registration { at, types, insts, table, specs })
 }
 
 /// Find the structures and read the methods' addresses and the generic instances.
@@ -835,7 +896,8 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
         n => return fail(format!("{n} different structures in the program match the module table; which one is the game's can't be told, so none is used")),
     };
 
-    let method_slots = method_slots(&p, m, &table, types, images, methods)?;
+    let mut method_slots = method_slots(&p, m, &table, types, images, methods)?;
+    let type_table = (regs.len() == 1).then(|| regs[0].types);
     let (generic, registration_at, pointers_at) = if !generic_wanted {
         (
             Err(format!(
@@ -848,7 +910,7 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
         match regs.len() {
             0 => (
                 Err(if p.word == 4 {
-                    "no metadata registration matching the metadata's type count was found in the module's data. Some WebAssembly builds fill that registration in when they start instead of storing it in their data, so it can't be read without running the module".to_string()
+                    "no metadata registration matching the metadata's type count was found in the module's data. Such builds don't keep the registration as data (some fill it in when they start, or fold it into code): the address of the module table is only a constant inside inlined code and no store writes the registration, so its tables can't be read without running the module".to_string()
                 } else {
                     "no metadata registration matching the metadata's type count was found in the program".to_string()
                 }),
@@ -869,6 +931,14 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
                 None,
             ),
         }
+    };
+    let indirect = match (p.wasm, type_table) {
+        (Some(image), Some(types)) if image.per_signature_tables => Some(resolve_indirect(&p, m, types, &mut method_slots)),
+        (Some(image), None) if image.per_signature_tables => Some(IndirectCheck {
+            note: "the program's type table wasn't found (no metadata registration matched), so no slot's signature could be derived".into(),
+            ..IndirectCheck::default()
+        }),
+        _ => None,
     };
     let mut signatures = p.wasm.map(|image| signature_check(image, m, &method_slots));
     if let (Some(check), Some(image), Ok(rows)) = (signatures.as_mut(), p.wasm, &generic) {
@@ -901,6 +971,7 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
         pointer_bytes,
         wasm,
         signatures,
+        indirect,
         modules_count_at: table.count_at,
         modules_at: table.at,
         metadata_registration_at: registration_at,
@@ -920,7 +991,7 @@ fn signature_check(image: &WasmImage, m: &Metadata<'_>, slots: &[Slot]) -> Signa
             check.abstract_methods += 1;
             check.abstract_without_body += usize::from(*slot == Slot::NoBody);
         }
-        let Slot::Function { function_index, .. } = slot else { continue };
+        let (Slot::Function { function_index, .. } | Slot::SignatureFunction { function_index, .. }) = slot else { continue };
         let (Some(method), Some((params, _))) = (m.method(i), image.signature(*function_index)) else { continue };
         const STATIC: u16 = 0x10;
         let expected = u32::from(method.parameter_count) + 1 + u32::from(method.flags & STATIC == 0);
@@ -931,6 +1002,170 @@ fn signature_check(image: &WasmImage, m: &Metadata<'_>, slots: &[Slot]) -> Signa
             check.one_more += 1;
         } else {
             check.other += 1;
+        }
+    }
+    check
+}
+
+/// The wasm value type a signature letter stands for.
+fn letter_value(letter: char) -> Option<u8> {
+    match letter {
+        'i' => Some(0x7f),
+        'j' => Some(0x7e),
+        'f' => Some(0x7d),
+        'd' => Some(0x7c),
+        _ => None,
+    }
+}
+
+/// How one C# type travels in a compiled method's signature.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Passed {
+    /// This signature letter ('v' only as a return).
+    Letter(char),
+    /// A structure by value: a pointer as a parameter, a hidden first pointer as a return.
+    Structure,
+}
+
+/// The type table of the metadata registration, read for the types' kinds.
+struct TypeTable<'p, 'a, 'm> {
+    p: &'p Program<'a>,
+    m: &'p Metadata<'m>,
+    table: (u64, u64),
+}
+
+impl TypeTable<'_, '_, '_> {
+    /// The record of type table entry `index`, its kind and its data word.
+    fn record(&self, index: i32) -> Option<(u64, u64, u32)> {
+        let index = u64::try_from(index).ok().filter(|i| *i < self.table.0)?;
+        let record = self.p.word_at(self.table.1.checked_add(index.checked_mul(self.p.word)?)?)?;
+        let bits = self.p.u32_at(record.checked_add(self.p.word)?)?;
+        Some((record, self.p.word_at(record)?, bits))
+    }
+
+    fn passed(&self, index: i32, depth: usize) -> Option<Passed> {
+        if depth > 2 {
+            return None;
+        }
+        let (_, data, bits) = self.record(index)?;
+        // The type's by-reference flag: passed as a pointer, whatever the type is.
+        if bits >> 30 & 1 == 1 {
+            return Some(Passed::Letter('i'));
+        }
+        Some(match (bits >> 16) & 0xff {
+            0x01 => Passed::Letter('v'),
+            0x02..=0x09 => Passed::Letter('i'),
+            0x0a | 0x0b => Passed::Letter('j'),
+            0x0c => Passed::Letter('f'),
+            0x0d => Passed::Letter('d'),
+            // string, pointer, by-reference, class, type and method parameters, array, typed
+            // reference, native integers, function pointer, object, vector, multi-dimensional array
+            0x0e | 0x0f | 0x10 | 0x12 | 0x13 | 0x14 | 0x16 | 0x18 | 0x19 | 0x1b | 0x1c | 0x1d | 0x1e => Passed::Letter('i'),
+            0x11 => {
+                let definition = usize::try_from(data).ok()?;
+                let (_, underlying) = self.m.type_value_records(definition)?;
+                if underlying < 0 {
+                    Passed::Structure
+                } else {
+                    // An enum travels as its underlying integer.
+                    match self.passed(underlying, depth + 1)? {
+                        Passed::Letter(l) if l != 'v' => Passed::Letter(l),
+                        _ => return None,
+                    }
+                }
+            }
+            0x15 => {
+                // A generic class is a structure when its definition's own type record is one.
+                let definition = generic_definition(self.p, self.m.type_count() as u64, data)?;
+                let (by_value, _) = self.m.type_value_records(definition)?;
+                match (self.record(by_value)?.2 >> 16) & 0xff {
+                    0x11 => Passed::Structure,
+                    0x12 => Passed::Letter('i'),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// The `dynCall_` name of a method: return letter, `this`, parameters, method info.
+    fn signature(&self, method: usize, is_static: bool) -> Option<String> {
+        let signature = self.m.method_signature(method)?;
+        let mut out = String::new();
+        let mut parameters = String::new();
+        match self.passed(signature.return_type, 0)? {
+            Passed::Letter(l) => out.push(l),
+            Passed::Structure => {
+                out.push('v');
+                parameters.push('i');
+            }
+        }
+        if !is_static {
+            parameters.push('i');
+        }
+        for t in &signature.parameter_types {
+            match self.passed(*t, 0)? {
+                Passed::Letter('v') => return None,
+                Passed::Letter(l) => parameters.push(l),
+                Passed::Structure => parameters.push('i'),
+            }
+        }
+        parameters.push('i');
+        out.push_str(&parameters);
+        Some(out)
+    }
+}
+
+/// Resolve slots of a per-signature table build: see [`IndirectCheck`].
+fn resolve_indirect(p: &Program<'_>, m: &Metadata<'_>, types: (u64, u64), slots: &mut [Slot]) -> IndirectCheck {
+    let mut check = IndirectCheck::default();
+    let Some(image) = p.wasm else { return check };
+    let table = TypeTable { p, m, table: types };
+    let mut resolved: Vec<(usize, u32, u32, u32)> = Vec::new();
+    for (i, slot) in slots.iter().enumerate() {
+        let Slot::Indirect { table_index: value } = *slot else { continue };
+        check.with_slot += 1;
+        let Some(method) = m.method(i) else { continue };
+        let Some(letters) = table.signature(i, method.flags & 0x10 != 0) else { continue };
+        check.derived += 1;
+        let Some(call) = image.dynamic_calls.get(&format!("dynCall_{letters}")) else { continue };
+        check.with_region += 1;
+        // The derived signature as wasm value types; the call goes through the same.
+        let (result, params) = letters.split_at(1);
+        let want_params: Option<Vec<u8>> = params.chars().map(letter_value).collect();
+        let want_results: Option<Vec<u8>> = result.chars().filter(|c| *c != 'v').map(letter_value).collect();
+        let (Some(want_params), Some(want_results)) = (want_params, want_results) else { continue };
+        if image.type_values(call.call_type) != Some((&want_params[..], &want_results[..])) || value > call.mask {
+            continue;
+        }
+        let Some(table_index) = call.base.checked_add(value) else { continue };
+        let Some(function) = image.function_index(u64::from(table_index)).filter(|f| image.is_defined(*f)) else { continue };
+        if image.signature_values(function) == Some((&want_params[..], &want_results[..])) {
+            check.matched += 1;
+            resolved.push((i, value, table_index, function));
+        }
+    }
+    let distinct: HashSet<u32> = resolved.iter().map(|r| r.3).collect();
+    check.distinct_functions = distinct.len();
+    // Nearly all derivable methods have to agree: a wrong derivation or table layout would not.
+    let share = |a: usize, b: usize| b > 0 && a * 100 >= b * 99;
+    check.accepted = share(check.matched, check.with_region) && share(check.with_region, check.derived);
+    check.note = if check.with_slot == 0 {
+        "no method has a per-signature slot".into()
+    } else if check.accepted {
+        "slots resolved through each signature's dynCall_ export; a method whose derived signature found no export or no equal function keeps wasm_indirect"
+            .into()
+    } else {
+        format!(
+            "the derived signatures don't agree with the functions closely enough ({} methods with a slot, {} derivable, {} with a dynCall_ export of that signature, {} with an equal function), so no slot is resolved",
+            check.with_slot, check.derived, check.with_region, check.matched
+        )
+    };
+    if check.accepted {
+        for (i, value, table_index, function_index) in resolved {
+            if let Some(slot) = slots.get_mut(i) {
+                *slot = Slot::SignatureFunction { value, table_index, function_index };
+            }
         }
     }
     check
@@ -1043,11 +1278,39 @@ fn generic_rows(p: &Program<'_>, reg: &Registration, version: i32) -> Result<Vec
     }
 }
 
+/// Most type records visited to name one generic instance's arguments, so a hostile or cyclic
+/// structure can't make naming run long.
+const MAX_NAMING_STEPS: usize = 4096;
+
+/// The type definition a generic class record names. Its first word is either the definition's
+/// index or a pointer to a class or value type record that holds the index; when both readings
+/// are possible and differ, nothing is claimed.
+fn generic_definition(p: &Program<'_>, types: u64, class: u64) -> Option<usize> {
+    let first = p.word_at(class)?;
+    let below = |i: u64| usize::try_from(i).ok().filter(|_| i < types);
+    let by_index = below(first);
+    let by_record = p
+        .is_mapped(first)
+        .then(|| {
+            let kind = (p.u32_at(first.checked_add(p.word)?)? >> 16) & 0xff;
+            matches!(kind, 0x11 | 0x12).then(|| below(p.word_at(first)?)).flatten()
+        })
+        .flatten();
+    match (by_index, by_record) {
+        (Some(a), Some(b)) if a != b => None,
+        (a, b) => a.or(b),
+    }
+}
+
 struct TypeNames<'p, 'a, 'm> {
     p: &'p Program<'a>,
     m: &'p Metadata<'m>,
     types: u64,
+    /// Names of records that were fully named (a name cut short by the depth or step limit isn't kept).
     cache: HashMap<u64, (String, bool)>,
+    /// Records being named right now (a generic class that lists itself as an argument).
+    visiting: HashSet<u64>,
+    steps: usize,
 }
 
 impl TypeNames<'_, '_, '_> {
@@ -1056,8 +1319,16 @@ impl TypeNames<'_, '_, '_> {
         if let Some(hit) = self.cache.get(&record) {
             return hit.clone();
         }
+        if depth > MAX_TYPE_DEPTH || self.steps >= MAX_NAMING_STEPS || !self.visiting.insert(record) {
+            return ("?".to_string(), false);
+        }
+        self.steps += 1;
         let named = self.name_uncached(record, depth);
-        self.cache.insert(record, named.clone());
+        self.visiting.remove(&record);
+        // A name that couldn't be given may only have hit a limit that a shallower visit wouldn't.
+        if named.1 {
+            self.cache.insert(record, named.clone());
+        }
         named
     }
 
@@ -1100,15 +1371,30 @@ impl TypeNames<'_, '_, '_> {
                 let (inner, ok) = self.name(data, depth + 1);
                 (format!("{inner}{}", if kind == 0x1d { "[]" } else { "*" }), ok)
             }
-            // A generic class's own arguments aren't expanded.
+            // A generic class: the data points at its record, which names the type definition and
+            // the instance that lists the type arguments (itself possibly nested).
+            0x15 => self.generic_class(data, depth).unwrap_or_else(unknown),
             _ => unknown(),
         }
     }
 
-    /// The names of a generic instance's type arguments (`index` into the instance table).
-    fn args(&mut self, reg: &Registration, index: i32) -> Option<(Vec<String>, bool)> {
-        let index = u64::try_from(index).ok().filter(|i| *i < reg.insts.0)?;
-        let inst = self.p.word_at(reg.insts.1.checked_add(index * self.p.word)?)?;
+    /// `Namespace.Type<arguments>` for the generic class record at `class`.
+    ///
+    /// The record is the type definition (see [`generic_definition`]) followed by the class
+    /// instance pointer and the method instance pointer, then a cached class pointer.
+    fn generic_class(&mut self, class: u64, depth: usize) -> Option<(String, bool)> {
+        let w = self.p.word;
+        let owner = self.m.type_def(generic_definition(self.p, self.types, class)?)?.full_name();
+        let inst = self.p.word_at(class.checked_add(w)?)?;
+        let (arguments, all) = self.inst_names(inst, depth + 1)?;
+        if arguments.is_empty() {
+            return None;
+        }
+        Some((format!("{owner}<{}>", arguments.join(",")), all))
+    }
+
+    /// The names of the type arguments of the generic instance record at `inst`.
+    fn inst_names(&mut self, inst: u64, depth: usize) -> Option<(Vec<String>, bool)> {
         let argc = self.p.u32_at(inst)?;
         let argv = self.p.word_at(inst.checked_add(self.p.word)?)?;
         if argc > MAX_ARGS {
@@ -1117,13 +1403,21 @@ impl TypeNames<'_, '_, '_> {
         let (mut out, mut all) = (Vec::new(), true);
         for k in 0..u64::from(argc) {
             let (name, ok) = match self.p.word_at(argv.checked_add(k * self.p.word)?) {
-                Some(record) => self.name(record, 0),
+                Some(record) => self.name(record, depth),
                 None => ("?".to_string(), false),
             };
             all &= ok;
             out.push(name);
         }
         Some((out, all))
+    }
+
+    /// The names of a generic instance's type arguments (`index` into the instance table).
+    fn args(&mut self, reg: &Registration, index: i32) -> Option<(Vec<String>, bool)> {
+        let index = u64::try_from(index).ok().filter(|i| *i < reg.insts.0)?;
+        let inst = self.p.word_at(reg.insts.1.checked_add(index * self.p.word)?)?;
+        self.steps = 0;
+        self.inst_names(inst, 0)
     }
 }
 
@@ -1174,7 +1468,7 @@ fn generic_instances(
         [] => None,
         _ => return Err("the table of generic method addresses reads two ways and which is meant can't be told".into()),
     };
-    let mut names = TypeNames { p, m, types: m.type_count() as u64, cache: HashMap::new() };
+    let mut names = TypeNames { p, m, types: m.type_count() as u64, cache: HashMap::new(), visiting: HashSet::new(), steps: 0 };
     let mut out = Vec::with_capacity(rows.len());
     for (i, (spec, pointer)) in rows.iter().enumerate() {
         let spec_at = reg.specs.1.checked_add(u64::try_from(*spec).unwrap_or(0) * 12);
@@ -1227,7 +1521,9 @@ fn generic_instances(
 mod tests {
     use super::*;
     use crate::il2cpp::{self, Reading};
-    use craft_anything_testkit::games::{Il2cppProgramSample, Il2cppSample, Il2cppWasmSample, il2cpp_elf, il2cpp_macho, il2cpp_metadata, il2cpp_wasm};
+    use craft_anything_testkit::games::{
+        GenericArgument, Il2cppProgramSample, Il2cppSample, Il2cppWasmSample, il2cpp_elf, il2cpp_macho, il2cpp_metadata, il2cpp_wasm,
+    };
 
     fn metadata(version: i32) -> Vec<u8> {
         let (header_size, type_size) = match version {
@@ -1487,19 +1783,93 @@ mod tests {
         assert!(matches!(run(29, &other.bytes), Err(LinkError::Failed(why)) if why.contains("module table")));
     }
 
+    fn nested_names(link: Link) -> (String, bool) {
+        let row = link.generic.unwrap().remove(2);
+        (row.name, row.arguments_resolved)
+    }
+
+    #[test]
+    fn a_generic_argument_that_is_itself_a_generic_instance_is_named_inside_its_argument_list() {
+        let native = |argument| run(29, &il2cpp_elf(&Il2cppProgramSample { generic_argument: argument, ..Default::default() }).bytes).unwrap();
+        let wasm = |argument| run(29, &il2cpp_wasm(&Il2cppWasmSample { generic_argument: argument, ..Default::default() }).bytes).unwrap();
+        for (name, resolved) in [nested_names(native(GenericArgument::Nested)), nested_names(wasm(GenericArgument::Nested))] {
+            assert!(resolved, "{name}");
+            assert!(name.contains("<Game.Player<int>>"), "{name}");
+        }
+        // The plain array argument is unchanged.
+        assert!(nested_names(native(GenericArgument::Array)).0.contains("<string[]>"));
+    }
+
+    #[test]
+    fn a_generic_argument_that_lists_itself_is_left_unnamed_instead_of_looping() {
+        let native = run(29, &il2cpp_elf(&Il2cppProgramSample { generic_argument: GenericArgument::Cyclic, ..Default::default() }).bytes).unwrap();
+        let wasm = run(29, &il2cpp_wasm(&Il2cppWasmSample { generic_argument: GenericArgument::Cyclic, ..Default::default() }).bytes).unwrap();
+        for link in [native, wasm] {
+            let (name, resolved) = nested_names(link);
+            assert!(!resolved && name.contains('?'), "{name}");
+        }
+    }
+
+    fn per_signature(edit: impl FnOnce(&mut Vec<u8>)) -> Link {
+        let mut prog = il2cpp_wasm(&Il2cppWasmSample { per_signature_tables: true, signature_regions: true, ..Default::default() }).bytes;
+        edit(&mut prog);
+        run(24, &prog).unwrap()
+    }
+
+    #[test]
+    fn per_signature_slots_resolve_through_the_signature_of_each_method() {
+        let prog = il2cpp_wasm(&Il2cppWasmSample { per_signature_tables: true, signature_regions: true, ..Default::default() });
+        let link = per_signature(|_| {});
+        let check = link.indirect.clone().unwrap();
+        assert!(check.accepted && check.matched == 3 && check.derived == 3, "{check:?}");
+        // Methods 0, 1 (which returns a structure: a hidden first pointer) and 3 (two parameters)
+        // each land in their own signature's part of the table, though 1 and 3 share a slot value.
+        for (method, (value, table_index, function_index)) in [0usize, 1, 3].into_iter().zip(prog.signature_functions) {
+            assert_eq!(link.methods[method], Slot::SignatureFunction { value, table_index, function_index });
+        }
+        assert_ne!(link.methods[1], link.methods[3]);
+        assert_eq!(link.methods[2], Slot::NoBody);
+        // The resolved function's own types are what the signature check counts.
+        assert!(link.signatures.is_some_and(|s| s.checked == 3 && s.other == 0));
+    }
+
+    #[test]
+    fn per_signature_slots_stay_unresolved_when_the_functions_do_not_agree_with_the_signatures() {
+        // Table entry 5 (method 0's) names a function of another type: one of three methods
+        // disagrees, which is too many to trust the derivation, so none is resolved.
+        let table = [0u8, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0];
+        let link = per_signature(|bytes| {
+            let at = bytes.windows(16).position(|w| w == table).unwrap();
+            bytes[at + 5] = 3;
+        });
+        let check = link.indirect.clone().unwrap();
+        assert!(!check.accepted && check.matched == 2 && !check.note.is_empty(), "{check:?}");
+        assert!(matches!(link.methods[0], Slot::Indirect { .. }) && matches!(link.methods[3], Slot::Indirect { .. }));
+        // A dynCall_ whose body isn't the shape the toolchain emits names no part of the table.
+        let link = per_signature(|bytes| {
+            let at = bytes.windows(4).position(|w| w == [0x41, 3, 0x71, 0x41]).unwrap();
+            bytes[at + 2] = 0x72;
+        });
+        let check = link.indirect.unwrap();
+        assert!(check.with_region < check.derived && !check.accepted, "{check:?}");
+    }
+
     #[test]
     fn every_cut_short_and_damaged_wasm_program_is_handled() {
-        let good = il2cpp_wasm(&Il2cppWasmSample::default()).bytes;
-        for n in 0..good.len() {
-            if let Ok(l) = run(29, &good[..n]) {
-                assert_eq!(l.methods.len(), 4);
+        let regions = il2cpp_wasm(&Il2cppWasmSample { per_signature_tables: true, signature_regions: true, ..Default::default() }).bytes;
+        for good in [il2cpp_wasm(&Il2cppWasmSample::default()).bytes, regions] {
+            for n in 0..good.len() {
+                if let Ok(l) = run(24, &good[..n]) {
+                    assert_eq!(l.methods.len(), 4);
+                }
             }
-        }
-        for at in 0..good.len() {
-            for value in [0u8, 0xff, 0x80, 0x7f] {
-                let mut data = good.clone();
-                data[at] = value;
-                let _ = run(29, &data);
+            for at in 0..good.len() {
+                for value in [0u8, 0xff, 0x80, 0x7f] {
+                    let mut data = good.clone();
+                    data[at] = value;
+                    let _ = run(24, &data);
+                    let _ = run(29, &data);
+                }
             }
         }
     }

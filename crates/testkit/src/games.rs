@@ -797,10 +797,19 @@ pub fn il2cpp_metadata(s: &Il2cppSample) -> Vec<u8> {
         let mut rec = vec![0u8; s.method_size];
         put(&mut rec, 0, methods_named[*named]);
         put(&mut rec, 4, *owner);
+        // Return type: table entry 4 (a structure) for Player..ctor, entry 0 (int) for the rest;
+        // parameters start at record 0 (Player.TakeDamage takes two).
+        put(&mut rec, 8, if i == 1 { 4 } else { 0 });
         put(&mut rec, 20 + shift, 0x0600_0001 + i as u32);
         put16(&mut rec, 24 + shift, *flags);
         put16(&mut rec, 30 + shift, *params);
         methods.extend_from_slice(&rec);
+    }
+    // Parameters (name, token, type table entry): an int and a string.
+    let mut parameters = Vec::new();
+    for ty in [0u32, 1] {
+        parameters.extend_from_slice(&[0u8; 8]);
+        parameters.extend_from_slice(&ty.to_le_bytes());
     }
 
     // Offsets in a type record: a later 24.x type also has its by-reference type index.
@@ -815,6 +824,11 @@ pub fn il2cpp_metadata(s: &Il2cppSample) -> Vec<u8> {
         put16(&mut rec, 64 + older, *count);
         put16(&mut rec, 68 + older, *fields);
         put(&mut rec, 84 + older, 0x0200_0001 + i as u32);
+        // Its by-value type table entry and element type: Enemy is a structure, entry 4.
+        if i == 1 {
+            put(&mut rec, 8, 4);
+            put(&mut rec, 24, 4);
+        }
         types.extend_from_slice(&rec);
     }
 
@@ -839,11 +853,12 @@ pub fn il2cpp_metadata(s: &Il2cppSample) -> Vec<u8> {
     put(&mut generic_params, 4, param_name);
 
     // The header's sections, in its order; those not read here stay empty.
-    let parts: [(usize, &[u8]); 9] = [
+    let parts: [(usize, &[u8]); 10] = [
         (0, &literals),
         (1, &literal_data),
         (2, &strings),
         (5, &methods),
+        (10, &parameters),
         (12, &generic_params),
         (14, &containers),
         (19, &types),
@@ -1005,9 +1020,23 @@ pub fn dol_image() -> Vec<u8> {
     v
 }
 
+/// What the third generic instance of a test program takes as its type argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GenericArgument {
+    /// An array of strings.
+    #[default]
+    Array,
+    /// A generic class that is itself an instance: `Game.Player` with one `int` argument.
+    Nested,
+    /// A generic class whose own argument is that same class: an argument list that never ends.
+    Cyclic,
+}
+
 /// The shape of a test IL2CPP program ([`il2cpp_elf`]).
 #[derive(Debug, Clone)]
 pub struct Il2cppProgramSample {
+    /// What the third generic instance's type argument is.
+    pub generic_argument: GenericArgument,
     /// Also write a metadata registration with generic instances.
     pub generic: bool,
     /// Code registration with the extra generic-adjustor pointer (the later layout).
@@ -1030,6 +1059,7 @@ pub struct Il2cppProgramSample {
 impl Default for Il2cppProgramSample {
     fn default() -> Self {
         Il2cppProgramSample {
+            generic_argument: GenericArgument::Array,
             generic: true,
             adjustor: true,
             relocated: false,
@@ -1155,7 +1185,34 @@ fn il2cpp_data(s: &Il2cppProgramSample, base: u64, text: u64, data_at: u64) -> I
             w.q(argv);
             at
         };
-        let insts_at = [inst(&mut w, t_int), inst(&mut w, t_player), inst(&mut w, t_array)];
+        // The third instance's argument. A generic class record is the type definition (here a
+        // pointer to a class record naming it), the class instance and the method instance.
+        let third = match s.generic_argument {
+            GenericArgument::Array => t_array,
+            GenericArgument::Nested => {
+                let inner = inst(&mut w, t_int);
+                let class = w.q(t_player);
+                w.q(inner);
+                w.q(0);
+                w.q(0);
+                type_record(&mut w, 21, class)
+            }
+            GenericArgument::Cyclic => {
+                // argv (8) + instance (16) + class record (32) put the type record 56 bytes on.
+                let record_at = w.here() + 56;
+                let argv = w.q(record_at);
+                let at = w.here();
+                w.d(1);
+                w.d(0);
+                w.q(argv);
+                let class = w.q(t_player);
+                w.q(at);
+                w.q(0);
+                w.q(0);
+                type_record(&mut w, 21, class)
+            }
+        };
+        let insts_at = [inst(&mut w, t_int), inst(&mut w, t_player), inst(&mut w, third)];
         let insts = w.q(insts_at[0]);
         w.q(insts_at[1]);
         w.q(insts_at[2]);
@@ -1436,6 +1493,8 @@ pub fn il2cpp_macho(s: &Il2cppProgramSample, format: u16) -> Il2cppProgram {
 /// The shape of a test WebAssembly IL2CPP program ([`il2cpp_wasm`]).
 #[derive(Debug, Clone)]
 pub struct Il2cppWasmSample {
+    /// What the third generic instance's type argument is.
+    pub generic_argument: GenericArgument,
     /// Write the code and metadata registrations into the module's data. Without them only the
     /// module records and the table of pointers to them are there (some real builds fill the
     /// registrations in when they start).
@@ -1443,6 +1502,10 @@ pub struct Il2cppWasmSample {
     /// The older toolchain's table layout: the element segment starts at the imported global
     /// `tableBase`, and a function pointer is an index inside one signature's table.
     pub per_signature_tables: bool,
+    /// With `per_signature_tables`: three `dynCall_` exports (signatures `iii`, `viii` and `iiiii`)
+    /// that give each signature its part of the function table, and functions of those types there,
+    /// so the methods' slots can be placed by their signatures (metadata version 24).
+    pub signature_regions: bool,
     /// A `name` custom section naming the defined functions.
     pub names: bool,
     /// The module names, in the order of the metadata's images.
@@ -1455,8 +1518,10 @@ pub struct Il2cppWasmSample {
 impl Default for Il2cppWasmSample {
     fn default() -> Self {
         Il2cppWasmSample {
+            generic_argument: GenericArgument::Array,
             registrations: true,
             per_signature_tables: false,
+            signature_regions: false,
             names: true,
             module_names: ["mscorlib.dll", "Assembly-CSharp.dll"],
             adjustor_word: true,
@@ -1481,6 +1546,9 @@ pub struct Il2cppWasm {
     pub names: [&'static str; 4],
     /// A table index that holds an imported function.
     pub imported: u32,
+    /// With `signature_regions`: for methods 0, 1 and 3, the slot value, the table index its
+    /// signature's part of the table puts it at, and the function there.
+    pub signature_functions: [(u32, u32, u32); 3],
 }
 
 /// Little builder for a block of 4-byte-aligned words at a known memory address.
@@ -1572,17 +1640,44 @@ pub fn il2cpp_wasm(s: &Il2cppWasmSample) -> Il2cppWasm {
         let t_string = type_record(&mut w, 14, 0);
         let t_player = type_record(&mut w, 18, 2);
         let t_array = type_record(&mut w, 29, t_string);
+        // A structure (value type 0x11) naming type definition 1.
+        let t_struct = type_record(&mut w, 17, 1);
         let types = w.d(t_int);
         w.d(t_string);
         w.d(t_player);
         w.d(t_array);
+        w.d(t_struct);
         let inst = |w: &mut Words4, arg: u32| {
             let argv = w.d(arg);
             let at = w.d(1);
             w.d(argv);
             at
         };
-        let insts_at = [inst(&mut w, t_int), inst(&mut w, t_player), inst(&mut w, t_array)];
+        // The generic class record names its type definition by index here.
+        let third = match s.generic_argument {
+            GenericArgument::Array => t_array,
+            GenericArgument::Nested => {
+                let inner = inst(&mut w, t_int);
+                let class = w.d(2);
+                w.d(inner);
+                w.d(0);
+                w.d(0);
+                type_record(&mut w, 21, class)
+            }
+            GenericArgument::Cyclic => {
+                // argv (4) + instance (8) + class record (16) put the type record 28 bytes on.
+                let record_at = w.here() + 28;
+                let argv = w.d(record_at);
+                let at = w.d(1);
+                w.d(argv);
+                let class = w.d(2);
+                w.d(at);
+                w.d(0);
+                w.d(0);
+                type_record(&mut w, 21, class)
+            }
+        };
+        let insts_at = [inst(&mut w, t_int), inst(&mut w, t_player), inst(&mut w, third)];
         let insts = w.d(insts_at[0]);
         w.d(insts_at[1]);
         w.d(insts_at[2]);
@@ -1602,7 +1697,7 @@ pub fn il2cpp_wasm(s: &Il2cppWasmSample) -> Il2cppWasm {
         w.d(0);
         w.d(generic_second);
         let filler = w.d(0);
-        for (count, ptr) in [(0, 0), (3, insts), (3, table), (4, types), (3, specs), (3, filler), (3, filler), (0, 0)] {
+        for (count, ptr) in [(0, 0), (3, insts), (3, table), (5, types), (3, specs), (3, filler), (3, filler), (0, 0)] {
             w.d(count);
             w.d(ptr);
         }
@@ -1626,8 +1721,26 @@ pub fn il2cpp_wasm(s: &Il2cppWasmSample) -> Il2cppWasm {
     let function_of = [1u32, 2, 3, 4];
     let names_of = ["Enemy_Update_m1", "Player_ctor_m2", "Player_Update_gen3", "Enemy_Update_gen4"];
     let mut m = b"\0asm\x01\0\0\0".to_vec();
-    // Types: () -> (); (i32, i32, i32) -> ().
-    wasm_section(&mut m, 1, &[2, 0x60, 0, 0, 0x60, 3, 0x7f, 0x7f, 0x7f, 0]);
+    let regions = s.per_signature_tables && s.signature_regions;
+    // Types: () -> (); (i32, i32, i32) -> (); and for signature regions (i32, i32) -> i32,
+    // (i32 x4) -> i32, then the three dynCall_ functions' (index and arguments) types.
+    if regions {
+        let i32s = |n: u8| std::iter::repeat_n(0x7fu8, usize::from(n));
+        let mut types = vec![7u8, 0x60, 0, 0];
+        for (params, result) in [(3u8, false), (2, true), (4, true), (3, true), (4, false), (5, true)] {
+            types.push(0x60);
+            types.push(params);
+            types.extend(i32s(params));
+            if result {
+                types.extend_from_slice(&[1, 0x7f]);
+            } else {
+                types.push(0);
+            }
+        }
+        wasm_section(&mut m, 1, &types);
+    } else {
+        wasm_section(&mut m, 1, &[2, 0x60, 0, 0, 0x60, 3, 0x7f, 0x7f, 0x7f, 0]);
+    }
     let mut imports = vec![if s.per_signature_tables { 2 } else { 1 }];
     imports.extend_from_slice(&[3, b'e', b'n', b'v', 4, b'h', b'o', b's', b't', 0, 0]);
     if s.per_signature_tables {
@@ -1636,20 +1749,62 @@ pub fn il2cpp_wasm(s: &Il2cppWasmSample) -> Il2cppWasm {
         imports.extend_from_slice(&[3, 0x7f, 0]);
     }
     wasm_section(&mut m, 2, &imports);
-    wasm_section(&mut m, 3, &[4, 1, 1, 1, 1]);
+    if regions {
+        // Functions 1 to 3: the methods' bodies (types 2, 1, 3); 4 to 6: dynCall_iii, dynCall_viii,
+        // dynCall_iiiii (types 4, 5, 6 here, which call through types 2, 1 and 3).
+        wasm_section(&mut m, 3, &[6, 2, 1, 3, 4, 5, 6]);
+    } else {
+        wasm_section(&mut m, 3, &[4, 1, 1, 1, 1]);
+    }
     wasm_section(&mut m, 4, &[1, 0x70, 0, 16]);
     wasm_section(&mut m, 5, &[1, 0, 1]);
+    if regions {
+        let mut exports = vec![3u8];
+        for (name, function) in [("dynCall_iii", 4u8), ("dynCall_viii", 5), ("dynCall_iiiii", 6)] {
+            wasm_name(&mut exports, name);
+            exports.extend_from_slice(&[0, function]);
+        }
+        wasm_section(&mut m, 7, &exports);
+    }
     // Elements: functions 1 to 4 and then the imported function 0, from table index 1 (or from
     // tableBase for the older layout, which makes the index the same: tableBase is 0 and the list
     // starts with a function for index 0).
     let mut elem = vec![1u8, 0];
-    if s.per_signature_tables {
+    if regions {
+        // Sixteen entries: the iii part is 4..8, the viii part 8..12 and the iiiii part 12..16; the
+        // others are the imported function 0.
+        let mut table = [0u8; 16];
+        table[5] = 1;
+        table[10] = 2;
+        table[14] = 3;
+        elem.extend_from_slice(&[0x23, 0, 0x0b, 16]);
+        elem.extend_from_slice(&table);
+    } else if s.per_signature_tables {
         elem.extend_from_slice(&[0x23, 0, 0x0b, 6, 1, 1, 2, 3, 4, 0]);
     } else {
         elem.extend_from_slice(&[0x41, 1, 0x0b, 5, 1, 2, 3, 4, 0]);
     }
     wasm_section(&mut m, 9, &elem);
-    wasm_section(&mut m, 10, &[4, 2, 0, 0x0b, 2, 0, 0x0b, 2, 0, 0x0b, 2, 0, 0x0b]);
+    if regions {
+        let mut code = vec![6u8];
+        for _ in 0..3 {
+            code.extend_from_slice(&[2, 0, 0x0b]);
+        }
+        // (index & mask) + base through the call type: no locals, the arguments in order, the
+        // index, i32.const mask, i32.and, i32.const base, i32.add, call_indirect type table, end.
+        for (arguments, base, call_type) in [(2u8, 4u8, 2u8), (3, 8, 1), (4, 12, 3)] {
+            let mut body = vec![0u8];
+            for k in 1..=arguments {
+                body.extend_from_slice(&[0x20, k]);
+            }
+            body.extend_from_slice(&[0x20, 0, 0x41, 3, 0x71, 0x41, base, 0x6a, 0x11, call_type, 0, 0x0b]);
+            code.push(body.len() as u8);
+            code.extend_from_slice(&body);
+        }
+        wasm_section(&mut m, 10, &code);
+    } else {
+        wasm_section(&mut m, 10, &[4, 2, 0, 0x0b, 2, 0, 0x0b, 2, 0, 0x0b, 2, 0, 0x0b]);
+    }
     let mut data = vec![1u8, 0, 0x41];
     // i32.const MEMORY_AT as a signed LEB128 (1024 needs two bytes).
     data.extend_from_slice(&[0x80, 0x08, 0x0b]);
@@ -1669,7 +1824,9 @@ pub fn il2cpp_wasm(s: &Il2cppWasmSample) -> Il2cppWasm {
         name.extend_from_slice(&list);
         wasm_section(&mut m, 0, &name);
     }
-    Il2cppWasm { bytes: m, first, shared, generic_first, generic_second, function_of, names: names_of, imported }
+    // Methods 0, 1 and 3 hold the slot values 1, 2 and 2; each is an index inside its own part.
+    let signature_functions = [(first, 4 + first, 1), (shared, 8 + shared, 2), (shared, 12 + shared, 3)];
+    Il2cppWasm { bytes: m, first, shared, generic_first, generic_second, function_of, names: names_of, imported, signature_functions }
 }
 
 /// A `UnityWebData1.0` container holding these members (name, bytes), built the way the format

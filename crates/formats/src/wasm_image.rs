@@ -24,6 +24,10 @@ pub const MAX_MEMORY: u64 = 1 << 30;
 pub const MAX_TABLE: u64 = 16 << 20;
 /// Most types, functions and function names kept.
 const MAX_ITEMS: usize = 4 << 20;
+/// Most bytes of value types kept for all types together.
+const MAX_VALUE_TYPES: usize = 32 << 20;
+/// Most `dynCall_` exports read, and longest export name looked at.
+const MAX_DYNAMIC_CALLS: usize = 1 << 16;
 /// Longest function name kept.
 const MAX_NAME_LEN: usize = 4096;
 
@@ -47,10 +51,30 @@ pub struct WasmImage {
     pub per_signature_tables: bool,
     /// What was left out or assumed, in words.
     pub notes: Vec<String>,
+    /// The exported `dynCall_<signature>` functions of the older toolchain, by their export name:
+    /// each calls through the function table with an index folded into that signature's part of it.
+    pub dynamic_calls: HashMap<String, DynamicCall>,
     /// Type index of each function, imported first.
     function_types: Vec<u32>,
     /// (parameters, results) of each type; `None` for a type that isn't a plain function type.
     types: Vec<Option<(u32, u32)>>,
+    /// Each type's value types (parameters then results) as ranges of `value_types`.
+    type_ranges: Vec<(u32, u32, u32)>,
+    /// The value type bytes (0x7f i32, 0x7e i64, 0x7d f32, 0x7c f64) of every type, one after another.
+    value_types: Vec<u8>,
+}
+
+/// What the older toolchain's `dynCall_<signature>(index, arguments...)` does: call table entry
+/// `(index & mask) + base` through the function type `call_type`. The shape is one the toolchain
+/// always emits, and nothing else is accepted (see `dynamic_call`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicCall {
+    /// Table index of the first entry of this signature's part of the table.
+    pub base: u32,
+    /// The index is masked with this before the base is added (the part's size minus one).
+    pub mask: u32,
+    /// The type index the call goes through.
+    pub call_type: u32,
 }
 
 /// A cursor over one section's bytes.
@@ -196,6 +220,24 @@ impl WasmImage {
         self.types.get(usize::try_from(t).ok()?).copied().flatten()
     }
 
+    /// The value types of a function: (parameters, results), each byte 0x7f (i32), 0x7e (i64),
+    /// 0x7d (f32) or 0x7c (f64).
+    pub fn signature_values(&self, function: u32) -> Option<(&[u8], &[u8])> {
+        let t = *self.function_types.get(usize::try_from(function).ok()?)?;
+        self.type_values(t)
+    }
+
+    /// The value types of a type: (parameters, results).
+    pub fn type_values(&self, type_index: u32) -> Option<(&[u8], &[u8])> {
+        let (start, params, results) = *self.type_ranges.get(usize::try_from(type_index).ok()?)?;
+        if params == u32::MAX {
+            return None;
+        }
+        let (start, params, results) = (start as usize, params as usize, results as usize);
+        let all = self.value_types.get(start..start.checked_add(params)?.checked_add(results)?)?;
+        Some(all.split_at(params))
+    }
+
     /// Read a module. A module that isn't valid WebAssembly, or whose segments can't be placed, is
     /// an error saying why.
     pub fn read(data: &[u8]) -> R<Self> {
@@ -207,6 +249,7 @@ impl WasmImage {
         let mut imported_globals: Vec<(String, String)> = Vec::new();
         let mut defined_globals: Vec<Option<i64>> = Vec::new();
         let mut defined_types: Vec<u32> = Vec::new();
+        let mut dyn_exports: Vec<(String, u32)> = Vec::new();
         let mut segments = 0usize;
         let mut top = Cur { data, at: 8 };
         while top.at < data.len() {
@@ -225,9 +268,17 @@ impl WasmImage {
                             break;
                         }
                         let params = c.count(1)?;
-                        c.bytes(params)?;
+                        let start = img.value_types.len();
+                        let pbytes = c.bytes(params)?;
                         let results = c.count(1)?;
-                        c.bytes(results)?;
+                        let rbytes = c.bytes(results)?;
+                        if img.value_types.len() + params + results <= MAX_VALUE_TYPES {
+                            img.value_types.extend_from_slice(pbytes);
+                            img.value_types.extend_from_slice(rbytes);
+                            img.type_ranges.push((start as u32, params as u32, results as u32));
+                        } else {
+                            img.type_ranges.push((0, u32::MAX, 0));
+                        }
                         img.types.push(Some((params as u32, results as u32)));
                     }
                 }
@@ -264,6 +315,30 @@ impl WasmImage {
                             return Err(FormatError::TooLarge("the module defines more functions than are read".into()));
                         }
                         defined_types.push(c.u32()?);
+                    }
+                }
+                7 => {
+                    for _ in 0..c.count(3)? {
+                        let name = c.name()?;
+                        let kind = c.u8()?;
+                        let index = c.u32()?;
+                        if kind == 0 && name.starts_with("dynCall_") && dyn_exports.len() < MAX_DYNAMIC_CALLS {
+                            dyn_exports.push((name, index));
+                        }
+                    }
+                }
+                10 => {
+                    let count = c.count(1)?;
+                    let wanted: HashMap<u32, usize> = dyn_exports.iter().enumerate().map(|(k, (_, f))| (*f, k)).collect();
+                    for k in 0..count {
+                        let size = c.u32()? as usize;
+                        let body = c.bytes(size)?;
+                        let Some(function) = u32::try_from(k).ok().and_then(|k| k.checked_add(img.imported_functions)) else { continue };
+                        let Some(&which) = wanted.get(&function) else { continue };
+                        let name = &dyn_exports[which].0;
+                        if let Some(call) = dynamic_call(body, name.strip_prefix("dynCall_").unwrap_or_default()) {
+                            img.dynamic_calls.insert(name.clone(), call);
+                        }
                     }
                 }
                 6 => {
@@ -364,6 +439,69 @@ impl WasmImage {
         }
         Ok(img)
     }
+}
+
+/// A `dynCall_<signature>` function's body, when it is exactly what the older toolchain emits for
+/// it, and nothing else. The signature's first letter is the result and the rest are the
+/// arguments: `v` none, `i` an i32, `f` an f32, `d` an f64, `j` an i64. The exported function takes
+/// the table index first and then each argument as JavaScript can pass it, so a float arrives as an
+/// f64 and is demoted, and an i64 arrives as two i32 halves that are joined. The body is: no locals,
+/// each argument in order, the index, `(index & mask) + base`, a call through table 0 (and, for an
+/// `f` result, the promotion to f64; for a `j` result, the split of the i64 into the returned low
+/// half and a global set to the high half), the end. A different shape (a different order, another
+/// operation, trailing code) gives none.
+fn dynamic_call(body: &[u8], signature: &str) -> Option<DynamicCall> {
+    let mut c = Cur { data: body, at: 0 };
+    let ok = |b: bool| b.then_some(());
+    let mut letters = signature.chars();
+    let result = letters.next()?;
+    ok(matches!(result, 'v' | 'i' | 'f' | 'd' | 'j'))?;
+    // An i64 result needs one i64 local to split the value into the two halves JavaScript sees.
+    if result == 'j' {
+        ok(c.leb().ok()? == 1 && c.leb().ok()? == 1 && c.u8().ok()? == 0x7e)?;
+    } else {
+        ok(c.leb().ok()? == 0)?;
+    }
+    let mut local = 1u32;
+    for letter in letters {
+        ok(c.u8().ok()? == 0x20 && c.u32().ok()? == local)?;
+        local += 1;
+        match letter {
+            'i' | 'd' => {}
+            'f' => ok(c.u8().ok()? == 0xb6)?,
+            // lo extended, hi extended, shifted by 32, or-ed
+            'j' => {
+                ok(c.u8().ok()? == 0xad && c.u8().ok()? == 0x20 && c.u32().ok()? == local && c.u8().ok()? == 0xad)?;
+                local += 1;
+                ok(c.u8().ok()? == 0x42 && c.u8().ok()? == 0x20 && c.u8().ok()? == 0x86 && c.u8().ok()? == 0x84)?;
+            }
+            _ => return None,
+        }
+    }
+    ok(c.u8().ok()? == 0x20 && c.u32().ok()? == 0)?;
+    ok(c.u8().ok()? == 0x41)?;
+    let mask = u32::try_from(c.sleb().ok()?).ok()?;
+    ok(c.u8().ok()? == 0x71 && c.u8().ok()? == 0x41)?;
+    let base = u32::try_from(c.sleb().ok()?).ok()?;
+    ok(c.u8().ok()? == 0x6a && c.u8().ok()? == 0x11)?;
+    let call_type = c.u32().ok()?;
+    ok(c.u32().ok()? == 0)?;
+    match result {
+        'f' => ok(c.u8().ok()? == 0xbb)?,
+        // tee the i64 into the local, hand its high half to a global (the host's second return
+        // word), return its low half
+        'j' => {
+            ok(c.u8().ok()? == 0x22 && c.u32().ok()? == local)?;
+            ok(c.u8().ok()? == 0x42 && c.u8().ok()? == 0x20 && c.u8().ok()? == 0x88 && c.u8().ok()? == 0xa7 && c.u8().ok()? == 0x24)?;
+            c.u32().ok()?;
+            ok(c.u8().ok()? == 0x20 && c.u32().ok()? == local && c.u8().ok()? == 0xa7)?;
+        }
+        _ => {}
+    }
+    ok(c.u8().ok()? == 0x0b && c.at == body.len())?;
+    // The part's size is a power of two.
+    ok(mask.checked_add(1).is_some_and(u32::is_power_of_two))?;
+    Some(DynamicCall { base, mask, call_type })
 }
 
 /// The function names of a `name` section (its subsection 1), up to the first damage.

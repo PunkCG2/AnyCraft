@@ -3,15 +3,18 @@
 //! unchanged.
 //!
 //! Written from the public description of the formats: the MSF 7.00 container (superblock, block
-//! map, stream directory), the TPI stream's type records, the DBI stream's substreams and the
-//! CodeView symbol records. Entry "offsets" in the model are type indices (one per TPI record,
+//! map, stream directory), the TPI stream's type records, the IPI stream's id records (function
+//! ids, the source line of a type), the DBI stream's substreams and the CodeView symbol records.
+//! Addresses are relative virtual addresses; [`crate::dwarf_types::DwarfTypes::apply_image_base`]
+//! makes them virtual addresses. Entry "offsets" in the model are type indices (one per TPI record,
 //! simple built-in types included); typedefs, which a PDB keeps as symbols, get offsets from
 //! [`SYNTHETIC_BASE`]. Every read is bounds-checked, every count capped, and nothing recurses.
 
 use crate::FormatError;
+use crate::dwarf_locations::{LocRange, MAX_RANGES, cv_register_name, ranges_text};
 use crate::dwarf_types::{
-    Die, Dim, DwarfTypes, Encoding, Enumerator, Function, Global, Kind, Limits, Local, LocalLocation, MAX_LOCALS, MAX_MEMBERS, MAX_RETAINED, Member, RawValue,
-    UnitInfo,
+    Access, Die, Dim, DwarfTypes, Encoding, Enumerator, Extra, ExtraKind, Function, Global, Kind, Limits, Local, LocalLocation, MAX_LOCALS, MAX_MEMBERS,
+    MAX_RETAINED, Member, RawValue, SourceLoc, UnitInfo,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -54,6 +57,12 @@ pub struct PdbInfo {
     pub forward_references_unresolved: usize,
     pub typedefs_from_symbols: usize,
     pub member_pointers: usize,
+    /// Records read from the IPI (id) stream.
+    pub id_records_read: usize,
+    /// Types that got a source file and line from the IPI stream.
+    pub source_lines: usize,
+    /// Functions named by a `LF_FUNC_ID` or `LF_MFUNC_ID` record.
+    pub function_ids: usize,
 }
 
 /// The CodeView debug record a PE file holds about its PDB.
@@ -73,6 +82,13 @@ pub fn pe_pdb_reference(data: &[u8]) -> Option<PdbReference> {
     }
     let cv = file.pdb_info().ok().flatten()?;
     Some(PdbReference { path: String::from_utf8_lossy(cv.path()).into_owned(), guid: guid_text(&cv.guid()), age: cv.age() })
+}
+
+/// The image base a PE file asks to be loaded at (its optional header's `ImageBase`).
+pub fn pe_image_base(data: &[u8]) -> Option<u64> {
+    use object::Object;
+    let file = object::File::parse(data).ok()?;
+    matches!(file.format(), object::BinaryFormat::Pe).then(|| file.relative_address_base())
 }
 
 fn guid_text(g: &[u8; 16]) -> String {
@@ -360,17 +376,77 @@ fn anonymous(name: &str) -> bool {
     name.starts_with("<unnamed") || name.starts_with("<anonymous") || name.starts_with("__unnamed") || name.is_empty()
 }
 
-fn register_name(machine: u16, reg: u16) -> Option<String> {
-    let n = match machine {
-        0x8664 => match reg {
-            328..=335 => ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp"].get(usize::from(reg - 328))?.to_string(),
-            336..=343 => format!("r{}", reg - 328),
-            _ => return None,
-        },
-        0x14c => ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"].get(usize::from(reg.checked_sub(17)?))?.to_string(),
+/// The register a frame-pointer-relative location is relative to, from the procedure's
+/// `S_FRAMEPROC` encoding (1 stack pointer, 2 frame pointer, 3 the third choice).
+fn frame_register(machine: u16, code: u8) -> Option<&'static str> {
+    Some(match (machine, code) {
+        (0x8664, 1) => "rsp",
+        (0x8664, 2) => "rbp",
+        (0x8664, 3) => "r13",
+        (0x14c, 1) => "esp",
+        (0x14c, 2) => "ebp",
+        (0x14c, 3) => "ebx",
+        (0xaa64, 1) => "sp",
+        (0xaa64, 2) => "fp",
         _ => return None,
-    };
-    Some(n)
+    })
+}
+
+fn signed_text(base: &str, off: i64) -> String {
+    match off {
+        0 => format!("[{base}]"),
+        o if o > 0 => format!("[{base}+{o:#x}]"),
+        o => format!("[{base}-{:#x}]", o.unsigned_abs()),
+    }
+}
+
+fn access_of(attr: u16) -> Option<Access> {
+    match attr & 3 {
+        1 => Some(Access::Private),
+        2 => Some(Access::Protected),
+        3 => Some(Access::Public),
+        _ => None,
+    }
+}
+
+fn parse_id_record(kind: u16, body: &[u8]) -> Option<IdRec> {
+    let mut r = Rd::new(body);
+    Some(match kind {
+        0x1601 => {
+            let _scope = r.u32()?;
+            IdRec::Func { ty: r.u32()?, name: r.cstr()? }
+        }
+        0x1602 => IdRec::MFunc { class: r.u32()?, ty: r.u32()?, name: r.cstr()? },
+        0x1605 => IdRec::Str { sub: r.u32()?, text: r.cstr()? },
+        0x1604 => {
+            let n = r.u32()? as usize;
+            let mut v = Vec::new();
+            for _ in 0..n.min(256) {
+                v.push(r.u32()?);
+            }
+            IdRec::Substr(v)
+        }
+        0x1606 | 0x1607 => IdRec::UdtSrc { ty: r.u32()?, file: r.u32()?, line: r.u32()? },
+        _ => return None,
+    })
+}
+
+fn push_extra(die: &mut Die, x: Extra) {
+    if die.extras.len() >= MAX_MEMBERS {
+        die.items_capped = true;
+    } else {
+        die.extras.push(x);
+    }
+}
+
+/// One record of the IPI (id) stream.
+#[derive(Clone)]
+enum IdRec {
+    Func { ty: u32, name: String },
+    MFunc { class: u32, ty: u32, name: String },
+    Str { sub: u32, text: String },
+    Substr(Vec<u32>),
+    UdtSrc { ty: u32, file: u32, line: u32 },
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -394,6 +470,10 @@ struct Builder<'a> {
     machine: u16,
     ptr_default: u64,
     member_pointers: usize,
+    ipi: Vec<Option<IdRec>>,
+    ipi_begin: u32,
+    /// Function type index to the id records that name functions of that type.
+    ipi_funcs: HashMap<u32, Vec<u32>>,
     // symbols
     sections: Vec<u32>,
     seen: HashSet<(u16, u32, u64)>,
@@ -407,6 +487,8 @@ struct Scope {
     depth: usize,
     func: Option<usize>,
     last_local: Option<(usize, u32)>,
+    /// The procedure's frame pointer registers: (for locals, for parameters), encoded.
+    frame: (u8, u8),
 }
 
 impl<'a> Builder<'a> {
@@ -447,24 +529,10 @@ impl<'a> Builder<'a> {
             }
             None => (None, None),
         };
-        Die {
-            offset,
-            unit: 0,
-            kind,
-            name,
-            qualified_name,
-            byte_size: None,
-            alignment: None,
-            target: None,
-            declaration: false,
-            encoding: None,
-            members: Vec::new(),
-            enumerators: Vec::new(),
-            dims: Vec::new(),
-            params: Vec::new(),
-            variadic: false,
-            items_capped: false,
-        }
+        let mut d = Die::blank(offset, 0, kind);
+        d.name = name;
+        d.qualified_name = qualified_name;
+        d
     }
 
     /// `(underlying type, bit length, bit position)` when `idx` is a bit-field record.
@@ -488,7 +556,10 @@ impl<'a> Builder<'a> {
                     && b >= 0xf0
                 {
                     // A pad leaf names how many bytes it covers, itself included; 0 would never advance.
-                    let _ = r.skip(usize::from(b & 0xf).max(1));
+                    // Padding that runs past the record's end ends the list; skipping nothing would repeat forever.
+                    if r.skip(usize::from(b & 0xf).max(1)).is_none() {
+                        break;
+                    }
                     continue;
                 }
                 let Some(k) = r.u16() else { break };
@@ -526,16 +597,24 @@ impl<'a> Builder<'a> {
                 die.members.push(m);
             }
             0x1400..=0x1402 => {
-                let _attr = r.u16()?;
+                let attr = r.u16()?;
                 let ty = r.u32()?;
-                let mut location = None;
-                if k == 0x1400 {
-                    location = Some(r.numeric()?.as_u64()?);
-                } else {
+                if k != 0x1400 {
+                    // A virtual base takes no fixed offset: where its table pointer sits and the
+                    // base's index in that table say where it is.
                     let _vbptr = r.u32()?;
-                    let _vbpoff = r.numeric()?;
-                    let _vboff = r.numeric()?;
+                    let vbpoff = r.numeric()?.as_u64();
+                    let vboff = r.numeric()?.as_u64();
+                    let ty = self.tref(ty);
+                    let mut x = Extra::new(ExtraKind::VirtualBase, None, ty);
+                    x.access = access_of(attr);
+                    x.is_virtual = true;
+                    x.vbptr_offset = vbpoff;
+                    x.vbtable_index = vboff;
+                    push_extra(die, x);
+                    return Some(());
                 }
+                let location = Some(r.numeric()?.as_u64()?);
                 if die.members.len() >= MAX_MEMBERS {
                     die.items_capped = true;
                     return Some(());
@@ -556,20 +635,70 @@ impl<'a> Builder<'a> {
                 }
                 die.enumerators.push(Enumerator { name, raw });
             }
-            // Static data members, methods and nested types are not part of the layout.
-            0x150e..=0x1510 => {
-                r.skip(6)?;
-                r.cstr()?;
+            // A static data member lives outside the object.
+            0x150e => {
+                let attr = r.u16()?;
+                let ty = r.u32()?;
+                let name = r.cstr()?;
+                let ty = self.tref(ty);
+                let mut x = Extra::new(ExtraKind::StaticMember, Some(name), ty);
+                x.access = access_of(attr);
+                push_extra(die, x);
+            }
+            // Member functions: one record per name (a list of overloads) or per single function.
+            0x150f => {
+                let _count = r.u16()?;
+                let list = r.u32()?;
+                let name = r.cstr()?;
+                if let Some((0x1206, body)) = self.rec(list) {
+                    let mut lr = Rd::new(body);
+                    while lr.left() >= 8 {
+                        let (Some(attr), Some(_pad), Some(ty)) = (lr.u16(), lr.u16(), lr.u32()) else { break };
+                        let vt = if matches!((attr >> 2) & 7, 4 | 6) { lr.u32() } else { None };
+                        let x = self.method(&name, attr, ty, vt);
+                        push_extra(die, x);
+                    }
+                }
             }
             0x1511 => {
                 let attr = r.u16()?;
-                r.skip(4)?;
-                if matches!((attr >> 2) & 7, 4 | 6) {
-                    r.skip(4)?;
+                let ty = r.u32()?;
+                let vt = if matches!((attr >> 2) & 7, 4 | 6) { Some(r.u32()?) } else { None };
+                let name = r.cstr()?;
+                let x = self.method(&name, attr, ty, vt);
+                push_extra(die, x);
+            }
+            // A type declared inside the record.
+            0x1510 | 0x1512 => {
+                let attr = r.u16()?;
+                let ty = r.u32()?;
+                let name = r.cstr()?;
+                let ty = self.tref(ty);
+                let mut x = Extra::new(ExtraKind::NestedType, Some(name), ty);
+                if k == 0x1512 {
+                    x.access = access_of(attr);
                 }
+                push_extra(die, x);
+            }
+            // The pointer to the virtual function table: real storage, at the start of the
+            // object where a class that introduces virtual functions keeps it.
+            0x1409 => {
+                let _pad = r.u16()?;
+                let ty = r.u32()?;
+                if die.members.len() >= MAX_MEMBERS {
+                    die.items_capped = true;
+                    return Some(());
+                }
+                let ty = self.tref(ty);
+                die.members.push(Member { name: Some("__vfptr".into()), ty, location: Some(0), artificial: true, ..Default::default() });
+            }
+            0x140c => r.skip(10)?,
+            // Friends and member access changes: nothing to list.
+            0x140a => r.skip(6)?,
+            0x150c | 0x1513 => {
+                r.skip(6)?;
                 r.cstr()?;
             }
-            0x1409 | 0x140c => r.skip(6)?,
             0x1404 => {
                 r.skip(2)?;
                 *next = Some(r.u32()?);
@@ -577,6 +706,20 @@ impl<'a> Builder<'a> {
             _ => return None,
         }
         Some(())
+    }
+
+    /// A member function from its attribute bits (access, property, compiler-generated).
+    fn method(&mut self, name: &str, attr: u16, ty: u32, vtable_offset: Option<u32>) -> Extra {
+        let ty = self.tref(ty);
+        let prop = (attr >> 2) & 7;
+        let mut x = Extra::new(ExtraKind::Method, Some(name.to_string()), ty);
+        x.access = access_of(attr);
+        x.is_virtual = matches!(prop, 1 | 4 | 5 | 6);
+        x.pure = matches!(prop, 5 | 6);
+        x.is_static = prop == 2;
+        x.artificial = attr & 0x20 != 0;
+        x.vtable_offset = vtable_offset.map(u64::from);
+        x
     }
 
     fn record_named(&mut self, mut d: Die, idx: u32, prop: u16, unique: Option<String>) {
@@ -655,8 +798,22 @@ impl<'a> Builder<'a> {
                 let (konst, volatile) = (attr & 0x400 != 0, attr & 0x200 != 0);
                 let mut d = if matches!(mode, 2 | 3) {
                     self.member_pointers += 1;
-                    let mut d = self.new_die(off, Kind::Base, Some("member pointer".into()));
-                    d.encoding = Some(Encoding::Other);
+                    let class = r.u32()?;
+                    let repr = r.u16()?;
+                    let mut d = self.new_die(off, Kind::MemberPointer, None);
+                    d.target = self.tref(ty);
+                    d.container = self.tref(class);
+                    d.representation = Some(match repr {
+                        2 => "data member, single inheritance",
+                        3 => "data member, multiple inheritance",
+                        4 => "data member, virtual inheritance",
+                        5 => "data member, most general",
+                        6 => "member function, single inheritance",
+                        7 => "member function, multiple inheritance",
+                        8 => "member function, virtual inheritance",
+                        9 => "member function, most general",
+                        _ => "undefined",
+                    });
                     d.byte_size = Some(size);
                     d
                 } else {
@@ -727,14 +884,17 @@ impl<'a> Builder<'a> {
             }
             0x1008 | 0x1009 => {
                 let ret = r.u32()?;
+                let mut class = None;
                 if kind == 0x1009 {
-                    r.skip(8)?;
+                    class = Some(r.u32()?);
+                    r.skip(4)?;
                 }
                 r.skip(2)?;
                 let _count = r.u16()?;
                 let args = r.u32()?;
                 let mut d = self.new_die(off, Kind::Subroutine, None);
                 d.target = self.tref(ret);
+                d.container = class.and_then(|c| self.tref(c));
                 if let Some((0x1201, b)) = self.rec(args) {
                     let mut ar = Rd::new(b);
                     let n = ar.u32()? as usize;
@@ -754,8 +914,16 @@ impl<'a> Builder<'a> {
                 }
                 self.out.add_die(d);
             }
+            // The shape of a virtual function table: only its size is known.
+            0x000a => {
+                let count = u64::from(r.u16()?);
+                let mut d = self.new_die(off, Kind::Struct, Some("__vtable_shape".into()));
+                d.byte_size = Some(count.saturating_mul(self.ptr_default));
+                d.declaration = true;
+                self.out.add_die(d);
+            }
             // Helper records the entries above refer to, and records with nothing to map.
-            0x1203 | 0x1201 | 0x1205 | 0x1206 | 0x000a | 0x1500 | 0x1501 => {}
+            0x1203 | 0x1201 | 0x1205 | 0x1206 | 0x1500 | 0x1501 => {}
             _ => return Some(false),
         }
         Some(true)
@@ -798,7 +966,77 @@ impl<'a> Builder<'a> {
     }
 
     // -----------------------------------------------------------------------------------------
+    // The IPI (id) stream
+
+    /// Read the id stream: function ids, strings and the source line of each type. A stream that
+    /// is absent or not shaped like a type stream is left alone (old files have no id stream).
+    fn read_ipi(&mut self, data: &[u8], max: usize, info: &mut PdbInfo) {
+        let mut r = Rd::new(data);
+        let (Some(version), Some(header), Some(begin), Some(end), Some(bytes)) = (r.u32(), r.u32(), r.u32(), r.u32(), r.u32()) else { return };
+        if !matches!(version, 19_990_903 | 20_040_203) || begin < 0x1000 || end < begin || header < 20 {
+            return;
+        }
+        let header = header as usize;
+        let area_end = header.checked_add(bytes as usize).map_or(data.len(), |e| e.min(data.len()));
+        let Some(area) = data.get(header..area_end) else { return };
+        let expected = (end - begin) as usize;
+        let mut p = 0usize;
+        while p + 4 <= area.len() && self.ipi.len() < expected.min(max) {
+            let mut h = Rd::new(area);
+            h.p = p;
+            let (Some(len), Some(kind)) = (h.u16(), h.u16()) else { break };
+            let len = usize::from(len);
+            let Some(body) = len.checked_sub(2).and_then(|n| h.take(n)) else { break };
+            self.ipi.push(parse_id_record(kind, body));
+            p += 2 + len;
+        }
+        self.ipi_begin = begin;
+        info.id_records_read = self.ipi.len();
+        let mut lines: Vec<(u32, u32, u32)> = Vec::new();
+        for (i, rec) in self.ipi.iter().enumerate() {
+            let Some(rec) = rec else { continue };
+            match rec {
+                IdRec::UdtSrc { ty, file, line } => lines.push((*ty, *file, *line)),
+                IdRec::Func { ty, .. } | IdRec::MFunc { ty, .. } => {
+                    info.function_ids += 1;
+                    self.ipi_funcs.entry(*ty).or_default().push(begin.saturating_add(i as u32));
+                }
+                _ => {}
+            }
+        }
+        for (ty, file, line) in lines {
+            if let Some(f) = self.id_string(file)
+                && let Some(d) = self.out.die_mut(u64::from(ty))
+            {
+                d.source = Some(SourceLoc { file: f, line });
+                info.source_lines += 1;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Symbols
+
+    fn id_rec(&self, idx: u32) -> Option<&IdRec> {
+        self.ipi.get(idx.checked_sub(self.ipi_begin)? as usize)?.as_ref()
+    }
+
+    /// The text of an IPI string record, with the pieces a long string was split into.
+    fn id_string(&self, idx: u32) -> Option<String> {
+        let Some(IdRec::Str { sub, text }) = self.id_rec(idx) else { return None };
+        let mut s = String::new();
+        if *sub != 0
+            && let Some(IdRec::Substr(list)) = self.id_rec(*sub)
+        {
+            for p in list.iter().take(64) {
+                if let Some(IdRec::Str { text, .. }) = self.id_rec(*p) {
+                    s.push_str(text);
+                }
+            }
+        }
+        s.push_str(text);
+        Some(s)
+    }
 
     fn rva(&self, sec: u16, off: u32) -> Option<u64> {
         let va = *self.sections.get(usize::from(sec).checked_sub(1)?)?;
@@ -812,7 +1050,7 @@ impl<'a> Builder<'a> {
     /// Walk one symbol stream's records. `tag` identifies the module (0 for the global stream).
     fn symbols(&mut self, data: &[u8], tag: u64, global: bool) {
         let mut r = Rd::new(data);
-        let mut scope = Scope { depth: 0, func: None, last_local: None };
+        let mut scope = Scope { depth: 0, func: None, last_local: None, frame: (0, 0) };
         while r.left() >= 4 {
             let start = r.p;
             let (Some(len), Some(kind)) = (r.u16(), r.u16()) else { break };
@@ -838,7 +1076,7 @@ impl<'a> Builder<'a> {
                     if let Some(fi) = want {
                         let ty = self.tref(ty);
                         let location = self.rva(seg, off).map_or(LocalLocation::NoLocation, |address| LocalLocation::FixedAddress { address });
-                        self.push_local(fi, id, name, ty, Some(false), location);
+                        self.push_local(fi, id, name, ty, Some(false), location, None);
                     }
                     return Some(());
                 }
@@ -887,7 +1125,7 @@ impl<'a> Builder<'a> {
             }
             0x110f | 0x1110 | 0x1146 | 0x1147 => {
                 b.skip(24)?;
-                let _ty = b.u32()?;
+                let ty = b.u32()?;
                 let off = b.u32()?;
                 let seg = b.u16()?;
                 let _flags = b.u8()?;
@@ -896,13 +1134,49 @@ impl<'a> Builder<'a> {
                     if self.out.functions.len() + self.out.locals.len() >= MAX_LOCALS {
                         self.out.locals_cap_hit = true;
                     } else {
-                        let f = Function::new(id, 0, Some(name), self.rva(seg, off), kind == 0x1110 || kind == 0x1147);
+                        let mut f = Function::new(id, 0, Some(name), self.rva(seg, off), kind == 0x1110 || kind == 0x1147);
+                        if matches!(kind, 0x1146 | 0x1147) {
+                            // The type field names a function id record in the IPI stream.
+                            f.id_index = Some(ty);
+                            let rec = self.id_rec(ty).cloned();
+                            match rec {
+                                Some(IdRec::Func { ty: t, name: n }) => {
+                                    f.ty = self.tref(t);
+                                    f.name = f.name.take().filter(|x| !x.is_empty()).or(Some(n));
+                                }
+                                Some(IdRec::MFunc { ty: t, class, name: n }) => {
+                                    f.ty = self.tref(t);
+                                    f.class = self.tref(class);
+                                    f.name = f.name.take().filter(|x| !x.is_empty()).or(Some(n));
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            f.ty = self.tref(ty);
+                            // A plain procedure record: find the id record that names this function
+                            // by its type and name.
+                            let full = f.name.clone().unwrap_or_default();
+                            let hit = self.ipi_funcs.get(&ty).into_iter().flatten().find_map(|idx| match self.id_rec(*idx) {
+                                Some(IdRec::Func { name, .. }) if full == *name || full.ends_with(&format!("::{name}")) => Some((*idx, None)),
+                                Some(IdRec::MFunc { name, class, .. }) if full == *name || full.ends_with(&format!("::{name}")) => Some((*idx, Some(*class))),
+                                _ => None,
+                            });
+                            if let Some((idx, class)) = hit {
+                                f.id_index = Some(idx);
+                                f.class = class.and_then(|c| self.tref(c));
+                            }
+                        }
                         sc.func = Some(self.out.functions.len());
                         self.out.functions.push(f);
                     }
                 }
                 sc.depth += 1;
                 sc.last_local = None;
+            }
+            0x1012 => {
+                b.skip(22)?;
+                let flags = b.u32()?;
+                sc.frame = (((flags >> 14) & 3) as u8, ((flags >> 16) & 3) as u8);
             }
             0x1102..=0x1105 | 0x114d | 0x115d | 0x1155 | 0x1156 => {
                 sc.depth += 1;
@@ -922,29 +1196,81 @@ impl<'a> Builder<'a> {
                 sc.last_local = None;
                 if let Some(fi) = want {
                     let ty = self.tref(ty);
-                    if let Some(i) = self.push_local(fi, id, name, ty, Some(flags & 1 != 0), LocalLocation::NoLocation) {
+                    if let Some(i) = self.push_local(fi, id, name, ty, Some(flags & 1 != 0), LocalLocation::NoLocation, None) {
                         sc.last_local = Some((i, 0));
                     }
                 }
             }
             0x113f..=0x1145 | 0x1150 => {
                 let (i, n) = sc.last_local?;
-                let loc = match kind {
-                    0x1141 | 0x1143 => {
+                let is_param = self.out.locals.get(i).and_then(|l| l.parameter) == Some(true);
+                let fp = if is_param { sc.frame.1 } else { sc.frame.0 };
+                let fp_name = frame_register(machine, fp);
+                let fp_rel = |off: i64| signed_text(fp_name.unwrap_or("frame pointer"), off);
+                // The program-counter range every record but the full-scope one carries.
+                let range = |b: &mut Rd<'_>, this: &Self| -> Option<(u64, u64)> {
+                    let start = b.u32()?;
+                    let sec = b.u16()?;
+                    let len = b.u16()?;
+                    let a = this.rva(sec, start)?;
+                    Some((a, a + u64::from(len)))
+                };
+                let reg_name = |reg: u16| cv_register_name(machine, reg);
+                let reg_text = |reg: u16| reg_name(reg).unwrap_or_else(|| format!("reg{reg}"));
+                let (loc, text, rng) = match kind {
+                    0x1141 => {
                         let reg = b.u16()?;
-                        LocalLocation::Register { register: reg, register_name: register_name(machine, reg) }
+                        let _may = b.u16()?;
+                        (LocalLocation::Register { register: reg, register_name: reg_name(reg) }, reg_text(reg), range(b, self))
                     }
-                    0x1142 | 0x1144 => LocalLocation::FrameOffset { offset: i64::from(b.i32()?) },
+                    0x1143 => {
+                        let reg = b.u16()?;
+                        let _may = b.u16()?;
+                        let parent = b.u32()?;
+                        (
+                            LocalLocation::Register { register: reg, register_name: reg_name(reg) },
+                            format!("{} (part at +{:#x} of the variable)", reg_text(reg), parent & 0xfff),
+                            range(b, self),
+                        )
+                    }
+                    0x1142 => {
+                        let off = i64::from(b.i32()?);
+                        (LocalLocation::FrameOffset { offset: off }, fp_rel(off), range(b, self))
+                    }
+                    0x1144 => {
+                        let off = i64::from(b.i32()?);
+                        (LocalLocation::FrameOffset { offset: off }, fp_rel(off), None)
+                    }
                     0x1145 => {
                         let reg = b.u16()?;
                         let _flags = b.u16()?;
-                        let offset = i64::from(b.i32()?);
-                        LocalLocation::RegisterOffset { register: reg, offset, register_name: register_name(machine, reg) }
+                        let off = i64::from(b.i32()?);
+                        (
+                            LocalLocation::RegisterOffset { register: reg, offset: off, register_name: reg_name(reg) },
+                            signed_text(&reg_text(reg), off),
+                            range(b, self),
+                        )
                     }
-                    _ => LocalLocation::Expression,
+                    0x1140 => {
+                        let _program = b.u32()?;
+                        let parent = b.u32()?;
+                        (LocalLocation::Expression, format!("part at +{parent:#x} of a computed value"), range(b, self))
+                    }
+                    0x113f => {
+                        let _program = b.u32()?;
+                        (LocalLocation::Expression, "computed value (debug-interface program)".to_string(), range(b, self))
+                    }
+                    _ => (LocalLocation::Expression, "register-relative indirect value".to_string(), None),
                 };
                 if let Some(l) = self.out.locals.get_mut(i) {
                     l.location = if n == 0 { loc } else { LocalLocation::LocationList };
+                    if let Some((start, end)) = rng {
+                        l.ranges_total += 1;
+                        if l.ranges.len() < MAX_RANGES {
+                            l.ranges.push(LocRange { start, end, text: text.clone() });
+                        }
+                    }
+                    l.location_text = Some(if l.ranges_total > 1 { ranges_text(&l.ranges, l.ranges_total) } else { text });
                 }
                 sc.last_local = Some((i, n + 1));
             }
@@ -954,7 +1280,15 @@ impl<'a> Builder<'a> {
                 let name = b.cstr()?;
                 if let Some(fi) = want {
                     let ty = self.tref(ty);
-                    self.push_local(fi, id, name, ty, None, LocalLocation::FrameOffset { offset: i64::from(off) });
+                    self.push_local(
+                        fi,
+                        id,
+                        name,
+                        ty,
+                        None,
+                        LocalLocation::FrameOffset { offset: i64::from(off) },
+                        Some(signed_text(frame_register(machine, sc.frame.0).unwrap_or("frame pointer"), i64::from(off))),
+                    );
                 }
             }
             0x1111 => {
@@ -964,8 +1298,10 @@ impl<'a> Builder<'a> {
                 let name = b.cstr()?;
                 if let Some(fi) = want {
                     let ty = self.tref(ty);
-                    let loc = LocalLocation::RegisterOffset { register: reg, offset: i64::from(off), register_name: register_name(machine, reg) };
-                    self.push_local(fi, id, name, ty, None, loc);
+                    let rn = cv_register_name(machine, reg);
+                    let text = signed_text(&rn.clone().unwrap_or_else(|| format!("reg{reg}")), i64::from(off));
+                    let loc = LocalLocation::RegisterOffset { register: reg, offset: i64::from(off), register_name: rn };
+                    self.push_local(fi, id, name, ty, None, loc, Some(text));
                 }
             }
             0x1106 => {
@@ -974,8 +1310,10 @@ impl<'a> Builder<'a> {
                 let name = b.cstr()?;
                 if let Some(fi) = want {
                     let ty = self.tref(ty);
-                    let loc = LocalLocation::Register { register: reg, register_name: register_name(machine, reg) };
-                    self.push_local(fi, id, name, ty, None, loc);
+                    let rn = cv_register_name(machine, reg);
+                    let text = rn.clone().unwrap_or_else(|| format!("reg{reg}"));
+                    let loc = LocalLocation::Register { register: reg, register_name: rn };
+                    self.push_local(fi, id, name, ty, None, loc, Some(text));
                 }
             }
             _ => {}
@@ -983,7 +1321,17 @@ impl<'a> Builder<'a> {
         Some(())
     }
 
-    fn push_local(&mut self, func: usize, id: u64, name: String, ty: Option<u64>, parameter: Option<bool>, location: LocalLocation) -> Option<usize> {
+    #[allow(clippy::too_many_arguments)]
+    fn push_local(
+        &mut self,
+        func: usize,
+        id: u64,
+        name: String,
+        ty: Option<u64>,
+        parameter: Option<bool>,
+        location: LocalLocation,
+        text: Option<String>,
+    ) -> Option<usize> {
         if self.out.functions.len() + self.out.locals.len() >= MAX_LOCALS {
             self.out.locals_cap_hit = true;
             return None;
@@ -991,7 +1339,9 @@ impl<'a> Builder<'a> {
         if let Some(f) = self.out.functions.get_mut(func) {
             f.locals += 1;
         }
-        self.out.locals.push(Local::new(id, 0, func, Some(name), ty, parameter, location));
+        let mut l = Local::new(id, 0, func, Some(name), ty, parameter, location);
+        l.location_text = text;
+        self.out.locals.push(l);
         Some(self.out.locals.len() - 1)
     }
 
@@ -1243,6 +1593,9 @@ pub fn read(data: &[u8], limits: Limits) -> Result<DwarfTypes, FormatError> {
         machine,
         ptr_default: if matches!(machine, 0x14c | 0x1c4) { 4 } else { 8 },
         member_pointers: 0,
+        ipi: Vec::new(),
+        ipi_begin: 0,
+        ipi_funcs: HashMap::new(),
         sections,
         seen: HashSet::new(),
         typedef_seen: HashSet::new(),
@@ -1282,6 +1635,11 @@ pub fn read(data: &[u8], limits: Limits) -> Result<DwarfTypes, FormatError> {
         }
     }
     info.type_records_read = count;
+
+    // The id stream (function ids, source lines), before the symbols that name its records.
+    if let Ok(ipi) = msf.stream(4) {
+        b.read_ipi(&ipi, limits.max_dies, &mut info);
+    }
 
     // Symbols: the symbol record stream (globals, typedefs), then every module's own stream.
     if let Some(si) = dbi_info.sym_stream {
@@ -1324,7 +1682,8 @@ pub fn read(data: &[u8], limits: Limits) -> Result<DwarfTypes, FormatError> {
         v
     };
     let address_size = if matches!(machine, 0x14c | 0x1c4) { 4 } else { 8 };
-    b.out.units.push(UnitInfo { offset: 0, name: Some("PDB".into()), version: 0, address_size, type_unit: false });
+    b.out.units.push(UnitInfo::new(0, Some("PDB".into()), 0, address_size, false));
+    b.out.isa = crate::dwarf_locations::Isa::from_machine(machine);
     b.out.pdb = Some(info);
     b.out.issues.extend(issues);
     Ok(b.out)

@@ -169,7 +169,7 @@ fn module_symbols() -> Vec<u8> {
     .concat()
 }
 
-fn dbi_stream(module_bytes: usize) -> Vec<u8> {
+fn dbi_stream(module_bytes: usize, section_stream: u16) -> Vec<u8> {
     let mut module = vec![0u8; 32];
     module.extend(u16b(0));
     module.extend(u16b(6));
@@ -182,7 +182,7 @@ fn dbi_stream(module_bytes: usize) -> Vec<u8> {
     }
     let mut dbg = Vec::new();
     for i in 0..11u16 {
-        dbg.extend(u16b(if i == 5 { 4 } else { 0xffff }));
+        dbg.extend(u16b(if i == 5 { section_stream } else { 0xffff }));
     }
     let mut s = u32b(0xffff_ffff).to_vec();
     s.extend(u32b(19_990_903));
@@ -217,7 +217,225 @@ pub fn streams() -> Vec<Vec<u8>> {
     module_stream.extend(&modsyms);
     let mut section = vec![0u8; 40];
     section[12..16].copy_from_slice(&u32b(0x1000));
-    vec![Vec::new(), info, type_stream(), dbi_stream(module_stream.len()), section, global_symbols(), module_stream]
+    vec![Vec::new(), info, type_stream(), dbi_stream(module_stream.len(), 4), section, global_symbols(), module_stream]
+}
+
+// ---------------------------------------------------------------------------------------------
+// A PDB with a class that has virtual functions, a virtual base, statics, nested types and member
+// pointers, an id stream, and a function with frame-relative locals.
+
+fn leaf(kind: u16, body: &[u8]) -> Vec<u8> {
+    let mut v = u16b(kind).to_vec();
+    v.extend(body);
+    let mut pad = (4 - v.len() % 4) % 4;
+    while pad > 0 {
+        v.push(0xf0 + pad as u8);
+        pad -= 1;
+    }
+    v
+}
+
+fn named(attr: u16, ty: u32, name: &str) -> Vec<u8> {
+    [u16b(attr).to_vec(), u32b(ty).to_vec(), cstr(name)].concat()
+}
+
+/// The GUID and age the class PDB and [`pe_with_codeview`] agree on.
+pub const CLASS_GUID: [u8; 16] = [0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+pub const CLASS_AGE: u32 = 3;
+/// The image base [`pe_with_codeview`] asks for.
+pub const IMAGE_BASE: u64 = 0x1_4000_0000;
+
+fn class_type_stream() -> Vec<u8> {
+    let ptr64 = 0x0c | (8 << 13);
+    let r: Vec<Vec<u8>> = vec![
+        // 0x1000: a table shape of two entries; 0x1001: a pointer to it.
+        rec(0x000a, &[2, 0, 0x11]),
+        rec(0x1002, &[u32b(0x1000).to_vec(), u32b(ptr64).to_vec()].concat()),
+        // 0x1002: the argument list (int); 0x1003: void Cls::(int); 0x1004: its overloads.
+        rec(0x1201, &[u32b(1).to_vec(), u32b(0x74).to_vec()].concat()),
+        rec(
+            0x1009,
+            &[u32b(3).to_vec(), u32b(0x1008).to_vec(), u32b(0x1009).to_vec(), vec![0x0b, 0], u16b(1).to_vec(), u32b(0x1002).to_vec(), u32b(0).to_vec()]
+                .concat(),
+        ),
+        rec(
+            0x1206,
+            &[u16b(0x13).to_vec(), u16b(0).to_vec(), u32b(0x1003).to_vec(), u32b(8).to_vec(), u16b(3).to_vec(), u16b(0).to_vec(), u32b(0x1003).to_vec()]
+                .concat(),
+        ),
+        // 0x1005, 0x1006: struct Cls::Inner { int q; }.
+        rec(0x1203, &member(0x74, 0, "q")),
+        structure("game::Cls::Inner", 0, 0x1005, 4, None),
+        // 0x1007: the fields of Cls: vfptr, a, a static, overloaded f, static g, a nested type.
+        rec(
+            0x1203,
+            &[
+                leaf(0x1409, &[u16b(0).to_vec(), u32b(0x1001).to_vec()].concat()),
+                member(0x74, 8, "a"),
+                leaf(0x150e, &named(3, 0x74, "count")),
+                leaf(0x150f, &[u16b(2).to_vec(), u32b(0x1004).to_vec(), cstr("f")].concat()),
+                leaf(0x1511, &named(0x0b, 0x1003, "g")),
+                leaf(0x1510, &named(0, 0x1006, "Inner")),
+            ]
+            .concat(),
+        ),
+        // 0x1008: class game::Cls, 16 bytes; 0x1009: a pointer to it.
+        rec(
+            0x1504,
+            &[
+                u16b(6).to_vec(),
+                u16b(0x200).to_vec(),
+                u32b(0x1007).to_vec(),
+                u32b(0).to_vec(),
+                u32b(0).to_vec(),
+                u16b(16).to_vec(),
+                cstr("game::Cls"),
+                cstr(".?AVCls@game@@"),
+            ]
+            .concat(),
+        ),
+        rec(0x1002, &[u32b(0x1008).to_vec(), u32b(ptr64).to_vec()].concat()),
+        // 0x100a, 0x100b: struct game::Vd : virtual Cls { int v; }, 24 bytes.
+        rec(
+            0x1203,
+            &[
+                leaf(0x1402, &[u16b(3).to_vec(), u32b(0x1008).to_vec(), u32b(0x1001).to_vec(), u16b(0).to_vec(), u16b(1).to_vec()].concat()),
+                member(0x74, 8, "v"),
+            ]
+            .concat(),
+        ),
+        structure("game::Vd", 0, 0x100a, 24, None),
+        // 0x100c: int Cls::*; 0x100d: void (Cls::*)(int).
+        rec(0x1002, &[u32b(0x74).to_vec(), u32b(0x0a | (2 << 5) | (4 << 13)).to_vec(), u32b(0x1008).to_vec(), u16b(2).to_vec()].concat()),
+        rec(0x1002, &[u32b(0x1003).to_vec(), u32b(0x0a | (3 << 5) | (8 << 13)).to_vec(), u32b(0x1008).to_vec(), u16b(6).to_vec()].concat()),
+        // 0x100e, 0x100f: struct game::Holder { int Cls::*dm; void (Cls::*fm)(int); }.
+        rec(0x1203, &[member(0x100c, 0, "dm"), member(0x100d, 8, "fm")].concat()),
+        structure("game::Holder", 0, 0x100e, 16, None),
+        // 0x1010: int (int).
+        rec(0x1008, &[u32b(0x74).to_vec(), vec![0, 0], u16b(1).to_vec(), u32b(0x1002).to_vec()].concat()),
+    ];
+    let records: Vec<u8> = r.concat();
+    let mut s = u32b(20_040_203).to_vec();
+    s.extend(u32b(56));
+    s.extend(u32b(0x1000));
+    s.extend(u32b(0x1000 + r.len() as u32));
+    s.extend(u32b(records.len() as u32));
+    s.resize(56, 0);
+    s.extend(records);
+    s
+}
+
+fn class_id_stream() -> Vec<u8> {
+    let r: Vec<Vec<u8>> = vec![
+        // 0x1000: a source file name; 0x1001: Cls is declared at line 12 of it.
+        rec(0x1605, &[u32b(0).to_vec(), cstr("C:\\src\\cls.h")].concat()),
+        rec(0x1606, &[u32b(0x1008).to_vec(), u32b(0x1000).to_vec(), u32b(12).to_vec()].concat()),
+        // 0x1002: function game::compute with type 0x1010; 0x1003: member function Cls::f.
+        rec(0x1601, &[u32b(0).to_vec(), u32b(0x1010).to_vec(), cstr("game::compute")].concat()),
+        rec(0x1602, &[u32b(0x1008).to_vec(), u32b(0x1003).to_vec(), cstr("f")].concat()),
+    ];
+    let records: Vec<u8> = r.concat();
+    let mut s = u32b(20_040_203).to_vec();
+    s.extend(u32b(56));
+    s.extend(u32b(0x1000));
+    s.extend(u32b(0x1000 + r.len() as u32));
+    s.extend(u32b(records.len() as u32));
+    s.resize(56, 0);
+    s.extend(records);
+    s
+}
+
+fn class_module_symbols() -> Vec<u8> {
+    // S_GPROC32_ID: its type field is the id record 0x1002 in the id stream.
+    let mut proc_body = vec![0u8; 24];
+    proc_body.extend(u32b(0x1002));
+    proc_body.extend(u32b(0x100));
+    proc_body.extend(u16b(1));
+    proc_body.push(0);
+    proc_body.extend(cstr("game::compute"));
+    // S_FRAMEPROC: locals are relative to rbp (2), parameters to rsp (1).
+    let mut frame = vec![0u8; 22];
+    frame.extend(u32b((2 << 14) | (1 << 16)));
+    let fp_rel = |off: i32, start: u32| [off.to_le_bytes().to_vec(), u32b(start).to_vec(), u16b(1).to_vec(), u16b(0x10).to_vec()].concat();
+    let reg_rel = |reg: u16, off: i32, start: u32| {
+        [u16b(reg).to_vec(), u16b(0).to_vec(), off.to_le_bytes().to_vec(), u32b(start).to_vec(), u16b(1).to_vec(), u16b(0x10).to_vec()].concat()
+    };
+    let reg = |reg: u16, start: u32| [u16b(reg).to_vec(), u16b(0).to_vec(), u32b(start).to_vec(), u16b(1).to_vec(), u16b(0x10).to_vec()].concat();
+    [
+        rec(0x1146, &proc_body),
+        rec(0x1012, &frame),
+        local(0x74, 1, "n"),
+        rec(0x1142, &fp_rel(8, 0x100)),
+        local(0x74, 0, "acc"),
+        rec(0x1142, &fp_rel(-20, 0x100)),
+        local(0x74, 0, "t"),
+        rec(0x1145, &reg_rel(334, -8, 0x100)),
+        local(0x74, 0, "moved"),
+        rec(0x1141, &reg(330, 0x100)),
+        rec(0x1145, &reg_rel(335, 32, 0x110)),
+        rec(0x0006, &[]),
+    ]
+    .concat()
+}
+
+/// A PDB with a class with virtual functions, overloaded and static member functions, a static
+/// data member, a nested type and a virtual base, member pointers, an id stream giving a type its
+/// source line and a function its id, and a function whose locals sit at frame offsets and in
+/// registers. Its GUID and age are [`CLASS_GUID`] and [`CLASS_AGE`].
+pub fn class_pdb() -> Vec<u8> {
+    let mut info = u32b(20_000_404).to_vec();
+    info.extend(u32b(0));
+    info.extend(u32b(CLASS_AGE));
+    info.extend(CLASS_GUID);
+    let modsyms = class_module_symbols();
+    let mut module_stream = u32b(4).to_vec();
+    module_stream.extend(&modsyms);
+    let mut section = vec![0u8; 40];
+    section[12..16].copy_from_slice(&u32b(0x1000));
+    msf(&[Vec::new(), info, class_type_stream(), dbi_stream(module_stream.len(), 7), class_id_stream(), data_symbol_stream(), module_stream, section])
+}
+
+fn data_symbol_stream() -> Vec<u8> {
+    data_symbol(0x110d, 0x74, 0x20, "game::counter")
+}
+
+/// A minimal PE32+ whose debug directory holds one CodeView record (own work, from the PE format
+/// description) naming a PDB with this GUID and age, with [`IMAGE_BASE`] as its image base.
+pub fn pe_with_codeview(guid: [u8; 16], age: u32) -> Vec<u8> {
+    let mut f = vec![0u8; 0x400];
+    let put = |f: &mut Vec<u8>, at: usize, bytes: &[u8]| f[at..at + bytes.len()].copy_from_slice(bytes);
+    put(&mut f, 0, b"MZ");
+    put(&mut f, 0x3c, &0x40u32.to_le_bytes());
+    put(&mut f, 0x40, b"PE\0\0");
+    put(&mut f, 0x44, &0x8664u16.to_le_bytes());
+    put(&mut f, 0x46, &1u16.to_le_bytes());
+    put(&mut f, 0x54, &0xf0u16.to_le_bytes());
+    put(&mut f, 0x56, &0x22u16.to_le_bytes());
+    let opt = 0x58;
+    put(&mut f, opt, &0x20bu16.to_le_bytes());
+    put(&mut f, opt + 24, &IMAGE_BASE.to_le_bytes());
+    put(&mut f, opt + 32, &0x1000u32.to_le_bytes());
+    put(&mut f, opt + 36, &0x200u32.to_le_bytes());
+    put(&mut f, opt + 60, &0x2000u32.to_le_bytes());
+    put(&mut f, opt + 64, &0x200u32.to_le_bytes());
+    put(&mut f, opt + 108, &16u32.to_le_bytes());
+    put(&mut f, opt + 112 + 6 * 8, &0x1000u32.to_le_bytes());
+    put(&mut f, opt + 112 + 6 * 8 + 4, &28u32.to_le_bytes());
+    let sec = opt + 0xf0;
+    put(&mut f, sec, b".rdata\0\0");
+    put(&mut f, sec + 8, &0x100u32.to_le_bytes());
+    put(&mut f, sec + 12, &0x1000u32.to_le_bytes());
+    put(&mut f, sec + 16, &0x200u32.to_le_bytes());
+    put(&mut f, sec + 20, &0x200u32.to_le_bytes());
+    put(&mut f, sec + 36, &0x4000_0040u32.to_le_bytes());
+    let d = 0x200;
+    put(&mut f, d + 12, &2u32.to_le_bytes());
+    let rsds: Vec<u8> = [b"RSDS".to_vec(), guid.to_vec(), age.to_le_bytes().to_vec(), b"C:\\build\\game.pdb\0".to_vec()].concat();
+    put(&mut f, d + 16, &(rsds.len() as u32).to_le_bytes());
+    put(&mut f, d + 20, &0x101cu32.to_le_bytes());
+    put(&mut f, d + 24, &0x21cu32.to_le_bytes());
+    put(&mut f, 0x21c, &rsds);
+    f
 }
 
 /// Lay streams out in 512-byte blocks behind the superblock, free-block maps and a directory.

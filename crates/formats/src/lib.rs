@@ -31,6 +31,7 @@ pub mod dol;
 pub mod dos;
 pub mod dotnet;
 pub mod dotnet_bundle;
+pub mod dwarf_locations;
 pub mod dwarf_type_layout;
 pub mod dwarf_types;
 #[cfg(test)]

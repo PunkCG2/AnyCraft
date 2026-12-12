@@ -9,7 +9,7 @@ use super::native_common::{params_json, spec};
 use super::static_input::{self};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{Coverage, Limitation, ToolError};
-use craft_anything_formats::dwarf_types::{self, DebugFormat, DwarfTypes, Kind, Limits};
+use craft_anything_formats::dwarf_types::{self, Companions, DebugFormat, DwarfTypes, Kind, Limits};
 use craft_anything_formats::pdb_types::{self, PdbReference};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_dwarf_types_list",
             "Types in DWARF or PDB debug data",
-            "List the types, global variables and function-local variables named by the debug information of an ELF, Mach-O (a separate .dSYM file may be given as the path) or PE file (DWARF 2 to 5, including type units in .debug_types and DWARF 5 type units), or of a Microsoft PDB file (pass the .pdb path; the MSF 7.00 container is detected by its magic): entry offset (a type index for a PDB), kind, name, size, compile unit, and for variables the fixed address and type. Optional name filter (contains, case-insensitive) and kind filter: struct, class, union, enum, base, typedef, pointer, reference, rvalue_reference, const, volatile, restrict, atomic, array, subroutine, variable (global variables with a fixed address; for a PDB the address is the relative virtual address), local (local variables and parameters of functions: type, and the location as a frame offset, register, register offset, fixed address, location list or expression, with the function name and address; filter by function with the function parameter; never mixed into the global address lookup; not part of all), or all; the default is the named kinds struct, class, union, enum, base and typedef. Given a PE file, the result says where its PDB is (path, GUID, age from the CodeView debug directory) without opening it. Paged. Other debug formats are not read. Reading is capped (max_entries debug entries or type records) and the result says when a cap was hit or only part was read.",
+            "List the types, global variables and function-local variables named by the debug information of an ELF, Mach-O (a separate .dSYM file may be given as the path) or PE file (DWARF 2 to 5, including type units in .debug_types and DWARF 5 type units), or of a Microsoft PDB file (pass the .pdb path; the MSF 7.00 container is detected by its magic): entry offset (a type index for a PDB), kind, name, size, compile unit, and for variables the fixed address and type. Optional name filter (contains, case-insensitive) and kind filter: struct, class, union, enum, base, typedef, pointer, reference, rvalue_reference, const, volatile, restrict, atomic, array, subroutine, member_pointer, variable (global variables with a fixed address; for a PDB the address is the relative virtual address), function (functions with a body: name, address, external, local count, and for a PDB the function type, its id record and class), local (local variables and parameters of functions: type, the location as a frame offset, register, register offset, fixed address, location list or expression, a readable location_text such as [rbp-0x18], rdi or pieces with the architecture's register names, program-counter ranges for a location list, and the function name and address; filter by function with the function parameter; never mixed into the global address lookup; not part of all), or all; the default is the named kinds struct, class, union, enum, base and typedef. Given a PE file, the result says where its PDB is (path, GUID, age from the CodeView debug directory) without opening it; give the PDB's path in pdb with the PE file and it is read, refused unless its GUID and age match, and its addresses become virtual addresses with the PE's image base (or image_base, which also applies when a PDB is the path). Split DWARF: skeleton units in the main file report the .dwo name and DWO id they expect (skeleton_units); pass the .dwo or .dwp files in dwo (one path or an array) to read their units, matched by DWO id. A supplementary file (.debug_sup or .gnu_debugaltlink, DW_FORM_ref_sup/strp_sup) is read when its path is in sup. A PDB's id stream gives types their source file and line (source) and functions their ids. Paged. Other debug formats are not read. Reading is capped (max_entries debug entries or type records) and the result says when a cap was hit or only part was read.",
             "See which data structures and global variables a program with debug information defines.",
             f,
             e,
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_dwarf_type_show",
             "Show a type from DWARF or PDB debug data",
-            "Show one type recovered from DWARF or PDB debug information, chosen by exact name (`foo`, or `struct foo`, `union foo`, `enum foo`, or a C++ name with its namespaces and enclosing records such as `game::Player`), by debug-entry offset (die_offset, from native_dwarf_types_list; a type index for a PDB), or by the address of a global variable (the type of the data object that starts there, or the one that holds the address, with the offset inside it). Returns size, alignment when known, a packing hint (natural, likely_packed or unknown, from member offsets), fields with byte offsets, bit-fields with bit offset and size, enumerator values, array dimensions, the typedef/pointer/const/volatile chain and the entry offset of each child type. Source-level authority (macros, pragma pack, attributes) and whether a trailing array is a flexible array member are marked unknown. A name defined identically in several compile units is shown once with the units listed; a name with different definitions lists every candidate with its unit and offset instead (narrow with unit or die_offset). With c_declaration=true it also returns C declaration text for the type and what it holds by value, parsed back with this app's C reader and size-checked; it stores nothing: pass the text to native_c_types_define to keep it. A PDB file is read when its path is given: a forward reference resolves to the full definition by unique name or name, and typedefs come from the symbol stream.",
+            "Show one type recovered from DWARF or PDB debug information, chosen by exact name (`foo`, or `struct foo`, `union foo`, `enum foo`, or a C++ name with its namespaces and enclosing records such as `game::Player`), by debug-entry offset (die_offset, from native_dwarf_types_list; a type index for a PDB), or by the address of a global variable (the type of the data object that starts there, or the one that holds the address, with the offset inside it). Returns size, alignment when known, a packing hint (natural, likely_packed or unknown, from member offsets), fields with byte offsets, bit-fields with bit offset and size, enumerator values, array dimensions, the typedef/pointer/const/volatile chain and the entry offset of each child type. Source-level authority (macros, pragma pack, attributes) and whether a trailing array is a flexible array member are marked unknown. A name defined identically in several compile units is shown once with the units listed; a name with different definitions lists every candidate with its unit and offset instead (narrow with unit or die_offset). With c_declaration=true it also returns C declaration text for the type and what it holds by value, parsed back with this app's C reader and size-checked; it stores nothing: pass the text to native_c_types_define to keep it. A PDB file is read when its path is given (or with a PE file in pdb): a forward reference resolves to the full definition by unique name or name, and typedefs come from the symbol stream. Static data members, member functions (with access, virtual and slot offset), nested types and virtual bases are listed in other_members apart from the fields; a virtual function table pointer is a field; a pointer to a class member is a member_pointer type with its class and representation. Split DWARF (dwo) and supplementary (sup) files complete the types as for native_dwarf_types_list. In the C declaration an enum whose size is not 4 becomes an integer typedef with the enumerators as constants (EnumName_Value), and a record with no members gets a placeholder so the size matches.",
             "Look at the exact layout of a data structure from a program's debug information.",
             f,
             e,
@@ -68,7 +68,7 @@ pub struct TypesListParams {
     /// Only names containing this text (case-insensitive).
     #[serde(default)]
     pub contains: Option<String>,
-    /// struct, class, union, enum, base, typedef, pointer, reference, rvalue_reference, const, volatile, restrict, atomic, array, subroutine, variable, local or all.
+    /// struct, class, union, enum, base, typedef, pointer, reference, rvalue_reference, const, volatile, restrict, atomic, array, subroutine, member_pointer, variable, local, function or all.
     #[serde(default)]
     pub kind: Option<String>,
     /// With kind local: only locals of functions whose name contains this text (case-insensitive) or that start at this address (0x... or decimal).
@@ -76,6 +76,19 @@ pub struct TypesListParams {
     pub function: Option<String>,
     #[serde(default)]
     pub offset: usize,
+
+    /// A PDB file (absolute path) for the PE file given as the path or the active target. Its GUID and age must match the PE's CodeView record or the call is refused; the PE's image base turns the PDB's relative addresses into virtual addresses.
+    #[serde(default)]
+    pub pdb: Option<String>,
+    /// Add this image base (0x... or decimal) to a PDB's relative virtual addresses. Overrides the PE's image base when a PE is given with pdb.
+    #[serde(default)]
+    pub image_base: Option<String>,
+    /// Split DWARF: a `.dwo` or `.dwp` file (absolute path) or an array of them; each skeleton unit in the main file is matched to its split unit by DWO id.
+    #[serde(default)]
+    pub dwo: Option<PathList>,
+    /// The supplementary DWARF file (absolute path) that `DW_FORM_ref_sup` and `DW_FORM_strp_sup` (or GNU alt) references point into.
+    #[serde(default)]
+    pub sup: Option<String>,
     /// Rows per page (1..=5000, default 200).
     #[serde(default = "d_limit")]
     pub limit: usize,
@@ -109,6 +122,35 @@ pub struct TypeShowParams {
     /// Also return C declaration text for the type (nothing is stored).
     #[serde(default)]
     pub c_declaration: bool,
+
+    /// A PDB file (absolute path) for the PE file given as the path or the active target. Its GUID and age must match the PE's CodeView record or the call is refused; the PE's image base turns the PDB's relative addresses into virtual addresses.
+    #[serde(default)]
+    pub pdb: Option<String>,
+    /// Add this image base (0x... or decimal) to a PDB's relative virtual addresses. Overrides the PE's image base when a PE is given with pdb.
+    #[serde(default)]
+    pub image_base: Option<String>,
+    /// Split DWARF: a `.dwo` or `.dwp` file (absolute path) or an array of them; each skeleton unit in the main file is matched to its split unit by DWO id.
+    #[serde(default)]
+    pub dwo: Option<PathList>,
+    /// The supplementary DWARF file (absolute path) that `DW_FORM_ref_sup` and `DW_FORM_strp_sup` (or GNU alt) references point into.
+    #[serde(default)]
+    pub sup: Option<String>,
+}
+
+/// One path or several.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PathList {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// The companion parameters of a call.
+struct CompanionParams<'a> {
+    pdb: Option<&'a str>,
+    image_base: Option<&'a str>,
+    dwo: Option<&'a PathList>,
+    sup: Option<&'a str>,
 }
 
 fn check_entries(max_file: u64, n: usize) -> Result<(), ToolError> {
@@ -121,22 +163,79 @@ fn check_entries(max_file: u64, n: usize) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn read_types(
-    ctx: &mut Ctx<'_>,
-    path: Option<&str>,
-    max_file: u64,
-    max_entries: usize,
-    locals: bool,
-) -> Result<(static_input::Input, DwarfTypes, Option<PdbReference>), ToolError> {
+/// What was read, and what came with it.
+struct Loaded {
+    input: static_input::Input,
+    types: DwarfTypes,
+    /// The PDB a PE file names, when no PDB was given (it was not opened).
+    reference: Option<PdbReference>,
+    /// The PDB given for a PE file, which matched its CodeView record.
+    matched_pdb: Option<(String, PdbReference)>,
+}
+
+const MAX_COMPANIONS: usize = 4096;
+
+fn read_types(ctx: &mut Ctx<'_>, path: Option<&str>, max_file: u64, max_entries: usize, locals: bool, c: &CompanionParams<'_>) -> Result<Loaded, ToolError> {
     let input = static_input::load(ctx, path, max_file)?;
     let limits = Limits { max_dies: max_entries, locals };
-    if pdb_types::is_pdb(&input.bytes) {
-        let t = pdb_types::read(&input.bytes, limits).map_err(|e| refuse(e, "a PDB (MSF 7.00) file"))?;
-        return Ok((input, t, None));
+    let image_base = c.image_base.map(parse_address).transpose()?;
+    let dwo: Vec<&str> = match c.dwo {
+        None => Vec::new(),
+        Some(PathList::One(p)) => vec![p.as_str()],
+        Some(PathList::Many(v)) => v.iter().map(String::as_str).collect(),
+    };
+    if dwo.len() > MAX_COMPANIONS {
+        return Err(ToolError::invalid(format!("dwo takes at most {MAX_COMPANIONS} files")));
     }
-    let t = dwarf_types::read(&input.bytes, limits).map_err(|e| refuse(e, "an ELF, Mach-O or PE file with DWARF, or a PDB file"))?;
+    if let Some(pdb_path) = c.pdb {
+        if !dwo.is_empty() || c.sup.is_some() {
+            return Err(ToolError::invalid("pdb cannot be combined with dwo or sup"));
+        }
+        let Some(reference) = pdb_types::pe_pdb_reference(&input.bytes) else {
+            return Err(ToolError::invalid("pdb is for a PE file with a CodeView debug record (an RSDS entry naming its PDB); this input has none")
+                .with_remediation("Give the PDB itself as path to read it, or pass the PE file here."));
+        };
+        let pdb_input = static_input::load_path(pdb_path, max_file)?;
+        if !pdb_types::is_pdb(&pdb_input.bytes) {
+            return Err(ToolError::invalid(format!("{pdb_path} is not a PDB (MSF 7.00) file")));
+        }
+        let mut t = pdb_types::read(&pdb_input.bytes, limits).map_err(|e| refuse(e, "a PDB (MSF 7.00) file"))?;
+        let (guid, age) = t.pdb.as_ref().map_or((None, None), |p| (p.guid.clone(), p.age));
+        if guid.as_deref() != Some(reference.guid.as_str()) || age != Some(reference.age) {
+            return Err(ToolError::invalid(format!(
+                "the PDB does not belong to this PE file: the PE names GUID {} age {}, the PDB has GUID {} age {}",
+                reference.guid,
+                reference.age,
+                guid.as_deref().unwrap_or("unknown"),
+                age.map_or("unknown".to_string(), |a| a.to_string())
+            ))
+            .with_remediation("Use the PDB the linker wrote for this exact build (see pdb_reference from native_dwarf_types_list on the PE file)."));
+        }
+        if let Some(base) = image_base.or_else(|| pdb_types::pe_image_base(&input.bytes)) {
+            t.apply_image_base(base);
+        }
+        return Ok(Loaded { input, types: t, reference: None, matched_pdb: Some((pdb_input.path.display().to_string(), reference)) });
+    }
+    if pdb_types::is_pdb(&input.bytes) {
+        let mut t = pdb_types::read(&input.bytes, limits).map_err(|e| refuse(e, "a PDB (MSF 7.00) file"))?;
+        if let Some(base) = image_base {
+            t.apply_image_base(base);
+        }
+        return Ok(Loaded { input, types: t, reference: None, matched_pdb: None });
+    }
+    if image_base.is_some() {
+        return Err(ToolError::invalid("image_base applies to PDB addresses; this file is read as DWARF, whose addresses are already virtual"));
+    }
+    let mut split_inputs = Vec::new();
+    for d in &dwo {
+        split_inputs.push(static_input::load_path(d, max_file)?);
+    }
+    let sup_input = c.sup.map(|p| static_input::load_path(p, max_file)).transpose()?;
+    let slices: Vec<&[u8]> = split_inputs.iter().map(|i| &i.bytes[..]).collect();
+    let companions = Companions { split: &slices, sup: sup_input.as_ref().map(|i| &i.bytes[..]) };
+    let t = dwarf_types::read_with(&input.bytes, limits, &companions).map_err(|e| refuse(e, "an ELF, Mach-O or PE file with DWARF, or a PDB file"))?;
     let reference = pdb_types::pe_pdb_reference(&input.bytes);
-    Ok((input, t, reference))
+    Ok(Loaded { input, types: t, reference, matched_pdb: None })
 }
 
 /// Limitations every result carries, plus what the read hit.
@@ -145,7 +244,10 @@ fn base_limits(t: &DwarfTypes, max_entries: usize, locals: bool, reference: Opti
     let mut lims = vec![if pdb {
         Limitation::new(
             "pdb_only",
-            "Types come from the PDB's type stream and symbol streams. A PDB records what the compiler laid out, so source-level authority (macros, pragma pack, attributes) is unknown. Member functions, static data members, nested types and virtual function table pointers are not listed as members; member pointers are shown as opaque values; global variable addresses are relative virtual addresses (add the image base).",
+            match t.image_base {
+                Some(b) => format!("Types come from the PDB's type stream and symbol streams. A PDB records what the compiler laid out, so source-level authority (macros, pragma pack, attributes) is unknown. Member functions, static data members, nested types and virtual bases are listed apart from the fields (other_members) because they take no storage at an offset; a virtual function table pointer is a field at offset 0 (the PDB does not record its offset: that is where a class that introduces virtual functions keeps it). Addresses are virtual addresses: the PDB's relative virtual addresses plus the image base {b:#x}."),
+                None => "Types come from the PDB's type stream and symbol streams. A PDB records what the compiler laid out, so source-level authority (macros, pragma pack, attributes) is unknown. Member functions, static data members, nested types and virtual bases are listed apart from the fields (other_members) because they take no storage at an offset; a virtual function table pointer is a field at offset 0 (the PDB does not record its offset: that is where a class that introduces virtual functions keeps it). Global variable, function and range addresses are relative virtual addresses: pass image_base, or the PE file with pdb, to get virtual addresses.".to_string(),
+            },
         )
     } else {
         Limitation::new(
@@ -163,7 +265,58 @@ fn base_limits(t: &DwarfTypes, max_entries: usize, locals: bool, reference: Opti
     if locals {
         lims.push(Limitation::new(
             "locals_not_evaluated",
-            "Locations are classified, not evaluated: a frame offset is relative to the function's frame base or frame pointer, a register offset to the register's value, and a location list or expression depends on the program counter. Locals the compiler optimised away have no location.",
+            "Locations are described, not evaluated: location_text is a static reading of the DWARF expression or PDB range (register names are the target architecture's; [cfa-0x18] is relative to the call frame address, which needs the call frame information; a frame-pointer-relative PDB location names the register the procedure's frame record encodes), and a location list or expression depends on the program counter. Locals the compiler optimised away have no location.",
+        ));
+    }
+    if t.skeleton_units > t.split_units_loaded {
+        partial = true;
+        lims.push(Limitation::new(
+            "split_units_missing",
+            format!(
+                "{} skeleton unit(s) name split files (.dwo) whose units were not read{}; their types, variables and functions are missing. Pass the .dwo or .dwp files in dwo; see skeleton_units for the names and DWO ids.",
+                t.skeleton_units - t.split_units_loaded,
+                if t.split_units_loaded > 0 { " (the given files hold the rest)" } else { "" }
+            ),
+        ));
+    }
+    if t.split_files_unmatched > 0 {
+        lims.push(Limitation::new(
+            "split_files_unmatched",
+            format!("{} given .dwo file(s) matched no skeleton unit by DWO id and were not read.", t.split_files_unmatched),
+        ));
+    }
+    if t.split_units_loaded > 0 {
+        lims.push(Limitation::new(
+            "split_units",
+            format!(
+                "{} split unit(s) were read from the given .dwo or .dwp files; their entries have offsets from {:#x}. Type units inside a .dwp are not read.",
+                t.split_units_loaded,
+                dwarf_types::SPLIT_BASE
+            ),
+        ));
+    }
+    if let Some(name) = &t.sup_name {
+        if t.sup_loaded {
+            lims.push(Limitation::new(
+                "sup_file",
+                format!("The supplementary file ({name}) was read; its entries have offsets from {:#x}.", dwarf_types::SUP_BASE),
+            ));
+        } else {
+            partial = true;
+            lims.push(Limitation::new(
+                "sup_file_missing",
+                format!(
+                    "This file refers to a supplementary file ({name}); references into it stay unresolved{}. Pass its path in sup.",
+                    if t.sup_references > 0 { format!(" ({} so far)", t.sup_references) } else { String::new() }
+                ),
+            ));
+        }
+    }
+    if t.sup_loaded && t.sup_references > 0 {
+        partial = true;
+        lims.push(Limitation::new(
+            "sup_references_unresolved",
+            format!("{} references into the supplementary file named no entry in it (the wrong file?).", t.sup_references),
         ));
     }
     if t.type_units > 0 {
@@ -276,6 +429,7 @@ fn type_row(t: &DwarfTypes, i: usize) -> Value {
         "members": d.members.len(),
         "enumerators": d.enumerators.len(),
         "unit": unit_name(t, d.unit),
+        "source": d.source,
     })
 }
 
@@ -295,6 +449,34 @@ fn var_row(t: &DwarfTypes, i: usize) -> Value {
     })
 }
 
+/// The skeleton units of the main file: the split file each expects.
+fn skeleton_rows(t: &DwarfTypes) -> Vec<Value> {
+    t.units
+        .iter()
+        .filter(|u| u.dwo_id.is_some() || u.dwo_name.is_some())
+        .take(500)
+        .map(|u| json!({"unit_offset": format!("{:#x}", u.offset), "name": u.name, "dwo_name": u.dwo_name, "dwo_id": u.dwo_id, "split_loaded": u.split_loaded}))
+        .collect()
+}
+
+fn function_row(t: &DwarfTypes, i: usize) -> Value {
+    let Some(f) = t.functions.get(i) else { return Value::Null };
+    json!({
+        "die_offset": format!("{:#x}", f.offset),
+        "kind": "function",
+        "name": f.name,
+        "linkage_name": f.linkage_name,
+        "address": f.low_pc.map(|a| format!("{a:#x}")),
+        "external": f.external,
+        "locals": f.locals,
+        "type": f.ty.map(|o| format!("{o:#x}")),
+        "text": f.ty.map(|o| t.spell(Some(o))),
+        "id": f.id_index.map(|o| format!("{o:#x}")),
+        "class": f.class.map(|o| format!("{o:#x}")),
+        "unit": unit_name(t, f.unit),
+    })
+}
+
 fn local_row(t: &DwarfTypes, i: usize) -> Value {
     let Some(l) = t.locals.get(i) else { return Value::Null };
     let f = t.functions.get(l.function);
@@ -309,6 +491,8 @@ fn local_row(t: &DwarfTypes, i: usize) -> Value {
         "text": t.spell(l.ty),
         "size": t.size_of(l.ty),
         "location": l.location,
+        "location_text": l.location_text,
+        "location_ranges": l.ranges,
         "unit": unit_name(t, l.unit),
     })
 }
@@ -329,21 +513,22 @@ fn native_dwarf_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         return Err(ToolError::invalid("limit must be 1..=5000"));
     }
     let kind = p.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()).map(str::to_ascii_lowercase);
-    if p.function.is_some() && kind.as_deref() != Some("local") {
-        return Err(ToolError::invalid("function applies only with kind local"));
+    if p.function.is_some() && !matches!(kind.as_deref(), Some("local" | "function")) {
+        return Err(ToolError::invalid("function applies only with kind local or function"));
     }
-    let want_locals = kind.as_deref() == Some("local");
+    let want_locals = matches!(kind.as_deref(), Some("local" | "function"));
     let (want_types, want_vars, wanted): (bool, bool, Option<Kind>) = match kind.as_deref() {
         None => (true, false, None),
         Some("all") => (true, true, None),
         Some("variable") => (false, true, None),
-        Some("local") => (false, false, None),
+        Some("local" | "function") => (false, false, None),
         Some(k) => match Kind::parse(k) {
             Some(k) => (true, false, Some(k)),
             None => return Err(ToolError::invalid(format!("kind {k:?} is not one of the listed kinds"))),
         },
     };
-    let (input, t, reference) = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries, want_locals)?;
+    let cp = CompanionParams { pdb: p.pdb.as_deref(), image_base: p.image_base.as_deref(), dwo: p.dwo.as_ref(), sup: p.sup.as_deref() };
+    let Loaded { input, types: t, reference, matched_pdb } = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries, want_locals, &cp)?;
     let needle = p.contains.as_deref().map(str::to_lowercase);
     let hit = |name: &Option<String>| needle.as_ref().is_none_or(|n| name.as_deref().is_some_and(|s| s.to_lowercase().contains(n.as_str())));
     let default_kinds = [Kind::Struct, Kind::Class, Kind::Union, Kind::Enum, Kind::Base, Kind::Typedef];
@@ -360,7 +545,23 @@ fn native_dwarf_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             }
         }
     }
-    if want_locals {
+    if kind.as_deref() == Some("function") {
+        let (fname, faddr) = match p.function.as_deref() {
+            Some(f) => function_filter(f)?,
+            None => (None, None),
+        };
+        for (i, f) in t.functions.iter().enumerate() {
+            let fn_ok = match (&fname, faddr) {
+                (Some(n), _) => f.name.as_deref().is_some_and(|s| s.to_lowercase().contains(n.as_str())),
+                (None, Some(a)) => f.low_pc == Some(a),
+                (None, None) => true,
+            };
+            if fn_ok && hit(&f.name) {
+                items.push((3, i));
+            }
+        }
+    }
+    if kind.as_deref() == Some("local") {
         let (fname, faddr) = match p.function.as_deref() {
             Some(f) => function_filter(f)?,
             None => (None, None),
@@ -391,6 +592,7 @@ fn native_dwarf_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         .map(|(v, i)| match *v {
             1 => var_row(&t, *i),
             2 => local_row(&t, *i),
+            3 => function_row(&t, *i),
             _ => type_row(&t, *i),
         })
         .collect();
@@ -417,6 +619,8 @@ fn native_dwarf_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         "path": input.path, "format": if pdb { "pdb" } else { "dwarf" }, "has_dwarf": t.has_debug_info() && !pdb, "sections_found": t.sections_found, "compile_units": t.total_units,
         "type_units": t.type_units, "types_read": t.dies.len(), "variables_read": t.globals.len(), "functions_read": t.functions.len(), "locals_read": t.locals.len(),
         "entries_read": t.dies_read, "matching": items.len(), "entries": rows, "pdb": t.pdb, "pdb_reference": reference,
+        "pdb_matched": matched_pdb.as_ref().map(|(path, r)| json!({"path": path, "guid": r.guid, "age": r.age})), "image_base": t.image_base.map(|b| format!("{b:#x}")),
+        "skeleton_units": skeleton_rows(&t), "split_units_loaded": t.split_units_loaded, "supplementary_file": t.sup_name, "supplementary_loaded": t.sup_loaded,
     });
     finish(ctx, "native_dwarf_types_list", &input, params_json(&p), result, summary, partial(cov, partial_read), lims)
 }
@@ -449,7 +653,8 @@ fn native_dwarf_type_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     };
     let die_offset = p.die_offset.as_deref().map(parse_address).transpose()?;
     let address = p.address.as_deref().map(parse_address).transpose()?;
-    let (input, t, reference) = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries, false)?;
+    let cp = CompanionParams { pdb: p.pdb.as_deref(), image_base: p.image_base.as_deref(), dwo: p.dwo.as_ref(), sup: p.sup.as_deref() };
+    let Loaded { input, types: t, reference, matched_pdb } = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries, false, &cp)?;
     let (mut lims, partial_read) = base_limits(&t, p.max_entries, false, reference.as_ref());
     let mut cov_partial = partial_read;
 
@@ -549,7 +754,8 @@ fn native_dwarf_type_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     }
 
     let pdb = t.format == DebugFormat::Pdb;
-    let mut result = json!({"path": input.path, "format": if pdb { "pdb" } else { "dwarf" }, "has_dwarf": t.has_debug_info() && !pdb, "found": shown.is_some(), "pdb_reference": reference});
+    let mut result = json!({"path": input.path, "format": if pdb { "pdb" } else { "dwarf" }, "has_dwarf": t.has_debug_info() && !pdb, "found": shown.is_some(), "pdb_reference": reference,
+        "pdb_matched": matched_pdb.as_ref().map(|(path, r)| json!({"path": path, "guid": r.guid, "age": r.age})), "image_base": t.image_base.map(|b| format!("{b:#x}"))});
     if let (Some(off), Some(obj)) = (shown, result.as_object_mut())
         && let Some(l) = t.layout(off)
     {
@@ -614,6 +820,8 @@ fn native_dwarf_type_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
 mod tests {
     use super::super::native_common::test_support::{call, call_err, engine_with};
     use craft_anything_testkit::elf_static::{self as tk, Sec, Spec};
+    use craft_anything_testkit::pdb_static::{CLASS_AGE, CLASS_GUID, IMAGE_BASE, class_pdb, pe_with_codeview};
+    use craft_anything_testkit::temp_file;
     use serde_json::json;
 
     /// `int` and `struct pt { int x; int y; }`, assembled by hand (own work) as DWARF 4.
@@ -692,49 +900,9 @@ mod tests {
         assert!(all["result"]["entries"].as_array().unwrap().iter().all(|r| r["kind"] != "local"));
     }
 
-    /// A minimal PE32+ whose debug directory holds one CodeView record (own work, from the PE
-    /// format description): GUID 00112233-4455-6677-8899-aabbccddeeff, age 3.
-    fn pe_with_codeview() -> Vec<u8> {
-        let mut f = vec![0u8; 0x400];
-        let put = |f: &mut Vec<u8>, at: usize, bytes: &[u8]| f[at..at + bytes.len()].copy_from_slice(bytes);
-        put(&mut f, 0, b"MZ");
-        put(&mut f, 0x3c, &0x40u32.to_le_bytes());
-        put(&mut f, 0x40, b"PE\0\0");
-        put(&mut f, 0x44, &0x8664u16.to_le_bytes());
-        put(&mut f, 0x46, &1u16.to_le_bytes());
-        put(&mut f, 0x54, &0xf0u16.to_le_bytes());
-        put(&mut f, 0x56, &0x22u16.to_le_bytes());
-        let opt = 0x58;
-        put(&mut f, opt, &0x20bu16.to_le_bytes());
-        put(&mut f, opt + 24, &0x1_4000_0000u64.to_le_bytes());
-        put(&mut f, opt + 32, &0x1000u32.to_le_bytes());
-        put(&mut f, opt + 36, &0x200u32.to_le_bytes());
-        put(&mut f, opt + 60, &0x2000u32.to_le_bytes());
-        put(&mut f, opt + 64, &0x200u32.to_le_bytes());
-        put(&mut f, opt + 108, &16u32.to_le_bytes());
-        put(&mut f, opt + 112 + 6 * 8, &0x1000u32.to_le_bytes());
-        put(&mut f, opt + 112 + 6 * 8 + 4, &28u32.to_le_bytes());
-        let sec = opt + 0xf0;
-        put(&mut f, sec, b".rdata\0\0");
-        put(&mut f, sec + 8, &0x100u32.to_le_bytes());
-        put(&mut f, sec + 12, &0x1000u32.to_le_bytes());
-        put(&mut f, sec + 16, &0x200u32.to_le_bytes());
-        put(&mut f, sec + 20, &0x200u32.to_le_bytes());
-        put(&mut f, sec + 36, &0x4000_0040u32.to_le_bytes());
-        // The debug directory entry, then the CodeView record it points at.
-        let d = 0x200;
-        put(&mut f, d + 12, &2u32.to_le_bytes());
-        let rsds: Vec<u8> = [b"RSDS".to_vec(), (0u8..16).map(|b| b * 0x11).collect(), 3u32.to_le_bytes().to_vec(), b"C:\\build\\game.pdb\0".to_vec()].concat();
-        put(&mut f, d + 16, &(rsds.len() as u32).to_le_bytes());
-        put(&mut f, d + 20, &0x101cu32.to_le_bytes());
-        put(&mut f, d + 24, &0x21cu32.to_le_bytes());
-        put(&mut f, 0x21c, &rsds);
-        f
-    }
-
     #[test]
     fn a_pe_file_says_where_its_pdb_is_without_opening_it() {
-        let e = engine_with("game.exe", &pe_with_codeview());
+        let e = engine_with("game.exe", &pe_with_codeview(CLASS_GUID, CLASS_AGE));
         let l = call(&e, "native_dwarf_types_list", json!({}));
         let r = &l["result"]["pdb_reference"];
         assert_eq!(r["age"], 3);
@@ -742,5 +910,99 @@ mod tests {
         assert!(r["guid"].as_str().unwrap().starts_with("33221100-5544-7766-8899-aabbccddeeff"));
         assert_eq!(l["result"]["has_dwarf"], false);
         assert!(l["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "pdb_not_opened"));
+    }
+
+    #[test]
+    fn a_pe_file_with_its_pdb_reads_virtual_addresses_and_refuses_a_pdb_from_another_build() {
+        let pdb = temp_file("class_game.pdb", &class_pdb());
+        let pdb = pdb.to_string_lossy().into_owned();
+        let e = engine_with("game.exe", &pe_with_codeview(CLASS_GUID, CLASS_AGE));
+        // The PDB alone gives relative addresses; with the PE they become virtual ones.
+        let rel = call(&e, "native_dwarf_type_show", json!({"path": pdb, "address": "0x1020"}));
+        assert_eq!(rel["result"]["found"], true);
+        let va_addr = format!("{:#x}", IMAGE_BASE + 0x1020);
+        let va = call(&e, "native_dwarf_type_show", json!({"pdb": pdb, "address": va_addr}));
+        assert_eq!(va["result"]["found"], true);
+        assert_eq!(va["result"]["variables"][0]["name"], "game::counter");
+        assert_eq!(va["result"]["image_base"], format!("{IMAGE_BASE:#x}"));
+        assert!(va["result"]["pdb_matched"]["path"].as_str().unwrap().ends_with("class_game.pdb"));
+        assert!(!va["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "pdb_not_opened"));
+        // The relative address no longer answers once the base is applied.
+        let miss = call(&e, "native_dwarf_type_show", json!({"pdb": pdb, "address": "0x1020"}));
+        assert_eq!(miss["result"]["found"], false);
+        // An explicit image base works on the PDB alone.
+        let by_hand = call(&e, "native_dwarf_type_show", json!({"path": pdb, "image_base": "0x400000", "address": "0x401020"}));
+        assert_eq!(by_hand["result"]["found"], true);
+        // Functions and locals carry the same base and a readable location.
+        let loc = call(&e, "native_dwarf_types_list", json!({"pdb": pdb, "kind": "local", "function": "compute"}));
+        let rows = loc["result"]["entries"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["name"] == "acc" && r["location_text"] == "[rbp-0x14]"));
+        let moved = rows.iter().find(|r| r["name"] == "moved").unwrap();
+        assert!(moved["location_ranges"].as_array().unwrap().len() == 2);
+        let funcs = call(&e, "native_dwarf_types_list", json!({"pdb": pdb, "kind": "function"}));
+        let f = &funcs["result"]["entries"][0];
+        assert_eq!(f["text"], "int (int)");
+        assert!(f["id"].is_string());
+        assert!(u64::from_str_radix(f["address"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap() > IMAGE_BASE);
+
+        // A PDB of another build, or a file that is not a PE, is refused with the reason.
+        let other = engine_with("other.exe", &pe_with_codeview([7; 16], CLASS_AGE));
+        let err = call_err(&other, "native_dwarf_types_list", json!({"pdb": pdb}));
+        assert!(err.message.contains("does not belong"), "{}", err.message);
+        let aged = engine_with("aged.exe", &pe_with_codeview(CLASS_GUID, CLASS_AGE + 1));
+        assert!(call_err(&aged, "native_dwarf_types_list", json!({"pdb": pdb})).message.contains("does not belong"));
+        assert!(call_err(&e, "native_dwarf_types_list", json!({"path": pdb, "pdb": pdb})).message.contains("CodeView"));
+        assert!(call_err(&e, "native_dwarf_types_list", json!({"pdb": "relative.pdb"})).message.contains("absolute"));
+    }
+
+    /// A skeleton unit (DWARF 4, GNU split layout) that names `t.dwo`, and the `.dwo` that holds
+    /// `struct pt { }` of 8 bytes, with the same id (own work, assembled by hand).
+    fn split_pair() -> (Vec<u8>, Vec<u8>) {
+        let id = 0x0102_0304_0506_0708u64.to_le_bytes();
+        let unit = |abbrev: Vec<u8>, body: Vec<u8>, abbrev_sec: &str, info_sec: &str| {
+            let mut info = Vec::new();
+            let mut rest = vec![4, 0, 0, 0, 0, 0, 8];
+            rest.extend(body);
+            info.extend_from_slice(&(rest.len() as u32).to_le_bytes());
+            info.extend(rest);
+            let mut spec = Spec::new(3, 62);
+            spec.add(Sec::new(abbrev_sec, tk::SHT_PROGBITS, abbrev).not_alloc());
+            spec.add(Sec::new(info_sec, tk::SHT_PROGBITS, info).not_alloc());
+            tk::build(&spec)
+        };
+        // Skeleton: DW_TAG_compile_unit, no children, DW_AT_name, GNU_dwo_name, GNU_dwo_id.
+        let skel_abbrev = vec![1, 0x11, 0, 0x03, 0x08, 0xb0, 0x42, 0x08, 0xb1, 0x42, 0x07, 0, 0, 0];
+        let mut skel = vec![1, b't', 0];
+        skel.extend_from_slice(b"t.dwo\0");
+        skel.extend_from_slice(&id);
+        // Split unit: compile unit with GNU_dwo_id holding struct pt.
+        let dwo_abbrev = vec![1, 0x11, 1, 0xb1, 0x42, 0x07, 0, 0, 2, 0x13, 0, 0x03, 0x08, 0x0b, 0x0b, 0, 0, 0];
+        let mut dwo = vec![1];
+        dwo.extend_from_slice(&id);
+        dwo.extend_from_slice(&[2, b'p', b't', 0, 8, 0]);
+        (unit(skel_abbrev, skel, ".debug_abbrev", ".debug_info"), unit(dwo_abbrev, dwo, ".debug_abbrev.dwo", ".debug_info.dwo"))
+    }
+
+    #[test]
+    fn split_files_complete_a_skeleton_and_the_result_says_what_is_missing_without_them() {
+        let (main, dwo) = split_pair();
+        let dwo_path = temp_file("t_split.dwo", &dwo).to_string_lossy().into_owned();
+        let e = engine_with("t_main.elf", &main);
+        let alone = call(&e, "native_dwarf_types_list", json!({"kind": "struct"}));
+        assert_eq!(alone["result"]["matching"], 0);
+        assert_eq!(alone["result"]["skeleton_units"][0]["dwo_name"], "t.dwo");
+        assert!(alone["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "split_units_missing"));
+        assert_eq!(alone["coverage"]["status"], "partial");
+        for dwo_param in [json!(dwo_path), json!([dwo_path])] {
+            let with = call(&e, "native_dwarf_types_list", json!({"kind": "struct", "dwo": dwo_param}));
+            assert_eq!(with["result"]["matching"], 1);
+            assert_eq!(with["result"]["skeleton_units"][0]["split_loaded"], true);
+            assert!(!with["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "split_units_missing"));
+        }
+        let shown = call(&e, "native_dwarf_type_show", json!({"name": "pt", "dwo": dwo_path}));
+        assert_eq!(shown["result"]["type"]["size"], 8);
+        // An image base means nothing for DWARF; a missing split file is an error, not a silent skip.
+        assert!(call_err(&e, "native_dwarf_types_list", json!({"image_base": "0x1000"})).message.contains("PDB"));
+        assert!(call_err(&e, "native_dwarf_types_list", json!({"dwo": "/no/such/file.dwo"})).message.len() > 5);
     }
 }

@@ -9,13 +9,20 @@
 //! reported. Type units (`.debug_types` in DWARF 4, `DW_UT_type` units in DWARF 5) are read and a
 //! `DW_FORM_ref_sig8` reference is resolved by signature once every unit has been read; entries in
 //! `.debug_types` are given offsets from [`TYPES_BASE`] so they cannot collide with `.debug_info`
-//! ones. Supplementary files are not followed. Function-local variables and parameters are kept
-//! only when [`Limits::locals`] asks, in [`DwarfTypes::locals`], apart from the globals.
+//! ones. Split DWARF is followed when the caller gives the `.dwo` or `.dwp` files
+//! ([`Companions::split`]): a skeleton unit in the main file names its split file and DWO id, and
+//! the matching unit is read with offsets from [`SPLIT_BASE`]. A supplementary file
+//! ([`Companions::sup`]) answers `DW_FORM_ref_sup` and `DW_FORM_strp_sup` references, with offsets
+//! from [`SUP_BASE`]. Static data members, member functions, nested types and virtual bases of a
+//! record are kept apart from its layout fields in [`Die::extras`]. Function-local variables and
+//! parameters are kept only when [`Limits::locals`] asks, in [`DwarfTypes::locals`], apart from the
+//! globals, each with a readable location ([`crate::dwarf_locations`]).
 //! The same model also holds what [`crate::pdb_types`] reads from a PDB file.
 
+use crate::dwarf_locations::{Cx, FrameBase, Isa, LocRange, MAX_RANGES, describe_expression, dwarf_register_name, ranges_text};
 use crate::dwarf_units::section;
 use crate::{FormatError, hex_addr};
-use object::Object;
+use object::{Object, ObjectSection};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -55,10 +62,12 @@ pub enum Kind {
     Atomic,
     Array,
     Subroutine,
+    /// A pointer to a member of a class (`int C::*`, `void (C::*)()`).
+    MemberPointer,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 15] = [
+    pub const ALL: [Kind; 16] = [
         Kind::Struct,
         Kind::Class,
         Kind::Union,
@@ -74,6 +83,7 @@ impl Kind {
         Kind::Atomic,
         Kind::Array,
         Kind::Subroutine,
+        Kind::MemberPointer,
     ];
 
     /// The snake-case name used in results and filters.
@@ -94,6 +104,7 @@ impl Kind {
             Kind::Atomic => "atomic",
             Kind::Array => "array",
             Kind::Subroutine => "subroutine",
+            Kind::MemberPointer => "member_pointer",
         }
     }
 
@@ -169,6 +180,84 @@ pub struct Member {
     pub base_class: bool,
 }
 
+/// How a member is accessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    Public,
+    Protected,
+    Private,
+}
+
+/// What a non-layout entry of a record is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtraKind {
+    /// A static data member: it lives outside the object.
+    StaticMember,
+    /// A member function (one entry per overload).
+    Method,
+    /// A type declared inside the record.
+    NestedType,
+    /// A virtual base class: its subobject is placed through the virtual base table.
+    VirtualBase,
+}
+
+/// A record entry that takes no storage in the object by itself (see [`ExtraKind`]); the
+/// layout fields are in [`Die::members`].
+#[derive(Debug, Clone)]
+pub struct Extra {
+    pub kind: ExtraKind,
+    pub name: Option<String>,
+    pub linkage_name: Option<String>,
+    /// A static member's type; a method's function type (PDB); a nested type's entry; a virtual
+    /// base's class.
+    pub ty: Option<u64>,
+    /// A method's return type when it has no function type entry (DWARF).
+    pub ret: Option<u64>,
+    /// A method's parameter types when it has no function type entry (DWARF), `this` included.
+    pub params: Vec<Option<u64>>,
+    pub access: Option<Access>,
+    pub is_virtual: bool,
+    pub pure: bool,
+    pub is_static: bool,
+    pub artificial: bool,
+    /// For a method that introduces a virtual function: its slot's byte offset in the table.
+    pub vtable_offset: Option<u64>,
+    /// For a virtual base: where the base's table pointer sits in the object.
+    pub vbptr_offset: Option<u64>,
+    /// For a virtual base: its index in the virtual base table.
+    pub vbtable_index: Option<u64>,
+}
+
+impl Extra {
+    pub fn new(kind: ExtraKind, name: Option<String>, ty: Option<u64>) -> Extra {
+        Extra {
+            kind,
+            name,
+            linkage_name: None,
+            ty,
+            ret: None,
+            params: Vec::new(),
+            access: None,
+            is_virtual: false,
+            pure: false,
+            is_static: false,
+            artificial: false,
+            vtable_offset: None,
+            vbptr_offset: None,
+            vbtable_index: None,
+        }
+    }
+}
+
+/// Where a type was declared (a PDB's IPI stream, `LF_UDT_SRC_LINE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceLoc {
+    pub file: String,
+    pub line: u32,
+}
+
 /// One array dimension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Dim {
@@ -202,6 +291,40 @@ pub struct Die {
     pub variadic: bool,
     /// More members, enumerators or parameters than [`MAX_MEMBERS`] were present.
     pub items_capped: bool,
+    /// Static members, methods, nested types and virtual bases of a record.
+    pub extras: Vec<Extra>,
+    /// The class a member pointer or member function type belongs to.
+    pub container: Option<u64>,
+    /// A PDB member pointer's representation (single, multiple or virtual inheritance...).
+    pub representation: Option<&'static str>,
+    pub source: Option<SourceLoc>,
+}
+
+impl Die {
+    pub fn blank(offset: u64, unit: usize, kind: Kind) -> Die {
+        Die {
+            offset,
+            unit,
+            kind,
+            name: None,
+            qualified_name: None,
+            byte_size: None,
+            alignment: None,
+            target: None,
+            declaration: false,
+            encoding: None,
+            members: Vec::new(),
+            enumerators: Vec::new(),
+            dims: Vec::new(),
+            params: Vec::new(),
+            variadic: false,
+            items_capped: false,
+            extras: Vec::new(),
+            container: None,
+            representation: None,
+            source: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +348,23 @@ pub struct UnitInfo {
     /// A type unit (its types are found by signature).
     #[serde(default)]
     pub type_unit: bool,
+    /// A skeleton unit: its entries are in a separate `.dwo` or `.dwp` file, named here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dwo_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dwo_id: Option<String>,
+    /// The split unit this skeleton names was found in a file the caller gave.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_loaded: bool,
+    /// The unit is from a given `.dwo` / `.dwp` file or the supplementary file, not the main one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<&'static str>,
+}
+
+impl UnitInfo {
+    pub fn new(offset: u64, name: Option<String>, version: u16, address_size: u8, type_unit: bool) -> UnitInfo {
+        UnitInfo { offset, name, version, address_size, type_unit, dwo_name: None, dwo_id: None, split_loaded: false, from: None }
+    }
 }
 
 /// Where a local variable or parameter lives.
@@ -270,6 +410,14 @@ pub struct Function {
     /// Locals and parameters kept for it.
     pub locals: usize,
     origin: Option<u64>,
+    /// The function's type: a PDB procedure or member function type.
+    pub ty: Option<u64>,
+    /// The PDB IPI record (`LF_FUNC_ID`, `LF_MFUNC_ID`) that names it.
+    pub id_index: Option<u32>,
+    /// For a member function, its class (`LF_MFUNC_ID`).
+    pub class: Option<u64>,
+    /// `DW_AT_frame_base`, for describing frame offsets.
+    pub frame_base: Option<crate::dwarf_locations::FrameBase>,
 }
 
 /// A local variable or parameter.
@@ -285,17 +433,23 @@ pub struct Local {
     pub parameter: Option<bool>,
     pub location: LocalLocation,
     origin: Option<u64>,
+    /// The location as readable text (`[rbp-0x18]`, `rdi`, a list of ranges).
+    pub location_text: Option<String>,
+    /// The program-counter ranges of a location list (capped).
+    pub ranges: Vec<crate::dwarf_locations::LocRange>,
+    /// More ranges than were kept.
+    pub ranges_total: usize,
 }
 
 impl Function {
     pub fn new(offset: u64, unit: usize, name: Option<String>, low_pc: Option<u64>, external: bool) -> Function {
-        Function { offset, unit, name, linkage_name: None, low_pc, external, locals: 0, origin: None }
+        Function { offset, unit, name, linkage_name: None, low_pc, external, locals: 0, origin: None, ty: None, id_index: None, class: None, frame_base: None }
     }
 }
 
 impl Local {
     pub fn new(offset: u64, unit: usize, function: usize, name: Option<String>, ty: Option<u64>, parameter: Option<bool>, location: LocalLocation) -> Local {
-        Local { offset, unit, function, name, ty, parameter, location, origin: None }
+        Local { offset, unit, function, name, ty, parameter, location, origin: None, location_text: None, ranges: Vec::new(), ranges_total: 0 }
     }
 }
 
@@ -356,6 +510,21 @@ pub struct DwarfTypes {
     pub unresolved_signatures: usize,
     /// Reading stopped at [`MAX_LOCALS`] functions and locals.
     pub locals_cap_hit: bool,
+    /// The instruction set, for register names.
+    pub isa: crate::dwarf_locations::Isa,
+    /// Skeleton units found, and how many of their split units were loaded from given files.
+    pub skeleton_units: usize,
+    pub split_units_loaded: usize,
+    /// Given split files that matched no skeleton unit.
+    pub split_files_unmatched: usize,
+    /// A supplementary file was given and its units were read.
+    pub sup_loaded: bool,
+    /// The file name `.debug_sup` or `.gnu_debugaltlink` gives the supplementary file.
+    pub sup_name: Option<String>,
+    /// References into a supplementary file that no entry answered (no file, or not in it).
+    pub sup_references: usize,
+    /// For a PDB read with an image base: the base added to every address.
+    pub image_base: Option<u64>,
     pub issues: Vec<String>,
     by_offset: HashMap<u64, usize>,
 }
@@ -377,6 +546,36 @@ impl DwarfTypes {
     /// An empty set of entries for the PDB reader to fill.
     pub(crate) fn new_pdb() -> DwarfTypes {
         DwarfTypes { format: DebugFormat::Pdb, little_endian: true, total_units: 1, ..Default::default() }
+    }
+
+    /// Mutable access to the entry at `offset`.
+    pub(crate) fn die_mut(&mut self, offset: u64) -> Option<&mut Die> {
+        let i = *self.by_offset.get(&offset)?;
+        self.dies.get_mut(i)
+    }
+
+    /// Turn the relative virtual addresses a PDB holds into virtual addresses by adding the
+    /// image base: globals, function starts, static locals and location ranges.
+    pub fn apply_image_base(&mut self, base: u64) {
+        for g in &mut self.globals {
+            g.address = g.address.wrapping_add(base);
+        }
+        for f in &mut self.functions {
+            f.low_pc = f.low_pc.map(|a| a.wrapping_add(base));
+        }
+        for l in &mut self.locals {
+            if let LocalLocation::FixedAddress { address } = &mut l.location {
+                *address = address.wrapping_add(base);
+            }
+            for r in &mut l.ranges {
+                r.start = r.start.wrapping_add(base);
+                r.end = r.end.wrapping_add(base);
+            }
+            if matches!(l.location, LocalLocation::LocationList) && !l.ranges.is_empty() {
+                l.location_text = Some(crate::dwarf_locations::ranges_text(&l.ranges, l.ranges_total));
+            }
+        }
+        self.image_base = Some(base);
     }
 
     /// Add a type entry (used by the PDB reader).
@@ -437,6 +636,8 @@ struct Frame {
     func: Option<usize>,
     /// Enclosing namespaces and records, `a::b`, for the entries below this one.
     scope: Option<String>,
+    /// A method declaration inside a record: (index into `dies`, index into its `extras`).
+    method: Option<(usize, usize)>,
 }
 
 fn scoped(scope: Option<&str>, name: &str) -> String {
@@ -476,12 +677,20 @@ fn sig_key(sig: u64) -> u64 {
     SIG_BASE | (sig & (SIG_BASE - 1))
 }
 
+/// What a reference needs to become an offset: the unit's start and the section's base.
+#[derive(Clone, Copy)]
+struct Refs {
+    unit: u64,
+    section: u64,
+}
+
 /// A reference attribute as an offset (see [`TYPES_BASE`]); a type signature becomes a
 /// placeholder resolved after every unit has been read.
-fn reference(base: u64, e: &gimli::DebuggingInformationEntry<R<'_>>, at: gimli::DwAt) -> Option<u64> {
+fn reference(rf: Refs, e: &gimli::DebuggingInformationEntry<R<'_>>, at: gimli::DwAt) -> Option<u64> {
     match e.attr_value(at)? {
-        gimli::AttributeValue::UnitRef(o) => base.checked_add(o.0 as u64),
-        gimli::AttributeValue::DebugInfoRef(o) => Some(o.0 as u64),
+        gimli::AttributeValue::UnitRef(o) => rf.unit.checked_add(o.0 as u64),
+        gimli::AttributeValue::DebugInfoRef(o) => rf.section.checked_add(o.0 as u64),
+        gimli::AttributeValue::DebugInfoRefSup(o) => SUP_BASE.checked_add(o.0 as u64),
         gimli::AttributeValue::DebugTypesRef(sig) => Some(sig_key(sig.0)),
         _ => None,
     }
@@ -593,6 +802,7 @@ fn kind_of(tag: gimli::DwTag) -> Option<Kind> {
         gimli::DW_TAG_atomic_type => Kind::Atomic,
         gimli::DW_TAG_array_type => Kind::Array,
         gimli::DW_TAG_subroutine_type => Kind::Subroutine,
+        gimli::DW_TAG_ptr_to_member_type => Kind::MemberPointer,
         _ => return None,
     })
 }
@@ -610,27 +820,144 @@ struct PendingGlobal {
     spec: Option<u64>,
 }
 
+/// Files that complete the main one: split-DWARF files and the supplementary file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Companions<'a> {
+    /// `.dwo` files and `.dwp` packages; each skeleton unit is matched to its split unit by
+    /// the DWO id.
+    pub split: &'a [&'a [u8]],
+    /// The supplementary object file (`DW_FORM_ref_sup`, `DW_FORM_strp_sup`, `.debug_sup`).
+    pub sup: Option<&'a [u8]>,
+}
+
+/// Where the entries being read came from: the offset added to every entry offset, and a label.
+#[derive(Clone, Copy)]
+struct Src {
+    base: u64,
+}
+
+/// Offsets of entries in the supplementary file start here.
+pub const SUP_BASE: u64 = 1 << 41;
+/// Offsets of entries in split files start here, one `1 << 32` slot per split unit.
+pub const SPLIT_BASE: u64 = 1 << 42;
+const MAX_SPLIT_UNITS: u64 = 1 << 22;
+
+/// The sections of one split file, loaded from the `.dwo` names.
+enum SplitSections<'d> {
+    Dwo(gimli::DwarfSections<Cow<'d, [u8]>>),
+    Package(gimli::DwarfPackageSections<Cow<'d, [u8]>>),
+}
+
+fn load_split<'d>(file: &object::File<'d>, issues: &mut Vec<String>) -> Result<SplitSections<'d>, gimli::Error> {
+    let get = |name: Option<&str>, issues: &mut Vec<String>| name.map_or(Cow::Borrowed(&[][..]), |n| section(file, n, issues));
+    if file.section_by_name(".debug_cu_index").is_some() || file.section_by_name(".debug_tu_index").is_some() {
+        gimli::DwarfPackageSections::load(|id| Ok::<_, gimli::Error>(get(id.dwo_name().or(Some(id.name())), issues))).map(SplitSections::Package)
+    } else {
+        gimli::DwarfSections::load(|id| Ok::<_, gimli::Error>(get(id.dwo_name(), issues))).map(SplitSections::Dwo)
+    }
+}
+
+/// Text of the name `.debug_sup` or `.gnu_debugaltlink` gives the supplementary file.
+fn sup_file_name(file: &object::File<'_>) -> Option<String> {
+    if let Some(s) = file.section_by_name(".debug_sup").and_then(|s| s.data().ok()) {
+        // version u16, is_supplementary u8, then the NUL-terminated file name.
+        let rest = s.get(3..)?;
+        let n = rest.iter().position(|b| *b == 0)?;
+        return Some(String::from_utf8_lossy(rest.get(..n)?).into_owned()).filter(|n| !n.is_empty());
+    }
+    let s = file.section_by_name(".gnu_debugaltlink").and_then(|s| s.data().ok())?;
+    let n = s.iter().position(|b| *b == 0)?;
+    Some(String::from_utf8_lossy(s.get(..n)?).into_owned())
+}
+
 /// Read type entries and fixed-address variables from an ELF, Mach-O (including a `.dSYM`
 /// file) or PE file's DWARF sections.
 pub fn read(data: &[u8], limits: Limits) -> Result<DwarfTypes, FormatError> {
+    read_with(data, limits, &Companions::default())
+}
+
+/// [`read`], also following skeleton units into the given split files and references into the
+/// given supplementary file.
+pub fn read_with(data: &[u8], limits: Limits, companions: &Companions<'_>) -> Result<DwarfTypes, FormatError> {
     let file = object::File::parse(data).map_err(|e| FormatError::Malformed(format!("not a readable object file: {e}")))?;
-    let mut out =
-        DwarfTypes { little_endian: file.is_little_endian(), relocatable_object: file.kind() == object::ObjectKind::Relocatable, ..Default::default() };
+    let mut out = DwarfTypes {
+        little_endian: file.is_little_endian(),
+        relocatable_object: file.kind() == object::ObjectKind::Relocatable,
+        isa: crate::dwarf_locations::Isa::from_object(file.architecture()),
+        ..Default::default()
+    };
     let endian = if out.little_endian { gimli::RunTimeEndian::Little } else { gimli::RunTimeEndian::Big };
     let mut issues = Vec::new();
     let loaded: Result<gimli::DwarfSections<Cow<'_, [u8]>>, gimli::Error> =
         gimli::DwarfSections::load(|id| Ok::<_, gimli::Error>(section(&file, id.name(), &mut issues)));
     let loaded = loaded.map_err(|e| FormatError::Malformed(format!("debug sections: {e}")))?;
-    out.issues.append(&mut issues);
     for n in [".debug_info", ".debug_types", ".debug_abbrev", ".debug_str", ".debug_line_str", ".debug_str_offsets", ".debug_addr"] {
         if file.section_by_name(n).or_else(|| file.section_by_name(&format!("__{}", n.trim_start_matches('.')))).is_some() {
             out.sections_found.push(n.to_string());
         }
     }
-    let dwarf = loaded.borrow(|s| gimli::EndianSlice::new(s, endian));
+    out.sup_name = sup_file_name(&file);
+    // The supplementary file.
+    let sup_file = companions
+        .sup
+        .map(object::File::parse)
+        .transpose()
+        .map_err(|e| FormatError::Malformed(format!("the supplementary file is not a readable object file: {e}")))?;
+    let sup_sections: Option<gimli::DwarfSections<Cow<'_, [u8]>>> = match &sup_file {
+        Some(f) => gimli::DwarfSections::load(|id| Ok::<_, gimli::Error>(section(f, id.name(), &mut issues))).ok(),
+        None => None,
+    };
+    // The split files, loaded before the main Dwarf is borrowed so they can borrow from it.
+    let mut split_loaded: Vec<SplitSections<'_>> = Vec::new();
+    let split_objects: Vec<Result<object::File<'_>, String>> = companions.split.iter().map(|d| object::File::parse(*d).map_err(|e| e.to_string())).collect();
+    for (i, f) in split_objects.iter().enumerate() {
+        match f {
+            Ok(f) => match load_split(f, &mut issues) {
+                Ok(s) => split_loaded.push(s),
+                Err(e) => issues.push(format!("split file {} could not be loaded ({e})", i + 1)),
+            },
+            Err(e) => issues.push(format!("split file {} is not a readable object file ({e})", i + 1)),
+        }
+    }
+    out.issues.append(&mut issues);
+    let sup_given = sup_sections.is_some();
+    let dwarf = match &sup_sections {
+        Some(sup) => loaded.borrow_with_sup(Some(sup), |s| gimli::EndianSlice::new(s, endian)),
+        None => loaded.borrow(|s| gimli::EndianSlice::new(s, endian)),
+    };
+    let mut dwo_dwarfs: Vec<gimli::Dwarf<R<'_>>> = Vec::new();
+    let mut packages: Vec<gimli::DwarfPackage<R<'_>>> = Vec::new();
+    for s in &split_loaded {
+        match s {
+            SplitSections::Dwo(sec) => {
+                let mut d = sec.borrow(|x| gimli::EndianSlice::new(x, endian));
+                d.make_dwo(&dwarf);
+                dwo_dwarfs.push(d);
+            }
+            SplitSections::Package(sec) => match sec.borrow(|x| gimli::EndianSlice::new(x, endian), gimli::EndianSlice::new(&[], endian)) {
+                Ok(p) => packages.push(p),
+                Err(e) => out.issues.push(format!("a .dwp package index could not be read ({e})")),
+            },
+        }
+    }
+    // DWO id to (file, unit header) for every unit of the given `.dwo` files.
+    let mut dwo_index: HashMap<u64, (usize, gimli::UnitHeader<R<'_>>)> = HashMap::new();
+    for (fi, d) in dwo_dwarfs.iter().enumerate() {
+        let mut hs = d.units();
+        while let Ok(Some(h)) = hs.next() {
+            if let Ok(u) = d.unit(h)
+                && let Some(id) = u.dwo_id
+            {
+                dwo_index.entry(id.0).or_insert((fi, h));
+            }
+        }
+    }
+    let mut dwo_used: Vec<bool> = vec![false; dwo_dwarfs.len()];
     let mut decls: HashMap<u64, VarDecl> = HashMap::new();
     let mut pending: Vec<PendingGlobal> = Vec::new();
     let mut sigs = Sigs::default();
+    let main_src = Src { base: 0 };
+    let mut split_count = 0u64;
     let mut headers = dwarf.units();
     let mut type_headers = dwarf.type_units();
     for types_section in [false, true] {
@@ -660,11 +987,123 @@ pub fn read(data: &[u8], limits: Limits) -> Result<DwarfTypes, FormatError> {
             if type_unit {
                 out.type_units += 1;
             }
-            out.units.push(UnitInfo { offset: 0, name: None, version: unit.header.version(), address_size: unit.header.address_size(), type_unit });
-            read_unit(&dwarf, &unit, unit_index, &limits, &mut out, &mut decls, &mut pending, &mut sigs);
+            out.units.push(UnitInfo::new(0, None, unit.header.version(), unit.header.address_size(), type_unit));
+            read_unit(&dwarf, &unit, unit_index, &limits, &mut out, &mut decls, &mut pending, &mut sigs, main_src);
+            let skeleton = !type_unit && (matches!(unit.header.type_(), gimli::UnitType::Skeleton(_)) || unit.dwo_id.is_some());
+            if !skeleton {
+                continue;
+            }
+            out.skeleton_units += 1;
+            let dwo_name = unit.dwo_name().ok().flatten().and_then(|v| dwarf.attr_string(&unit, v).ok()).map(|s| clip(s.to_string_lossy().into_owned()));
+            let id = unit.dwo_id;
+            if let Some(u) = out.units.get_mut(unit_index) {
+                u.dwo_name = dwo_name;
+                u.dwo_id = id.map(|i| format!("{:#018x}", i.0));
+            }
+            let Some(id) = id else { continue };
+            // The split unit, from a `.dwo` file or from a package.
+            let mut handled = false;
+            if let Some((fi, h)) = dwo_index.get(&id.0).cloned()
+                && let Some(d) = dwo_dwarfs.get(fi)
+                && let Ok(mut su) = d.unit(h)
+            {
+                {
+                    su.copy_relocated_attributes(&unit);
+                    handled = true;
+                    split_count += 1;
+                    if split_count < MAX_SPLIT_UNITS {
+                        let src = Src { base: SPLIT_BASE + (split_count << 32) };
+                        let si = out.units.len();
+                        out.units.push(UnitInfo::new(0, None, su.header.version(), su.header.address_size(), false));
+                        if let Some(u) = out.units.get_mut(si) {
+                            u.from = Some("dwo");
+                        }
+                        read_unit(d, &su, si, &limits, &mut out, &mut decls, &mut pending, &mut sigs, src);
+                        out.total_units += 1;
+                        if let Some(u) = out.units.get_mut(unit_index) {
+                            u.split_loaded = true;
+                        }
+                        out.split_units_loaded += 1;
+                        if let Some(x) = dwo_used.get_mut(fi)
+                            && !*x
+                        {
+                            {
+                                *x = true;
+                                // Type units of the same file (`.debug_types.dwo`).
+                                let mut ths = d.type_units();
+                                while let Ok(Some(th)) = ths.next() {
+                                    if out.die_cap_hit || out.retention_cap_hit {
+                                        break;
+                                    }
+                                    split_count += 1;
+                                    let Ok(mut tu) = d.unit(th) else { continue };
+                                    tu.copy_relocated_attributes(&unit);
+                                    let src = Src { base: SPLIT_BASE + (split_count.min(MAX_SPLIT_UNITS) << 32) };
+                                    let ti = out.units.len();
+                                    out.units.push(UnitInfo::new(0, None, tu.header.version(), tu.header.address_size(), true));
+                                    if let Some(u) = out.units.get_mut(ti) {
+                                        u.from = Some("dwo");
+                                    }
+                                    out.type_units += 1;
+                                    out.total_units += 1;
+                                    read_unit(d, &tu, ti, &limits, &mut out, &mut decls, &mut pending, &mut sigs, src);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let from_package = if handled { None } else { packages.iter().find_map(|p| p.find_cu(id, &dwarf).ok().flatten()) };
+            if let Some(d) = from_package {
+                let mut hs = d.units();
+                while let Ok(Some(h)) = hs.next() {
+                    let Ok(mut su) = d.unit(h) else { continue };
+                    su.copy_relocated_attributes(&unit);
+                    split_count += 1;
+                    if split_count >= MAX_SPLIT_UNITS {
+                        break;
+                    }
+                    let src = Src { base: SPLIT_BASE + (split_count << 32) };
+                    let si = out.units.len();
+                    out.units.push(UnitInfo::new(0, None, su.header.version(), su.header.address_size(), false));
+                    if let Some(u) = out.units.get_mut(si) {
+                        u.from = Some("dwo");
+                    }
+                    read_unit(&d, &su, si, &limits, &mut out, &mut decls, &mut pending, &mut sigs, src);
+                    out.total_units += 1;
+                    handled = true;
+                }
+                if handled {
+                    if let Some(u) = out.units.get_mut(unit_index) {
+                        u.split_loaded = true;
+                    }
+                    out.split_units_loaded += 1;
+                }
+            }
+        }
+    }
+    // Given `.dwo` files no skeleton unit asked for.
+    out.split_files_unmatched = dwo_used.iter().filter(|u| !**u).count();
+    // The supplementary file's own units (the types and strings the main file shares).
+    if sup_given && let Some(sd) = dwarf.sup() {
+        out.sup_loaded = true;
+        let mut hs = sd.units();
+        while let Ok(Some(h)) = hs.next() {
+            if out.die_cap_hit || out.retention_cap_hit {
+                break;
+            }
+            let Ok(su) = sd.unit(h) else { continue };
+            let si = out.units.len();
+            out.units.push(UnitInfo::new(0, None, su.header.version(), su.header.address_size(), false));
+            if let Some(u) = out.units.get_mut(si) {
+                u.from = Some("sup");
+            }
+            out.total_units += 1;
+            read_unit(sd, &su, si, &limits, &mut out, &mut decls, &mut pending, &mut sigs, Src { base: SUP_BASE });
         }
     }
     resolve_signatures(&mut out, &sigs, &mut pending);
+    out.sup_references = count_missing_sup(&out, &pending);
     if limits.locals {
         resolve_origins(&mut out);
     }
@@ -680,6 +1119,17 @@ pub fn read(data: &[u8], limits: Limits) -> Result<DwarfTypes, FormatError> {
     Ok(out)
 }
 
+/// References into the supplementary file that no entry answers.
+fn count_missing_sup(out: &DwarfTypes, pending: &[PendingGlobal]) -> usize {
+    let missing = |o: &Option<u64>| o.is_some_and(|v| (SUP_BASE..SPLIT_BASE).contains(&v) && out.die(v).is_none());
+    let mut n = 0usize;
+    for d in &out.dies {
+        n += usize::from(missing(&d.target)) + d.params.iter().filter(|p| missing(p)).count() + d.members.iter().filter(|m| missing(&m.ty)).count();
+    }
+    n += out.globals.iter().filter(|g| missing(&g.ty)).count() + pending.iter().filter(|p| missing(&p.global.ty)).count();
+    n + out.locals.iter().filter(|l| missing(&l.ty)).count()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_unit(
     dwarf: &gimli::Dwarf<R<'_>>,
@@ -690,8 +1140,9 @@ fn read_unit(
     decls: &mut HashMap<u64, VarDecl>,
     pending: &mut Vec<PendingGlobal>,
     sigs: &mut Sigs,
+    src: Src,
 ) {
-    let section_base = if unit.header.section() == gimli::SectionId::DebugTypes { TYPES_BASE } else { 0 };
+    let section_base = src.base + if unit.header.section() == gimli::SectionId::DebugTypes { TYPES_BASE } else { 0 };
     let mut cursor = unit.entries();
     let mut stack: Vec<Frame> = Vec::new();
     let mut deep_noted = false;
@@ -719,6 +1170,7 @@ fn read_unit(
         }
         let global_offset = section_base.saturating_add(entry.offset().to_unit_section_offset(&unit.header).0 as u64);
         let base = *base.get_or_insert_with(|| global_offset.saturating_sub(entry.offset().0 as u64));
+        let rf = Refs { unit: base, section: src.base };
         let depth = usize::try_from(entry.depth()).unwrap_or(usize::MAX);
         if depth > MAX_DEPTH {
             out.too_deep += 1;
@@ -735,7 +1187,7 @@ fn read_unit(
             parent.is_some_and(|p| p.in_function) || matches!(tag, gimli::DW_TAG_subprogram | gimli::DW_TAG_lexical_block | gimli::DW_TAG_inlined_subroutine);
         let parent_scope = parent.and_then(|p| p.scope.clone());
         let parent_func = parent.and_then(|p| p.func);
-        let mut frame = Frame { die: None, in_function, func: parent_func, scope: if in_function { None } else { parent_scope.clone() } };
+        let mut frame = Frame { die: None, in_function, func: parent_func, scope: if in_function { None } else { parent_scope.clone() }, method: None };
         let parent_die = parent.and_then(|p| p.die);
         if depth == 0 {
             if let Some(u) = out.units.get_mut(unit_index) {
@@ -762,12 +1214,13 @@ fn read_unit(
                 let low_pc = function_address(dwarf, unit, entry).filter(|a| *a != 0 || out.relocatable_object);
                 let mut f = Function::new(global_offset, unit_index, name, low_pc, flag(entry, gimli::DW_AT_external));
                 f.linkage_name = text(dwarf, unit, entry, gimli::DW_AT_linkage_name).or_else(|| text(dwarf, unit, entry, gimli::DW_AT_MIPS_linkage_name));
-                f.origin = reference(base, entry, gimli::DW_AT_specification).or_else(|| reference(base, entry, gimli::DW_AT_abstract_origin));
+                f.origin = reference(rf, entry, gimli::DW_AT_specification).or_else(|| reference(rf, entry, gimli::DW_AT_abstract_origin));
+                f.frame_base = frame_base_of(unit, entry);
                 frame.func = Some(out.functions.len());
                 out.functions.push(f);
             }
         } else if let Some(kind) = kind_of(tag) {
-            let target = reference(base, entry, gimli::DW_AT_type);
+            let target = reference(rf, entry, gimli::DW_AT_type);
             let name = text(dwarf, unit, entry, gimli::DW_AT_name);
             let qualified_name = name.as_deref().filter(|_| !in_function).and_then(|n| parent_scope.as_deref().map(|s| scoped(Some(s), n)));
             if kind.is_record() && !in_function {
@@ -780,30 +1233,49 @@ fn read_unit(
             if let Some(k) = stub_signature {
                 sigs.stubs.push((global_offset, k));
             }
-            let die = Die {
-                offset: global_offset,
-                unit: unit_index,
-                kind,
-                name,
-                qualified_name,
-                byte_size: number(entry, gimli::DW_AT_byte_size),
-                alignment: number(entry, gimli::DW_AT_alignment),
-                target,
-                declaration: flag(entry, gimli::DW_AT_declaration) || stub_signature.is_some(),
-                encoding: if kind == Kind::Base { encoding_of(entry) } else { None },
-                members: Vec::new(),
-                enumerators: Vec::new(),
-                dims: Vec::new(),
-                params: Vec::new(),
-                variadic: false,
-                items_capped: false,
-            };
-            if let Some(spec) = reference(base, entry, gimli::DW_AT_specification) {
+            let mut die = Die::blank(global_offset, unit_index, kind);
+            die.name = name;
+            die.qualified_name = qualified_name;
+            die.byte_size = number(entry, gimli::DW_AT_byte_size);
+            die.alignment = number(entry, gimli::DW_AT_alignment);
+            die.target = target;
+            die.declaration = flag(entry, gimli::DW_AT_declaration) || stub_signature.is_some();
+            die.encoding = if kind == Kind::Base { encoding_of(entry) } else { None };
+            if kind == Kind::MemberPointer {
+                die.container = reference(rf, entry, gimli::DW_AT_containing_type);
+            }
+            // A type declared inside a record is one of its nested types.
+            if let Some(pi) = parent_die
+                && matches!(kind, Kind::Struct | Kind::Class | Kind::Union | Kind::Enum | Kind::Typedef)
+                && let Some(p) = out.dies.get_mut(pi)
+                && p.kind.is_record()
+                && die.name.is_some()
+            {
+                if p.extras.len() >= MAX_MEMBERS {
+                    p.items_capped = true;
+                } else {
+                    let mut x = Extra::new(ExtraKind::NestedType, die.name.clone(), Some(global_offset));
+                    x.access = access_of(entry);
+                    p.extras.push(x);
+                }
+            }
+            if let Some(spec) = reference(rf, entry, gimli::DW_AT_specification) {
                 sigs.specs.push((out.dies.len(), spec));
             }
             out.by_offset.insert(global_offset, out.dies.len());
             frame.die = Some(out.dies.len());
             out.dies.push(die);
+        } else if let (Some((di, ei)), true) = (parent.and_then(|p| p.method), tag == gimli::DW_TAG_formal_parameter) {
+            if let Some(x) = out.dies.get_mut(di).and_then(|d| d.extras.get_mut(ei)) {
+                if x.params.is_empty() && !flag(entry, gimli::DW_AT_artificial) {
+                    x.is_static = true;
+                } else if x.params.is_empty() {
+                    x.is_static = false;
+                }
+                if x.params.len() < MAX_MEMBERS {
+                    x.params.push(reference(rf, entry, gimli::DW_AT_type));
+                }
+            }
         } else if let Some(pi) = parent_die {
             // A static data member's declaration: DW_TAG_variable inside the record (DWARF 5) or
             // an external or declared DW_TAG_member (earlier versions). Its definition outside the
@@ -815,10 +1287,12 @@ fn read_unit(
             {
                 let name = text(dwarf, unit, entry, gimli::DW_AT_name).map(|n| scoped(parent_scope.as_deref(), &n));
                 let linkage_name = text(dwarf, unit, entry, gimli::DW_AT_linkage_name).or_else(|| text(dwarf, unit, entry, gimli::DW_AT_MIPS_linkage_name));
-                decls.insert(global_offset, VarDecl { name, linkage_name, ty: reference(base, entry, gimli::DW_AT_type) });
+                decls.insert(global_offset, VarDecl { name, linkage_name, ty: reference(rf, entry, gimli::DW_AT_type) });
             }
-            if let Some(parent_die) = out.dies.get_mut(pi) {
-                add_child(dwarf, unit, base, entry, tag, parent_die);
+            if let Some(parent_die) = out.dies.get_mut(pi)
+                && let Some(ei) = add_child(dwarf, unit, rf, entry, tag, parent_die)
+            {
+                frame.method = Some((pi, ei));
             }
         } else if let (Some(fi), true) = (parent_func, limits.locals && matches!(tag, gimli::DW_TAG_variable | gimli::DW_TAG_formal_parameter)) {
             if out.functions.len() + out.locals.len() >= MAX_LOCALS {
@@ -829,44 +1303,87 @@ fn read_unit(
                     unit_index,
                     fi,
                     text(dwarf, unit, entry, gimli::DW_AT_name),
-                    reference(base, entry, gimli::DW_AT_type),
+                    reference(rf, entry, gimli::DW_AT_type),
                     Some(tag == gimli::DW_TAG_formal_parameter),
-                    local_location(dwarf, unit, entry),
+                    local_location(dwarf, unit, entry, out.isa),
                 );
-                l.origin = reference(base, entry, gimli::DW_AT_abstract_origin);
+                l.origin = reference(rf, entry, gimli::DW_AT_abstract_origin);
+                let fb = out.functions.get(fi).and_then(|f| f.frame_base.clone());
+                let (text, ranges, total) = describe_location(dwarf, unit, entry, fb.as_ref(), out.isa);
+                l.location_text = text;
+                l.ranges = ranges;
+                l.ranges_total = total;
                 if let Some(f) = out.functions.get_mut(fi) {
                     f.locals += 1;
                 }
                 out.locals.push(l);
             }
         } else if tag == gimli::DW_TAG_variable && !in_function {
-            variable(dwarf, unit, base, entry, global_offset, unit_index, parent_scope.as_deref(), out, decls, pending);
+            variable(dwarf, unit, rf, entry, global_offset, unit_index, parent_scope.as_deref(), out, decls, pending);
         }
         stack.push(frame);
     }
 }
 
+/// `DW_AT_accessibility`.
+fn access_of(e: &gimli::DebuggingInformationEntry<R<'_>>) -> Option<Access> {
+    let n = match e.attr_value(gimli::DW_AT_accessibility)? {
+        gimli::AttributeValue::Accessibility(a) => u64::from(a.0),
+        v => v.udata_value()?,
+    };
+    match n {
+        1 => Some(Access::Public),
+        2 => Some(Access::Protected),
+        3 => Some(Access::Private),
+        _ => None,
+    }
+}
+
+/// `DW_AT_virtuality`: 0 none, 1 virtual, 2 pure virtual.
+fn virtuality_of(e: &gimli::DebuggingInformationEntry<R<'_>>) -> u64 {
+    match e.attr_value(gimli::DW_AT_virtuality) {
+        Some(gimli::AttributeValue::Virtuality(v)) => u64::from(v.0),
+        Some(v) => v.udata_value().unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// Adds the entry to its record; returns the index of a method it added, so its parameters can follow.
 fn add_child(
     dwarf: &gimli::Dwarf<R<'_>>,
     unit: &gimli::Unit<R<'_>>,
-    base: u64,
+    rf: Refs,
     e: &gimli::DebuggingInformationEntry<R<'_>>,
     tag: gimli::DwTag,
     parent: &mut Die,
-) {
+) -> Option<usize> {
+    let is_static_member =
+        (tag == gimli::DW_TAG_member && (flag(e, gimli::DW_AT_external) || flag(e, gimli::DW_AT_declaration))) || tag == gimli::DW_TAG_variable;
     match (tag, parent.kind) {
-        (gimli::DW_TAG_member | gimli::DW_TAG_inheritance, k) if k.is_record() => {
-            // A static data member is a declaration or external member, not part of the layout.
-            if tag == gimli::DW_TAG_member && (flag(e, gimli::DW_AT_external) || flag(e, gimli::DW_AT_declaration)) {
-                return;
+        (gimli::DW_TAG_member | gimli::DW_TAG_variable | gimli::DW_TAG_inheritance, k) if k.is_record() => {
+            let virtual_base = tag == gimli::DW_TAG_inheritance && virtuality_of(e) != 0;
+            if is_static_member || virtual_base {
+                // Neither takes storage at an offset the layout can show: a static data member
+                // lives outside the object, a virtual base is found through the virtual base table.
+                if parent.extras.len() >= MAX_MEMBERS {
+                    parent.items_capped = true;
+                    return None;
+                }
+                let kind = if virtual_base { ExtraKind::VirtualBase } else { ExtraKind::StaticMember };
+                let mut x = Extra::new(kind, text(dwarf, unit, e, gimli::DW_AT_name), reference(rf, e, gimli::DW_AT_type));
+                x.linkage_name = text(dwarf, unit, e, gimli::DW_AT_linkage_name);
+                x.access = access_of(e);
+                x.is_virtual = virtual_base;
+                parent.extras.push(x);
+                return None;
             }
             if parent.members.len() >= MAX_MEMBERS {
                 parent.items_capped = true;
-                return;
+                return None;
             }
             parent.members.push(Member {
                 name: text(dwarf, unit, e, gimli::DW_AT_name),
-                ty: reference(base, e, gimli::DW_AT_type),
+                ty: reference(rf, e, gimli::DW_AT_type),
                 location: member_location(unit, e),
                 byte_size: number(e, gimli::DW_AT_byte_size),
                 bit_size: number(e, gimli::DW_AT_bit_size),
@@ -876,10 +1393,34 @@ fn add_child(
                 base_class: tag == gimli::DW_TAG_inheritance,
             });
         }
+        (gimli::DW_TAG_subprogram, k) if k.is_record() => {
+            if parent.extras.len() >= MAX_MEMBERS {
+                parent.items_capped = true;
+                return None;
+            }
+            let mut x = Extra::new(ExtraKind::Method, text(dwarf, unit, e, gimli::DW_AT_name), None);
+            x.linkage_name = text(dwarf, unit, e, gimli::DW_AT_linkage_name).or_else(|| text(dwarf, unit, e, gimli::DW_AT_MIPS_linkage_name));
+            x.ret = reference(rf, e, gimli::DW_AT_type);
+            x.access = access_of(e);
+            let v = virtuality_of(e);
+            x.is_virtual = v != 0;
+            x.pure = v == 2;
+            x.artificial = flag(e, gimli::DW_AT_artificial);
+            // No `this` parameter seen yet: a static method until one is.
+            x.is_static = true;
+            if let Some(gimli::AttributeValue::Exprloc(expr)) = e.attr_value(gimli::DW_AT_vtable_elem_location)
+                && let Ok(Some(gimli::Operation::UnsignedConstant { value } | gimli::Operation::PlusConstant { value })) =
+                    expr.operations(unit.encoding()).next()
+            {
+                x.vtable_offset = value.checked_mul(u64::from(unit.header.address_size()));
+            }
+            parent.extras.push(x);
+            return Some(parent.extras.len() - 1);
+        }
         (gimli::DW_TAG_enumerator, Kind::Enum) => {
             if parent.enumerators.len() >= MAX_MEMBERS {
                 parent.items_capped = true;
-                return;
+                return None;
             }
             if let (Some(name), Some(raw)) = (text(dwarf, unit, e, gimli::DW_AT_name), enumerator_value(e)) {
                 parent.enumerators.push(Enumerator { name, raw });
@@ -888,27 +1429,28 @@ fn add_child(
         (gimli::DW_TAG_subrange_type, Kind::Array) => {
             if parent.dims.len() >= MAX_MEMBERS {
                 parent.items_capped = true;
-                return;
+                return None;
             }
             parent.dims.push(dim_of(e));
         }
         (gimli::DW_TAG_formal_parameter, Kind::Subroutine) => {
             if parent.params.len() >= MAX_MEMBERS {
                 parent.items_capped = true;
-                return;
+                return None;
             }
-            parent.params.push(reference(base, e, gimli::DW_AT_type));
+            parent.params.push(reference(rf, e, gimli::DW_AT_type));
         }
         (gimli::DW_TAG_unspecified_parameters, Kind::Subroutine) => parent.variadic = true,
         _ => {}
     }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
 fn variable(
     dwarf: &gimli::Dwarf<R<'_>>,
     unit: &gimli::Unit<R<'_>>,
-    base: u64,
+    rf: Refs,
     e: &gimli::DebuggingInformationEntry<R<'_>>,
     offset: u64,
     unit_index: usize,
@@ -919,7 +1461,7 @@ fn variable(
 ) {
     let name = text(dwarf, unit, e, gimli::DW_AT_name).map(|n| scoped(scope, &n));
     let linkage_name = text(dwarf, unit, e, gimli::DW_AT_linkage_name).or_else(|| text(dwarf, unit, e, gimli::DW_AT_MIPS_linkage_name));
-    let ty = reference(base, e, gimli::DW_AT_type);
+    let ty = reference(rf, e, gimli::DW_AT_type);
     if flag(e, gimli::DW_AT_declaration) {
         if decls.len() < MAX_RETAINED {
             decls.insert(offset, VarDecl { name, linkage_name, ty });
@@ -937,7 +1479,7 @@ fn variable(
         out.dropped_by_linker += 1;
         return;
     }
-    let spec = reference(base, e, gimli::DW_AT_specification).or_else(|| reference(base, e, gimli::DW_AT_abstract_origin));
+    let spec = reference(rf, e, gimli::DW_AT_specification).or_else(|| reference(rf, e, gimli::DW_AT_abstract_origin));
     pending
         .push(PendingGlobal { global: Global { offset, unit: unit_index, name, linkage_name, address, ty, external: flag(e, gimli::DW_AT_external) }, spec });
 }
@@ -1034,21 +1576,26 @@ fn function_address(dwarf: &gimli::Dwarf<R<'_>>, unit: &gimli::Unit<R<'_>>, e: &
 }
 
 /// Where a local variable or parameter lives, from its `DW_AT_location`.
-fn local_location(dwarf: &gimli::Dwarf<R<'_>>, unit: &gimli::Unit<R<'_>>, e: &gimli::DebuggingInformationEntry<R<'_>>) -> LocalLocation {
+fn local_location(dwarf: &gimli::Dwarf<R<'_>>, unit: &gimli::Unit<R<'_>>, e: &gimli::DebuggingInformationEntry<R<'_>>, isa: Isa) -> LocalLocation {
     match e.attr_value(gimli::DW_AT_location) {
         None => LocalLocation::NoLocation,
         Some(gimli::AttributeValue::Exprloc(expr)) => {
             let mut ops = expr.operations(unit.encoding());
             let Ok(Some(first)) = ops.next() else { return LocalLocation::Expression };
             let single = matches!(ops.next(), Ok(None));
+            if !single {
+                return LocalLocation::Expression;
+            }
             match first {
                 gimli::Operation::FrameOffset { offset } => LocalLocation::FrameOffset { offset },
-                gimli::Operation::Register { register } => LocalLocation::Register { register: register.0, register_name: None },
-                gimli::Operation::RegisterOffset { register, offset, .. } => {
-                    LocalLocation::RegisterOffset { register: register.0, offset, register_name: None }
+                gimli::Operation::Register { register } => {
+                    LocalLocation::Register { register: register.0, register_name: dwarf_register_name(isa, register.0) }
                 }
-                gimli::Operation::Address { address } if single => LocalLocation::FixedAddress { address },
-                gimli::Operation::AddressIndex { index } if single => match dwarf.address(unit, index) {
+                gimli::Operation::RegisterOffset { register, offset, .. } => {
+                    LocalLocation::RegisterOffset { register: register.0, offset, register_name: dwarf_register_name(isa, register.0) }
+                }
+                gimli::Operation::Address { address } => LocalLocation::FixedAddress { address },
+                gimli::Operation::AddressIndex { index } => match dwarf.address(unit, index) {
                     Ok(address) => LocalLocation::FixedAddress { address },
                     Err(_) => LocalLocation::Expression,
                 },
@@ -1059,5 +1606,53 @@ fn local_location(dwarf: &gimli::Dwarf<R<'_>>, unit: &gimli::Unit<R<'_>>, e: &gi
             LocalLocation::LocationList
         }
         Some(_) => LocalLocation::Expression,
+    }
+}
+
+/// `DW_AT_frame_base`, when it is a register, a register plus a constant, or the CFA.
+fn frame_base_of(unit: &gimli::Unit<R<'_>>, e: &gimli::DebuggingInformationEntry<R<'_>>) -> Option<FrameBase> {
+    let gimli::AttributeValue::Exprloc(expr) = e.attr_value(gimli::DW_AT_frame_base)? else { return None };
+    let mut ops = expr.operations(unit.encoding());
+    let first = ops.next().ok()??;
+    if ops.next().ok()?.is_some() {
+        return None;
+    }
+    match first {
+        gimli::Operation::Register { register } => Some(FrameBase::Register { register: register.0, offset: 0 }),
+        gimli::Operation::RegisterOffset { register, offset, .. } => Some(FrameBase::Register { register: register.0, offset }),
+        gimli::Operation::CallFrameCFA => Some(FrameBase::Cfa),
+        _ => None,
+    }
+}
+
+/// The location as text, and the ranges of a location list (capped, with the full count).
+fn describe_location(
+    dwarf: &gimli::Dwarf<R<'_>>,
+    unit: &gimli::Unit<R<'_>>,
+    e: &gimli::DebuggingInformationEntry<R<'_>>,
+    frame_base: Option<&FrameBase>,
+    isa: Isa,
+) -> (Option<String>, Vec<LocRange>, usize) {
+    let addr = |i: u64| -> Option<u64> { dwarf.address(unit, gimli::DebugAddrIndex(usize::try_from(i).ok()?)).ok() };
+    let cx = Cx { isa, frame_base, addr: &addr };
+    let enc = unit.encoding();
+    match e.attr_value(gimli::DW_AT_location) {
+        None => (None, Vec::new(), 0),
+        Some(gimli::AttributeValue::Exprloc(expr)) => (Some(describe_expression(expr, enc, &cx)), Vec::new(), 0),
+        Some(v @ (gimli::AttributeValue::LocationListsRef(_) | gimli::AttributeValue::DebugLocListsIndex(_) | gimli::AttributeValue::SecOffset(_))) => {
+            let Ok(Some(mut it)) = dwarf.attr_locations(unit, v) else { return (Some("location list that could not be read".into()), Vec::new(), 0) };
+            let mut ranges = Vec::new();
+            let mut total = 0usize;
+            while let Ok(Some(entry)) = it.next() {
+                total += 1;
+                if ranges.len() < MAX_RANGES {
+                    ranges.push(LocRange { start: entry.range.begin, end: entry.range.end, text: describe_expression(entry.data, enc, &cx) });
+                } else if total > 100_000 {
+                    break;
+                }
+            }
+            (Some(ranges_text(&ranges, total)), ranges, total)
+        }
+        Some(_) => (None, Vec::new(), 0),
     }
 }

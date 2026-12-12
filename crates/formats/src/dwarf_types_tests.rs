@@ -16,6 +16,14 @@ enum V {
     Sig(u64),
     /// DW_FORM_addr (8 bytes)
     A(u64),
+    /// DW_FORM_data8
+    D8(u64),
+    /// DW_FORM_ref_sup4
+    SupRef(u32),
+    /// DW_FORM_strp_sup
+    StrpSup(u32),
+    /// DW_FORM_sec_offset
+    Sec(u32),
 }
 
 /// What kind of unit `build_unit` writes.
@@ -23,15 +31,19 @@ enum Unit {
     Cu,
     /// A type unit with this signature whose type is the given node.
     Type(u64, usize),
+    /// A DWARF 5 skeleton unit with this DWO id.
+    Skeleton(u64),
+    /// A DWARF 5 split compile unit with this DWO id.
+    Split(u64),
 }
 
 struct N {
     tag: u8,
     depth: usize,
-    at: Vec<(u8, V)>,
+    at: Vec<(u16, V)>,
 }
 
-fn n(tag: u8, depth: usize, at: Vec<(u8, V)>) -> N {
+fn n(tag: u8, depth: usize, at: Vec<(u16, V)>) -> N {
     N { tag, depth, at }
 }
 
@@ -59,17 +71,17 @@ fn sleb(mut v: i64, out: &mut Vec<u8>) {
     }
 }
 
-const NAME: u8 = 0x03;
-const SIZE: u8 = 0x0b;
-const ENC: u8 = 0x3e;
-const TYPE: u8 = 0x49;
-const LOC: u8 = 0x38;
-const BITS: u8 = 0x0d;
-const DBIT: u8 = 0x6b;
-const CONST: u8 = 0x1c;
-const UPPER: u8 = 0x2f;
-const LOCATION: u8 = 0x02;
-const EXTERNAL: u8 = 0x3f;
+const NAME: u16 = 0x03;
+const SIZE: u16 = 0x0b;
+const ENC: u16 = 0x3e;
+const TYPE: u16 = 0x49;
+const LOC: u16 = 0x38;
+const BITS: u16 = 0x0d;
+const DBIT: u16 = 0x6b;
+const CONST: u16 = 0x1c;
+const UPPER: u16 = 0x2f;
+const LOCATION: u16 = 0x02;
+const EXTERNAL: u16 = 0x3f;
 
 /// Returns (.debug_abbrev, .debug_info) for one unit of the given DWARF version (4 or 5).
 fn build(nodes: &[N], version: u16) -> (Vec<u8>, Vec<u8>) {
@@ -95,6 +107,10 @@ fn build_unit(nodes: &[N], version: u16, unit: &Unit, abbrev_offset: u32) -> (Ve
                 V::F => 0x19,
                 V::Sig(_) => 0x20,
                 V::A(_) => 0x01,
+                V::D8(_) => 0x07,
+                V::SupRef(_) => 0x1c,
+                V::StrpSup(_) => 0x1d,
+                V::Sec(_) => 0x17,
             });
         }
         a.extend_from_slice(&[0, 0]);
@@ -113,7 +129,9 @@ fn build_unit(nodes: &[N], version: u16, unit: &Unit, abbrev_offset: u32) -> (Ve
         abbrev.extend_from_slice(a);
     }
     abbrev.push(0);
-    let header = (if version >= 5 { 12 } else { 11 }) + if matches!(unit, Unit::Type(..)) { 12 } else { 0 };
+    let header = (if version >= 5 { 12 } else { 11 })
+        + if matches!(unit, Unit::Type(..)) { 12 } else { 0 }
+        + if matches!(unit, Unit::Skeleton(_) | Unit::Split(_)) && version >= 5 { 8 } else { 0 };
     let emit = |offs: &[usize]| -> (Vec<u8>, Vec<usize>) {
         let mut body = Vec::new();
         let mut at_offsets = Vec::new();
@@ -139,7 +157,8 @@ fn build_unit(nodes: &[N], version: u16, unit: &Unit, abbrev_offset: u32) -> (Ve
                         body.extend_from_slice(x);
                     }
                     V::F => {}
-                    V::Sig(x) | V::A(x) => body.extend_from_slice(&x.to_le_bytes()),
+                    V::Sig(x) | V::A(x) | V::D8(x) => body.extend_from_slice(&x.to_le_bytes()),
+                    V::SupRef(x) | V::StrpSup(x) | V::Sec(x) => body.extend_from_slice(&x.to_le_bytes()),
                 }
             }
             open = nd.depth + usize::from(nodes.get(i + 1).is_some_and(|x| x.depth > nd.depth));
@@ -155,13 +174,21 @@ fn build_unit(nodes: &[N], version: u16, unit: &Unit, abbrev_offset: u32) -> (Ve
     let mut info = Vec::new();
     let mut rest = Vec::new();
     rest.extend_from_slice(&version.to_le_bytes());
-    let unit_type = if matches!(unit, Unit::Type(..)) { 2 } else { 1 };
+    let unit_type = match unit {
+        Unit::Cu => 1,
+        Unit::Type(..) => 2,
+        Unit::Skeleton(_) => 4,
+        Unit::Split(_) => 5,
+    };
     if version >= 5 {
         rest.extend_from_slice(&[unit_type, 8]);
         rest.extend_from_slice(&abbrev_offset.to_le_bytes());
     } else {
         rest.extend_from_slice(&abbrev_offset.to_le_bytes());
         rest.push(8);
+    }
+    if let (Unit::Skeleton(id) | Unit::Split(id), true) = (unit, version >= 5) {
+        rest.extend_from_slice(&id.to_le_bytes());
     }
     if let Unit::Type(sig, node) = unit {
         rest.extend_from_slice(&sig.to_le_bytes());
@@ -421,8 +448,8 @@ fn hostile_debug_data_never_panics() {
 }
 
 const NAMESPACE: u8 = 0x39;
-const DECLARATION: u8 = 0x3c;
-const SPECIFICATION: u8 = 0x47;
+const DECLARATION: u16 = 0x3c;
+const SPECIFICATION: u16 = 0x47;
 
 /// C++ scopes and a static data member, plus records whose layout the C reader would not
 /// reproduce without padding: a `: 0` bit-field and a member placed past its natural offset.
@@ -481,8 +508,8 @@ fn c_declarations_keep_member_positions_the_c_reader_would_not_choose() {
 // ---------------------------------------------------------------------------------------------
 // Type units and function-local variables (fixtures are our own work, assembled byte by byte)
 
-const SIGNATURE: u8 = 0x69;
-const LOW_PC: u8 = 0x11;
+const SIGNATURE: u16 = 0x69;
+const LOW_PC: u16 = 0x11;
 const FORMAL: u8 = 0x05;
 const LEXICAL_BLOCK: u8 = 0x0b;
 const TYPE_UNIT_TAG: u8 = 0x41;
@@ -578,11 +605,14 @@ fn locals_are_kept_per_function_with_their_location_and_never_become_globals() {
     let by_name = |n: &str| t.locals.iter().find(|l| l.name.as_deref() == Some(n)).unwrap_or_else(|| panic!("{n}"));
     assert_eq!(by_name("n").location, L::FrameOffset { offset: -20 });
     assert_eq!(by_name("n").parameter, Some(true));
-    assert_eq!(by_name("acc").location, L::Register { register: 0, register_name: None });
+    assert_eq!(by_name("acc").location, L::Register { register: 0, register_name: Some("rax".into()) });
     assert_eq!(by_name("acc").parameter, Some(false));
     assert_eq!(by_name("inner").location, L::FixedAddress { address: 0x40_3010 });
     assert_eq!(by_name("gone").location, L::NoLocation);
-    assert_eq!(by_name("tmp").location, L::RegisterOffset { register: 6, offset: 8, register_name: None });
+    assert_eq!(by_name("tmp").location, L::RegisterOffset { register: 6, offset: 8, register_name: Some("rbp".into()) });
+    // The readable form names the register of the file's architecture.
+    assert_eq!(by_name("acc").location_text.as_deref(), Some("rax"));
+    assert_eq!(by_name("tmp").location_text.as_deref(), Some("[rbp+0x8]"));
     // A local belongs to the function around it, including through a lexical block.
     let f_of = |n: &str| t.functions[by_name(n).function].name.clone();
     assert_eq!(f_of("inner").as_deref(), Some("compute"));
@@ -615,6 +645,285 @@ fn hostile_type_unit_and_locals_data_never_panics() {
                     let _ = t.c_declaration(d.offset);
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Record members that take no storage, member pointers, location text, split and supplementary
+// files, and C text for enums and empty records (own fixtures)
+
+const INHERITANCE: u8 = 0x1c;
+const PTR_TO_MEMBER: u8 = 0x1f;
+const VIRTUALITY: u16 = 0x4c;
+const VTABLE_ELEM: u16 = 0x4d;
+const CONTAINING: u16 = 0x1d;
+const ARTIFICIAL: u16 = 0x34;
+const FRAME_BASE: u16 = 0x40;
+
+fn members_fixture() -> Vec<N> {
+    vec![
+        n(CU, 0, vec![(NAME, V::S("m.cpp"))]),
+        n(BASE, 1, vec![(NAME, V::S("int")), (SIZE, V::B(4)), (ENC, V::B(5))]),
+        n(STRUCT, 1, vec![(NAME, V::S("Base")), (SIZE, V::B(16))]),
+        n(MEMBER, 2, vec![(NAME, V::S("_vptr")), (TYPE, V::R(1)), (LOC, V::B(0)), (ARTIFICIAL, V::F)]),
+        n(MEMBER, 2, vec![(NAME, V::S("a")), (TYPE, V::R(1)), (LOC, V::B(8))]),
+        n(VARIABLE, 2, vec![(NAME, V::S("count")), (TYPE, V::R(1)), (DECLARATION, V::F), (EXTERNAL, V::F)]),
+        n(
+            SUBPROGRAM,
+            2,
+            vec![(NAME, V::S("f")), (TYPE, V::R(1)), (VIRTUALITY, V::B(1)), (VTABLE_ELEM, V::X(vec![0x10, 2])), (DECLARATION, V::F), (EXTERNAL, V::F)],
+        ),
+        n(FORMAL, 3, vec![(TYPE, V::R(1)), (ARTIFICIAL, V::F)]),
+        n(FORMAL, 3, vec![(TYPE, V::R(1))]),
+        n(SUBPROGRAM, 2, vec![(NAME, V::S("make")), (TYPE, V::R(1)), (DECLARATION, V::F), (EXTERNAL, V::F)]),
+        n(FORMAL, 3, vec![(TYPE, V::R(1))]),
+        n(STRUCT, 2, vec![(NAME, V::S("Inner")), (SIZE, V::B(4))]),
+        n(MEMBER, 3, vec![(NAME, V::S("q")), (TYPE, V::R(1)), (LOC, V::B(0))]),
+        n(STRUCT, 1, vec![(NAME, V::S("Derived")), (SIZE, V::B(24))]),
+        n(INHERITANCE, 2, vec![(TYPE, V::R(2)), (VIRTUALITY, V::B(1)), (LOC, V::X(vec![0x12, 0x06]))]),
+        n(MEMBER, 2, vec![(NAME, V::S("d")), (TYPE, V::R(1)), (LOC, V::B(16))]),
+        n(PTR_TO_MEMBER, 1, vec![(TYPE, V::R(1)), (CONTAINING, V::R(2))]),
+    ]
+}
+
+#[test]
+fn records_list_statics_methods_nested_types_and_virtual_bases_apart_from_the_layout() {
+    use crate::dwarf_types::ExtraKind as X;
+    let (a, i) = build(&members_fixture(), 4);
+    let t = read(&image(a, i), Limits::default()).unwrap();
+    let base = t.layout(die_named(&t, "Base")).unwrap();
+    // The vtable pointer is a field; nothing that takes no storage is.
+    let names: Vec<_> = base.fields.iter().filter_map(|f| f.name.as_deref()).collect();
+    assert_eq!(names, ["_vptr", "a"]);
+    let of = |k: X| base.other_members.iter().filter(|m| m.kind == k).collect::<Vec<_>>();
+    assert_eq!(of(X::StaticMember).len(), 1);
+    assert_eq!(of(X::NestedType).len(), 1);
+    let methods = of(X::Method);
+    let f = methods.iter().find(|m| m.name.as_deref() == Some("f")).unwrap();
+    assert!(f.is_virtual && !f.is_static);
+    assert!(f.vtable_offset > Some(0), "the slot's byte offset follows its index");
+    assert!(f.signature.as_deref().is_some_and(|s| s.contains("int")));
+    let make = methods.iter().find(|m| m.name.as_deref() == Some("make")).unwrap();
+    assert!(make.is_static && !make.is_virtual, "a method with no `this` parameter is static");
+    // A virtual base has no fixed offset: it is listed apart, and the record's own fields stay.
+    let derived = t.layout(die_named(&t, "Derived")).unwrap();
+    assert_eq!(derived.fields.len(), 1);
+    assert!(derived.other_members.iter().any(|m| m.kind == X::VirtualBase && m.ty.as_ref().is_some_and(|t| t.text.contains("Base"))));
+    // The C text still has the record's size: the storage the fields do not cover is padded.
+    let c = t.c_declaration(die_named(&t, "Derived")).unwrap();
+    assert_eq!(c.size_matches, Some(true), "{}", c.text);
+    // A pointer to a data member names its class and has a size.
+    let mp = t.dies.iter().find(|d| d.kind == Kind::MemberPointer).unwrap();
+    let l = t.layout(mp.offset).unwrap();
+    assert!(l.container.as_ref().is_some_and(|c| c.text.contains("Base")));
+    assert!(l.text.contains("::*") && l.size > Some(0));
+}
+
+fn split_nodes(v5: bool, id: u64) -> (Vec<N>, Vec<N>) {
+    let skeleton = if v5 {
+        vec![n(CU, 0, vec![(NAME, V::S("t.cpp")), (0x76, V::S("t.dwo"))])]
+    } else {
+        vec![n(CU, 0, vec![(NAME, V::S("t.cpp")), (0x2130, V::S("t.dwo")), (0x2131, V::D8(id))])]
+    };
+    let mut split = vec![n(CU, 0, if v5 { vec![] } else { vec![(0x2131, V::D8(id))] })];
+    split.extend([
+        n(BASE, 1, vec![(NAME, V::S("int")), (SIZE, V::B(4)), (ENC, V::B(5))]),
+        n(STRUCT, 1, vec![(NAME, V::S("pt")), (SIZE, V::B(8))]),
+        n(MEMBER, 2, vec![(NAME, V::S("x")), (TYPE, V::R(1)), (LOC, V::B(0))]),
+        n(MEMBER, 2, vec![(NAME, V::S("y")), (TYPE, V::R(1)), (LOC, V::B(4))]),
+        n(VARIABLE, 1, vec![(NAME, V::S("g_pt")), (TYPE, V::R(2)), (LOCATION, V::X(addr_expr(0x40_2000))), (EXTERNAL, V::F)]),
+    ]);
+    (skeleton, split)
+}
+
+fn split_images(version: u16, id: u64) -> (Vec<u8>, Vec<u8>) {
+    let (sk, sp) = split_nodes(version >= 5, id);
+    let (ua, ui) = if version >= 5 { build_unit(&sk, 5, &Unit::Skeleton(id), 0) } else { build(&sk, 4) };
+    let (da, di) = if version >= 5 { build_unit(&sp, 5, &Unit::Split(id), 0) } else { build(&sp, 4) };
+    (image(ua, ui), image_with(&[(".debug_abbrev.dwo", da), (".debug_info.dwo", di)]))
+}
+
+#[test]
+fn a_skeleton_unit_reports_its_dwo_and_a_given_dwo_file_completes_it_in_both_dwarf_versions() {
+    use crate::dwarf_types::{Companions, read_with};
+    for version in [4u16, 5] {
+        let id = 0x1122_3344_5566_7788;
+        let (main, dwo) = split_images(version, id);
+        let alone = read(&main, Limits::default()).unwrap();
+        assert_eq!(alone.skeleton_units, 1, "v{version}");
+        let u = alone.units.iter().find(|u| u.dwo_name.is_some()).expect("the skeleton names its split file");
+        assert_eq!(u.dwo_name.as_deref(), Some("t.dwo"));
+        assert!(u.dwo_id.as_deref().is_some_and(|i| i.ends_with("1122334455667788")), "{:?}", u.dwo_id);
+        assert!(alone.find_types("pt", None).is_empty() && alone.split_units_loaded == 0);
+
+        let with = read_with(&main, Limits::default(), &Companions { split: &[&dwo], sup: None }).unwrap();
+        assert_eq!(with.split_units_loaded, 1, "v{version}");
+        assert!(with.units.iter().any(|u| u.split_loaded));
+        let pt = with.layout(with.dies[with.find_types("pt", None)[0]].offset).unwrap();
+        assert_eq!(pt.fields.len(), 2);
+        assert_eq!(pt.size, Some(8));
+        // The variable's type resolves inside the split unit, and its address is kept.
+        assert_eq!(with.globals_at(0x40_2000).len(), 1);
+        assert_eq!(with.size_of(with.globals[0].ty), Some(8));
+
+        // A split file with another id matches no skeleton: nothing is taken from it.
+        let (_, other) = split_images(version, 0x99);
+        let none = read_with(&main, Limits::default(), &Companions { split: &[&other], sup: None }).unwrap();
+        assert_eq!(none.split_units_loaded, 0);
+        assert_eq!(none.split_files_unmatched, 1);
+        assert!(none.find_types("pt", None).is_empty());
+    }
+}
+
+/// A `.dwp` package (DWARF 4 GNU layout, one unit) built from the same split unit.
+#[test]
+fn a_dwp_package_is_searched_by_dwo_id() {
+    use crate::dwarf_types::{Companions, read_with};
+    let id = 0x1122_3344_5566_7788u64;
+    let (main, _) = split_images(4, id);
+    let (_, sp) = split_nodes(false, id);
+    let (da, di) = build(&sp, 4);
+    // .debug_cu_index version 2: one unit, two slots, sections INFO (1) and ABBREV (3).
+    let mut idx = Vec::new();
+    for v in [2u32, 2, 1, 2] {
+        idx.extend_from_slice(&v.to_le_bytes());
+    }
+    idx.extend_from_slice(&id.to_le_bytes());
+    idx.extend_from_slice(&0u64.to_le_bytes());
+    for v in [1u32, 0, 1, 3, 0, 0, di.len() as u32, da.len() as u32] {
+        idx.extend_from_slice(&v.to_le_bytes());
+    }
+    let dwp = image_with(&[(".debug_cu_index", idx), (".debug_abbrev.dwo", da), (".debug_info.dwo", di)]);
+    let t = read_with(&main, Limits::default(), &Companions { split: &[&dwp], sup: None }).unwrap();
+    assert_eq!(t.split_units_loaded, 1, "{:?}", t.issues);
+    assert_eq!(t.find_types("pt", None).len(), 1);
+}
+
+#[test]
+fn a_supplementary_file_answers_ref_sup_and_strp_sup_references() {
+    use crate::dwarf_types::{Companions, read_with};
+    let (sa, si) = build(&[n(CU, 0, vec![]), n(BASE, 1, vec![(NAME, V::S("int")), (SIZE, V::B(4)), (ENC, V::B(5))])], 4);
+    // The base type is the second entry: after the 11-byte header and the unit entry's code.
+    let sup = image_with(&[(".debug_abbrev", sa), (".debug_info", si), (".debug_str", b"suppname\0".to_vec())]);
+    let nodes = vec![
+        n(CU, 0, vec![(NAME, V::S("m.c"))]),
+        n(STRUCT, 1, vec![(NAME, V::S("holder")), (SIZE, V::B(4))]),
+        n(MEMBER, 2, vec![(NAME, V::StrpSup(0)), (TYPE, V::SupRef(12)), (LOC, V::B(0))]),
+    ];
+    let (a, i) = build(&nodes, 4);
+    let mut link = vec![5u8, 0, 0];
+    link.extend_from_slice(b"sup.debug\0\0");
+    let main = image_with(&[(".debug_abbrev", a), (".debug_info", i), (".debug_sup", link)]);
+
+    let alone = read(&main, Limits::default()).unwrap();
+    assert_eq!(alone.sup_name.as_deref(), Some("sup.debug"));
+    assert!(!alone.sup_loaded && alone.sup_references >= 1);
+    let h = alone.layout(alone.dies[alone.find_types("holder", None)[0]].offset).unwrap();
+    assert_eq!(h.fields[0].size, None, "an unresolved reference has no size");
+
+    let with = read_with(&main, Limits::default(), &Companions { split: &[], sup: Some(&sup) }).unwrap();
+    assert!(with.sup_loaded && with.sup_references == 0, "{:?}", with.issues);
+    let h = with.layout(with.dies[with.find_types("holder", None)[0]].offset).unwrap();
+    assert_eq!(h.fields[0].size, Some(4));
+    assert_eq!(h.fields[0].name.as_deref(), Some("suppname"));
+}
+
+#[test]
+fn locations_read_as_text_with_ranges_for_lists() {
+    let nodes = vec![
+        n(CU, 0, vec![(NAME, V::S("l.c"))]),
+        n(BASE, 1, vec![(NAME, V::S("int")), (SIZE, V::B(4)), (ENC, V::B(5))]),
+        n(SUBPROGRAM, 1, vec![(NAME, V::S("run")), (LOW_PC, V::A(0x1000)), (FRAME_BASE, V::X(vec![0x56]))]),
+        n(FORMAL, 2, vec![(NAME, V::S("n")), (TYPE, V::R(1)), (LOCATION, V::X(vec![0x91, 0x6c]))]),
+        n(VARIABLE, 2, vec![(NAME, V::S("acc")), (TYPE, V::R(1)), (LOCATION, V::Sec(0))]),
+        n(VARIABLE, 2, vec![(NAME, V::S("pair")), (TYPE, V::R(1)), (LOCATION, V::X(vec![0x50, 0x93, 4, 0x77, 8, 0x93, 4]))]),
+    ];
+    let (a, i) = build(&nodes, 4);
+    let mut loc = Vec::new();
+    for (b, e, expr) in [(0x1000u64, 0x1010u64, vec![0x50u8]), (0x1010, 0x1020, vec![0x76, 0x78])] {
+        loc.extend_from_slice(&b.to_le_bytes());
+        loc.extend_from_slice(&e.to_le_bytes());
+        loc.extend_from_slice(&(expr.len() as u16).to_le_bytes());
+        loc.extend(expr);
+    }
+    loc.extend_from_slice(&[0u8; 16]);
+    let img = image_with(&[(".debug_abbrev", a), (".debug_info", i), (".debug_loc", loc)]);
+    let t = read(&img, Limits { locals: true, ..Limits::default() }).unwrap();
+    let by = |n: &str| t.locals.iter().find(|l| l.name.as_deref() == Some(n)).unwrap();
+    // The frame base is rbp, so a frame offset is an rbp offset.
+    assert_eq!(by("n").location_text.as_deref(), Some("[rbp-0x14]"));
+    let acc = by("acc");
+    assert_eq!(acc.location, crate::dwarf_types::LocalLocation::LocationList);
+    assert_eq!(acc.ranges.len(), 2);
+    assert!(acc.ranges[0].start < acc.ranges[0].end && acc.ranges[0].end <= acc.ranges[1].start);
+    assert_eq!(acc.ranges[0].text, "rax");
+    assert_eq!(acc.ranges[1].text, "[rbp-0x8]");
+    assert!(acc.location_text.as_deref().is_some_and(|s| s.contains("location list")));
+    assert!(by("pair").location_text.as_deref().is_some_and(|s| s.starts_with("pieces:") && s.contains("rax")));
+}
+
+#[test]
+fn enums_that_are_not_int_sized_and_empty_records_keep_their_size_in_c_text() {
+    let nodes = vec![
+        n(CU, 0, vec![(NAME, V::S("e.cpp"))]),
+        n(BASE, 1, vec![(NAME, V::S("unsigned char")), (SIZE, V::B(1)), (ENC, V::B(8))]),
+        n(BASE, 1, vec![(NAME, V::S("unsigned long long")), (SIZE, V::B(8)), (ENC, V::B(7))]),
+        n(ENUM, 1, vec![(NAME, V::S("Small")), (SIZE, V::B(1)), (TYPE, V::R(1))]),
+        n(ENUMR, 2, vec![(NAME, V::S("A")), (CONST, V::B(1))]),
+        n(ENUMR, 2, vec![(NAME, V::S("C")), (CONST, V::B(200))]),
+        n(ENUM, 1, vec![(NAME, V::S("Wide")), (SIZE, V::B(8)), (TYPE, V::R(2))]),
+        n(ENUMR, 2, vec![(NAME, V::S("Lo")), (CONST, V::B(1))]),
+        n(ENUMR, 2, vec![(NAME, V::S("Hi")), (CONST, V::I(0x1_0000_0000))]),
+        n(STRUCT, 1, vec![(NAME, V::S("Empty")), (SIZE, V::B(1))]),
+        n(STRUCT, 1, vec![(NAME, V::S("Zero")), (SIZE, V::B(0))]),
+        n(STRUCT, 1, vec![(NAME, V::S("Holder")), (SIZE, V::B(16))]),
+        n(MEMBER, 2, vec![(NAME, V::S("s")), (TYPE, V::R(3)), (LOC, V::B(0))]),
+        n(MEMBER, 2, vec![(NAME, V::S("e")), (TYPE, V::R(9)), (LOC, V::B(1))]),
+        n(MEMBER, 2, vec![(NAME, V::S("w")), (TYPE, V::R(6)), (LOC, V::B(8))]),
+    ];
+    let (a, i) = build(&nodes, 5);
+    let t = read(&image(a, i), Limits::default()).unwrap();
+    for name in ["Small", "Wide", "Empty", "Zero", "Holder"] {
+        let d = t.c_declaration(die_named(&t, name)).unwrap();
+        assert!(d.parses, "{name}: {:?} in {}", d.parse_error, d.text);
+        assert_eq!(d.size_matches, Some(true), "{name}: {}", d.text);
+    }
+}
+
+#[test]
+fn hostile_member_split_and_location_data_never_panics() {
+    use crate::dwarf_types::{Companions, read_with};
+    let touch = |t: &crate::dwarf_types::DwarfTypes| {
+        for d in &t.dies {
+            let _ = t.layout(d.offset);
+            let _ = t.c_declaration(d.offset);
+        }
+    };
+    let (abbrev, info) = build(&members_fixture(), 4);
+    for pos in 0..info.len() {
+        for flip in [0xffu8, 0x80, 0x01] {
+            let mut bad = info.clone();
+            bad[pos] ^= flip;
+            if let Ok(t) = read(&image(abbrev.clone(), bad), Limits { locals: true, ..Limits::default() }) {
+                touch(&t);
+            }
+        }
+    }
+    // Split files and the skeleton that names them, damaged byte by byte.
+    let (main, dwo) = split_images(4, 0x1122_3344_5566_7788);
+    for pos in (0..dwo.len()).step_by(2) {
+        let mut bad = dwo.clone();
+        bad[pos] ^= 0xff;
+        if let Ok(t) = read_with(&main, Limits::default(), &Companions { split: &[&bad], sup: None }) {
+            touch(&t);
+        }
+    }
+    for pos in (0..main.len()).step_by(2) {
+        let mut bad = main.clone();
+        bad[pos] ^= 0xff;
+        if let Ok(t) = read_with(&bad, Limits::default(), &Companions { split: &[&dwo], sup: Some(&dwo) }) {
+            touch(&t);
         }
     }
 }

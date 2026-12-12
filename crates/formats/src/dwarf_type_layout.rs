@@ -7,7 +7,7 @@
 //! results mark those as unknown rather than guess.
 
 use crate::c_decl;
-use crate::dwarf_types::{Die, DwarfTypes, Encoding, Kind, Member, RawValue};
+use crate::dwarf_types::{Access, Die, DwarfTypes, Encoding, Extra, ExtraKind, Kind, Member, RawValue, SourceLoc};
 use crate::hex_addr;
 use serde::Serialize;
 use serde_json::Number;
@@ -58,6 +58,35 @@ pub struct Field {
     pub artificial: bool,
 }
 
+/// A record entry that takes no storage by itself: a static data member, a member function, a
+/// nested type or a virtual base class.
+#[derive(Debug, Clone, Serialize)]
+pub struct OtherMember {
+    pub kind: ExtraKind,
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linkage_name: Option<String>,
+    /// A static member's type, a nested type, or a virtual base's class.
+    #[serde(rename = "type")]
+    pub ty: Option<TypeRef>,
+    /// A method's signature as C-style text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    pub access: Option<Access>,
+    pub is_virtual: bool,
+    pub pure: bool,
+    pub is_static: bool,
+    pub artificial: bool,
+    /// For a method that introduces a virtual function: the slot's byte offset in the table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vtable_offset: Option<u64>,
+    /// For a virtual base: where the object holds its table pointer, and the base's table index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vbptr_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vbtable_index: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EnumeratorOut {
     pub name: String,
@@ -95,6 +124,8 @@ pub struct TypeLayout {
     /// `unknown` when the last field is an array with no known bound.
     pub flexible_array_tail: Option<&'static str>,
     pub fields: Vec<Field>,
+    /// Static members, methods, nested types and virtual bases: not part of the layout.
+    pub other_members: Vec<OtherMember>,
     pub enumerators: Vec<EnumeratorOut>,
     pub signed: Option<bool>,
     pub dimensions: Vec<crate::dwarf_types::Dim>,
@@ -108,6 +139,14 @@ pub struct TypeLayout {
     #[serde(with = "hex_addr::opt")]
     pub terminal: Option<u64>,
     pub items_capped: bool,
+    /// The class a member pointer or member function type belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<TypeRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub representation: Option<&'static str>,
+    /// Where the type was declared, when the debug data says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceLoc>,
 }
 
 /// C declaration text for a type and what it needs, with a check against the DWARF size.
@@ -153,6 +192,12 @@ impl DwarfTypes {
                 Kind::Enum => die.byte_size.or_else(|| self.size_of(die.target)),
                 Kind::Pointer | Kind::Reference | Kind::RvalueReference => Some(die.byte_size.unwrap_or_else(|| self.pointer_bytes(die))),
                 Kind::Subroutine => None,
+                Kind::MemberPointer => {
+                    // Without a recorded size: a data member pointer is one offset, a member
+                    // function pointer an address and an adjustment.
+                    let fun = self.walk_die(die.target).is_some_and(|t| t.kind == Kind::Subroutine);
+                    Some(die.byte_size.unwrap_or_else(|| self.pointer_bytes(die) * if fun { 2 } else { 1 }))
+                }
                 Kind::Array => {
                     if let Some(s) = die.byte_size {
                         return Some(s);
@@ -195,6 +240,10 @@ impl DwarfTypes {
             Kind::Base => scalar(die.byte_size?, cap),
             Kind::Enum => scalar(self.size_of(off)?, cap),
             Kind::Pointer | Kind::Reference | Kind::RvalueReference => scalar(self.size_of(off)?, cap),
+            Kind::MemberPointer => {
+                let size = self.size_of(off)?;
+                (size > 0).then(|| ((1u64 << size.trailing_zeros()).min(cap.min(self.pointer_bytes(die))), "derived"))
+            }
             Kind::Typedef | Kind::Const | Kind::Volatile | Kind::Restrict | Kind::Atomic | Kind::Array => self.align_walk(die.target, depth + 1),
             Kind::Struct | Kind::Class | Kind::Union => {
                 if die.declaration {
@@ -284,6 +333,15 @@ impl DwarfTypes {
                 s
             }
             Kind::Subroutine => self.spell_fn(die, "", d + 1),
+            Kind::MemberPointer => {
+                let class = self
+                    .walk_die(die.container)
+                    .map_or_else(|| "?".to_string(), |c| c.qualified_name.clone().or_else(|| c.name.clone()).unwrap_or_else(|| "<anonymous>".into()));
+                match self.walk_die(die.target).filter(|t| t.kind == Kind::Subroutine) {
+                    Some(f) => self.spell_fn(f, &format!("({class}::*)"), d + 1),
+                    None => format!("{} {class}::*", self.spell_d(die.target, d + 1)),
+                }
+            }
         }
     }
 
@@ -422,7 +480,9 @@ impl DwarfTypes {
                 },
             })
             .collect();
-        let target = (die.kind.is_chain() || matches!(die.kind, Kind::Array | Kind::Subroutine | Kind::Enum)).then(|| self.type_ref(die.target));
+        let target =
+            (die.kind.is_chain() || matches!(die.kind, Kind::Array | Kind::Subroutine | Kind::Enum | Kind::MemberPointer)).then(|| self.type_ref(die.target));
+        let other_members = die.extras.iter().map(|x| self.other_member(x)).collect();
         Some(TypeLayout {
             die_offset: off,
             unit: self.unit_of(die).map(|u| UnitRef { offset: u.offset, name: u.name.clone() }),
@@ -438,6 +498,7 @@ impl DwarfTypes {
             source_authority: "unknown",
             flexible_array_tail: flexible,
             fields,
+            other_members,
             enumerators,
             signed,
             dimensions: die.dims.clone(),
@@ -448,7 +509,39 @@ impl DwarfTypes {
             chain,
             terminal,
             items_capped: die.items_capped,
+            container: die.container.map(|c| self.type_ref(Some(c))),
+            representation: die.representation,
+            source: die.source.clone(),
         })
+    }
+
+    fn other_member(&self, x: &Extra) -> OtherMember {
+        let signature = (x.kind == ExtraKind::Method).then(|| match x.ty {
+            Some(t) => self.spell(Some(t)),
+            None => {
+                let skip = usize::from(!x.is_static);
+                let mut params: Vec<String> = x.params.iter().skip(skip).take(64).map(|p| self.spell(*p)).collect();
+                if params.is_empty() {
+                    params.push("void".into());
+                }
+                format!("{} ({})", self.spell(x.ret), params.join(", "))
+            }
+        });
+        OtherMember {
+            kind: x.kind,
+            name: x.name.clone(),
+            linkage_name: x.linkage_name.clone(),
+            ty: (x.kind != ExtraKind::Method || x.ty.is_some()).then(|| self.type_ref(x.ty)),
+            signature,
+            access: x.access,
+            is_virtual: x.is_virtual,
+            pure: x.pure,
+            is_static: x.is_static,
+            artificial: x.artificial,
+            vtable_offset: x.vtable_offset,
+            vbptr_offset: x.vbptr_offset,
+            vbtable_index: x.vbtable_index,
+        }
     }
 }
 
@@ -596,6 +689,15 @@ impl Emitter<'_> {
                     let body = self.body(&die, depth + 1)?;
                     return Ok(sp(&body));
                 };
+                if die.kind == Kind::Enum && self.enum_int(&die).is_some() {
+                    // An enum that is not the size of a C `int` becomes its integer type under the
+                    // enum's name, with the enumerators as constants.
+                    if die.declaration {
+                        return Err(format!("enum {name} is only declared in the debug information, so it has no layout"));
+                    }
+                    self.need(&die)?;
+                    return Ok(sp(&ident(&name)));
+                }
                 if by_value {
                     if die.declaration {
                         return Err(format!("{} {name} is only declared in the debug information, so it has no layout", die.kind.word()));
@@ -640,8 +742,62 @@ impl Emitter<'_> {
                 self.declare(die.target, inner, by_value, depth + 1)
             }
             Kind::Subroutine => Err("a function type cannot be held by value".into()),
+            Kind::MemberPointer => {
+                self.warn("a pointer to a class member is written as an integer or byte array of its size".into());
+                let size = self.t.size_of(Some(die.offset)).unwrap_or(8);
+                if !by_value {
+                    return Ok(sp("unsigned char"));
+                }
+                Ok(match size {
+                    1 => sp("uint8_t"),
+                    2 => sp("uint16_t"),
+                    4 => sp("uint32_t"),
+                    8 => sp("uint64_t"),
+                    n => format!("unsigned char {inner}[{n}]"),
+                })
+            }
             Kind::Const | Kind::Volatile | Kind::Restrict | Kind::Atomic => Err("internal: qualifier not peeled".into()),
         }
+    }
+
+    /// The integer type an enum is written as when its size is not that of a C `int`.
+    fn enum_int(&self, die: &Die) -> Option<&'static str> {
+        let size = self.t.size_of(Some(die.offset))?;
+        let signed =
+            self.t.layout(die.offset).and_then(|l| l.signed) == Some(true) || die.enumerators.iter().any(|e| matches!(e.raw, RawValue::Signed(n) if n < 0));
+        match (size, signed) {
+            (1, true) => Some("int8_t"),
+            (1, false) => Some("uint8_t"),
+            (2, true) => Some("int16_t"),
+            (2, false) => Some("uint16_t"),
+            (8, true) => Some("int64_t"),
+            (8, false) => Some("uint64_t"),
+            _ => None,
+        }
+    }
+
+    /// `A = 1, B = 2` for an enum's constants; `prefix` goes before each name.
+    fn enum_constants(&self, die: &Die, prefix: &str) -> Result<String, String> {
+        let signed = self.t.layout(die.offset).and_then(|l| l.signed) == Some(true);
+        let mut s = String::new();
+        for (i, e) in die.enumerators.iter().enumerate() {
+            let v = match e.raw {
+                RawValue::Signed(n) => i128::from(n),
+                RawValue::Unsigned { value, bits } => {
+                    if signed {
+                        i128::from(sign_extend(value, bits))
+                    } else {
+                        i128::from(value)
+                    }
+                }
+            };
+            if v > i128::from(i64::MAX) {
+                return Err(format!("enumerator {} does not fit the C subset's 64-bit signed constants", e.name));
+            }
+            let sep = if i == 0 { "" } else { ", " };
+            let _ = write!(s, "{sep}{prefix}{} = {v}", ident(&e.name));
+        }
+        Ok(s)
     }
 
     /// `struct { members }` text for an anonymous record, at member level.
@@ -663,25 +819,96 @@ impl Emitter<'_> {
         let placed = (die.kind != Kind::Union).then(|| self.t.layout(die.offset)).flatten().map(|l| l.fields).filter(|f| f.len() == die.members.len());
         let mut pos_bits = 0u64;
         let mut pads = 0usize;
+        if die.members.is_empty() && die.kind != Kind::Union {
+            // A record with no members (an empty class, or one whose entries take no storage):
+            // C has no empty struct, so a placeholder gives it the recorded size.
+            match die.byte_size {
+                Some(0) => {
+                    s.push_str("char _empty[0]; ");
+                    self.warn("an empty record is written with a zero-length placeholder array _empty".into());
+                }
+                Some(1) => {
+                    s.push_str("char _empty; ");
+                    self.warn("an empty record is written with one placeholder char _empty".into());
+                }
+                Some(n) if n > 1 => {
+                    let _ = write!(s, "unsigned char _empty[{n}]; ");
+                    self.warn("a record with no layout members is written as a byte array _empty of its size".into());
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        let mut group_end = 0usize;
+        let mut unions = 0usize;
         for (i, m) in die.members.iter().enumerate() {
+            if i < group_end {
+                continue;
+            }
+            // Members that overlap the ones before them are the fields of an anonymous union (or
+            // of structs inside one) that the debug data lists flat: written as one union so the
+            // size is what the debug data says.
+            if let Some(pl) = placed.as_ref()
+                && !m.base_class
+                && m.bit_size.is_none()
+                && let (Some(start), Some(size)) = (pl.get(i).and_then(|f| f.offset), pl.get(i).and_then(|f| f.size))
+            {
+                let mut end = start.saturating_add(size);
+                let mut j = i + 1;
+                while let Some(f) = pl.get(j)
+                    && die.members.get(j).is_some_and(|x| !x.base_class && x.bit_size.is_none())
+                    && let Some(o) = f.offset
+                    && o < end
+                {
+                    end = end.max(o.saturating_add(f.size.unwrap_or(0)));
+                    j += 1;
+                }
+                if j > i + 1 {
+                    if let Some(f) = pl.get(i) {
+                        self.pad_before(m, f, &mut pos_bits, &mut pads, s, depth)?;
+                    }
+                    let _ = write!(s, "union {{ ");
+                    for (k, x) in die.members.iter().enumerate().take(j).skip(i) {
+                        let name = self.member_name(x, k);
+                        let decl = self.declare(x.ty, name, true, depth + 1)?;
+                        let _ = write!(s, "{decl}; ");
+                    }
+                    let _ = write!(s, "}} _union{unions}; ");
+                    unions += 1;
+                    self.warn("members that overlap are written as an anonymous union named _union0, _union1...".into());
+                    pos_bits = end.saturating_mul(8);
+                    group_end = j;
+                    continue;
+                }
+            }
+            // An empty base class shares its offset with the member after it (the empty base
+            // optimisation): C would give it a byte of its own, so it is left out.
+            if m.base_class
+                && let Some(pl) = placed.as_ref()
+                && let (Some(here), Some(next)) = (pl.get(i).and_then(|f| f.offset), pl.get(i + 1).and_then(|f| f.offset))
+                && here == next
+            {
+                self.warn("an empty base class at the offset of the next member is left out".into());
+                continue;
+            }
             if let Some(f) = placed.as_ref().and_then(|p| p.get(i)) {
                 self.pad_before(m, f, &mut pos_bits, &mut pads, s, depth)?;
             }
-            let name = match (&m.name, m.base_class) {
-                (_, true) => {
-                    self.warn("a base class is written as a first member named _base".into());
-                    format!("_base{i}")
-                }
-                (Some(n), _) => {
-                    let id = ident(n);
-                    if &id != n {
-                        self.warn(format!("member name {n:?} was changed to {id}"));
-                    }
-                    id
-                }
-                (None, _) if m.bit_size.is_some() => String::new(),
-                (None, _) => format!("_unnamed{i}"),
-            };
+            let name = self.member_name(m, i);
+            // A base class whose own type is larger than the room before the next member has
+            // virtual bases placed elsewhere: only its non-virtual part lies here.
+            if m.base_class
+                && let Some(pl) = placed.as_ref()
+                && let Some(start) = pl.get(i).and_then(|f| f.offset)
+                && let Some(end) = pl.get(i + 1).and_then(|f| f.offset).or(die.byte_size)
+                && end > start
+                && self.t.size_of(m.ty).is_some_and(|sz| sz > end - start)
+            {
+                let _ = write!(s, "unsigned char {name}[{}]; ", end - start);
+                self.warn("a base class with virtual bases is written as the bytes its non-virtual part covers".into());
+                pos_bits = end.saturating_mul(8);
+                continue;
+            }
             let decl = self.declare(m.ty, name, true, depth + 1)?;
             match m.bit_size {
                 Some(b) => {
@@ -692,7 +919,39 @@ impl Emitter<'_> {
                 }
             }
         }
+        // Storage the members do not account for (a virtual base table pointer, a base class
+        // that is not listed, tail padding the C layout would not choose): a trailing array.
+        if die.kind != Kind::Union
+            && placed.is_some()
+            && pos_bits < u64::MAX / 2
+            && let Some(target) = die.byte_size
+        {
+            let end = pos_bits.div_ceil(8);
+            let align = die.members.iter().filter_map(|m| self.t.align_of(m.ty).map(|a| a.0)).max().unwrap_or(1).max(1);
+            if target > end.div_ceil(align) * align {
+                let _ = write!(s, "unsigned char _tail[{}]; ", target - end);
+                self.warn("a trailing byte array _tail was added for storage the listed members do not cover".into());
+            }
+        }
         Ok(())
+    }
+
+    fn member_name(&mut self, m: &Member, i: usize) -> String {
+        match (&m.name, m.base_class) {
+            (_, true) => {
+                self.warn("a base class is written as a first member named _base".into());
+                format!("_base{i}")
+            }
+            (Some(n), _) => {
+                let id = ident(n);
+                if &id != n {
+                    self.warn(format!("member name {n:?} was changed to {id}"));
+                }
+                id
+            }
+            (None, _) if m.bit_size.is_some() => String::new(),
+            (None, _) => format!("_unnamed{i}"),
+        }
     }
 
     /// Write the padding that puts member `m` where the debug data placed it (`f`), given that
@@ -740,7 +999,9 @@ impl Emitter<'_> {
     fn need(&mut self, die: &Die) -> Result<(), String> {
         let Some(name) = die.name.clone() else { return Ok(()) };
         let id = ident(&name);
+        let sized_enum = if die.kind == Kind::Enum { self.enum_int(die) } else { None };
         let key = match die.kind {
+            Kind::Enum if sized_enum.is_some() => format!("typedef {id}"),
             Kind::Typedef => format!("typedef {id}"),
             Kind::Class => format!("struct {id}"),
             k => format!("{} {id}", k.word()),
@@ -767,27 +1028,13 @@ impl Emitter<'_> {
                 s
             }
             Kind::Enum => {
-                let signed = self.t.layout(die.offset).and_then(|l| l.signed) == Some(true);
-                let mut s = format!("enum {id} {{ ");
-                for (i, e) in die.enumerators.iter().enumerate() {
-                    let v = match e.raw {
-                        RawValue::Signed(n) => i128::from(n),
-                        RawValue::Unsigned { value, bits } => {
-                            if signed {
-                                i128::from(sign_extend(value, bits))
-                            } else {
-                                i128::from(value)
-                            }
-                        }
-                    };
-                    if v > i128::from(i64::MAX) {
-                        return Err(format!("enumerator {} does not fit the C subset's 64-bit signed constants", e.name));
-                    }
-                    let sep = if i == 0 { "" } else { ", " };
-                    let _ = write!(s, "{sep}{} = {v}", ident(&e.name));
+                if let Some(int) = sized_enum {
+                    self.warn(format!("enum {name} is written as {int} with its enumerators as constants named {id}_..., so its size matches"));
+                    let consts = self.enum_constants(die, &format!("{id}_"))?;
+                    format!("typedef {int} {id}; enum {{ {consts} }};")
+                } else {
+                    format!("enum {id} {{ {} }};", self.enum_constants(die, "")?)
                 }
-                s.push_str(" };");
-                s
             }
             Kind::Typedef => {
                 let inner = self.peel(die.target).cloned();
@@ -796,29 +1043,15 @@ impl Emitter<'_> {
                         let body = self.body(&t, 0)?;
                         format!("typedef {body} {id};")
                     }
-                    Some(t) if t.name.is_none() && t.kind == Kind::Enum => {
-                        let mut s = String::from("typedef enum { ");
-                        let signed = self.t.layout(t.offset).and_then(|l| l.signed) == Some(true);
-                        for (i, e) in t.enumerators.iter().enumerate() {
-                            let v = match e.raw {
-                                RawValue::Signed(n) => i128::from(n),
-                                RawValue::Unsigned { value, bits } => {
-                                    if signed {
-                                        i128::from(sign_extend(value, bits))
-                                    } else {
-                                        i128::from(value)
-                                    }
-                                }
-                            };
-                            if v > i128::from(i64::MAX) {
-                                return Err(format!("enumerator {} does not fit the C subset's 64-bit signed constants", e.name));
-                            }
-                            let sep = if i == 0 { "" } else { ", " };
-                            let _ = write!(s, "{sep}{} = {v}", ident(&e.name));
+                    Some(t) if t.name.is_none() && t.kind == Kind::Enum => match self.enum_int(&t) {
+                        Some(int) => {
+                            self.warn(format!(
+                                "the enum behind {name} is written as {int} with its enumerators as constants named {id}_..., so its size matches"
+                            ));
+                            format!("typedef {int} {id}; enum {{ {} }};", self.enum_constants(&t, &format!("{id}_"))?)
                         }
-                        let _ = write!(s, " }} {id};");
-                        s
-                    }
+                        None => format!("typedef enum {{ {} }} {id};", self.enum_constants(&t, "")?),
+                    },
                     _ => {
                         let d = self.declare(die.target, id.clone(), true, 0)?;
                         format!("typedef {d};")

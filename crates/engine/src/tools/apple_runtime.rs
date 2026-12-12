@@ -318,7 +318,7 @@ mod macos {
             engine_version: None,
             host: host_triple(),
             language_id: None,
-            profile_digest: None,
+            profile_digest: crate::tools::limits_tools::changed_profile_digest(ctx.session),
         }
     }
 
@@ -547,7 +547,7 @@ mod windows {
             engine_version: None,
             host: host_triple(),
             language_id: None,
-            profile_digest: None,
+            profile_digest: crate::tools::limits_tools::changed_profile_digest(ctx.session),
         }
     }
 

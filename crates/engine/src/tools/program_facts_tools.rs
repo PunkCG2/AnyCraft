@@ -1296,8 +1296,14 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         _ => "mixed".into(),
     };
     let confidence = if done > 0 && functions_by_engine.get("ghidra") == Some(&done) { Confidence::Derived } else { Confidence::Inferred };
-    let environment =
-        Environment { clean_room: ctx.session.clean_room(), engine, engine_version: None, host: host_triple(), language_id: None, profile_digest: None };
+    let environment = Environment {
+        clean_room: ctx.session.clean_room(),
+        engine,
+        engine_version: None,
+        host: host_triple(),
+        language_id: None,
+        profile_digest: super::limits_tools::changed_profile_digest(ctx.session),
+    };
     let e = EvidenceBuilder::new("native_source_folder_write", ctx.session.active()?.target.subject(), environment)
         .params(params_json(&p))
         .result(json!({

@@ -7,7 +7,7 @@
 use super::native_common::spec;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_engines::gdb::GdbSession;
-use craft_anything_evidence::{Authority, Confidence, Coverage, Environment, ErrorCode, EvidenceBuilder, Limitation, Subject, ToolError, sha256_hex};
+use craft_anything_evidence::{Authority, Confidence, Coverage, ErrorCode, EvidenceBuilder, Limitation, Subject, ToolError, sha256_hex};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -234,7 +234,7 @@ fn native_gdb_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     }
     let subject =
         Subject { kind: "process".into(), sha256: None, name: s.program.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()) };
-    let e = EvidenceBuilder::new("native_gdb_command_run", subject, Environment::builtin(ctx.session.clean_room()))
+    let e = EvidenceBuilder::new("native_gdb_command_run", subject, super::limits_tools::environment(ctx.session))
         .engine("gdb", None)
         .params(json!({"session_id": p.session_id, "command": cmd, "timeout_seconds": timeout.as_secs()}))
         .result(json!({

@@ -6,7 +6,7 @@ use super::native_common::{hex, image, select_document, spec};
 use crate::target::{Target, TargetKind};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_analysis::native as an;
-use craft_anything_evidence::{Confidence, Coverage, Environment, ErrorCode, Evidence, EvidenceBuilder, Limitation, Location, Subject, ToolError, sha256_hex};
+use craft_anything_evidence::{Confidence, Coverage, ErrorCode, Evidence, EvidenceBuilder, Limitation, Location, Subject, ToolError, sha256_hex};
 use craft_anything_formats::Format;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -640,7 +640,7 @@ fn core_target_triage(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         TargetKind::Elf | TargetKind::Pe | TargetKind::MachO | TargetKind::MachOFat | TargetKind::Managed | TargetKind::DosCom | TargetKind::RawBinary
     );
     let parsed = if native_kind || t.kind == TargetKind::Unknown { super::native_common::image_for(&t).map(Some) } else { Ok(None) };
-    let builder = EvidenceBuilder::new("core_target_triage", t.subject(), Environment::builtin(ctx.session.clean_room())).params(json!({"path": p.path}));
+    let builder = EvidenceBuilder::new("core_target_triage", t.subject(), super::limits_tools::environment(ctx.session)).params(json!({"path": p.path}));
     let ev = match parsed {
         Ok(Some(img)) => {
             let beside = flutter_files_beside(&t.path, img.bin.format);
@@ -858,7 +858,7 @@ fn core_evidence_browse(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
         _ => "all-in-view",
     };
     let at_end = coverage.next_offset.is_none();
-    let e = EvidenceBuilder::new("core_evidence_browse", parent.subject.clone(), Environment::builtin(ctx.session.clean_room()))
+    let e = EvidenceBuilder::new("core_evidence_browse", parent.subject.clone(), super::limits_tools::environment(ctx.session))
         .params(params)
         .result(json!({"from_evidence": parent.id, "from_tool": parent.operation, "shown": shown, "coverage": {"status": status, "examined": coverage.examined, "total": coverage.total, "next_offset": coverage.next_offset, "at_end": at_end}}))
         .summary(format!("Part of {} evidence ({status}).", parent.operation))

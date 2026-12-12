@@ -426,7 +426,7 @@ fn runtime_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         engine_version: Some(env!("CARGO_PKG_VERSION").into()),
         host: host_triple(),
         language_id: None,
-        profile_digest: None,
+        profile_digest: super::limits_tools::changed_profile_digest(ctx.session),
     };
     let subject = Subject { kind: "capture".into(), sha256: cap.manifest.executable_sha256.clone(), name: Some(cap.manifest.executable_name.clone()) };
 
@@ -622,7 +622,7 @@ fn runtime_captures_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let mut b = EvidenceBuilder::new(
         "runtime_captures_compare",
         Subject { kind: "capture-pair".into(), sha256: None, name: Some("two captures".into()) },
-        Environment::builtin(ctx.session.clean_room()),
+        super::limits_tools::environment(ctx.session),
     )
     .params(json!({
         "left": l.id, "right": r.id,

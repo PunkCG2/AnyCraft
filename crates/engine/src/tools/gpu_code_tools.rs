@@ -17,7 +17,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "native_gpu_code_list",
         "GPU code objects",
-        "Find GPU code in any file (PE, ELF, Mach-O or raw): CUDA fat binary containers and their wrapper record, standalone cubins, PTX text, AMD GPU code objects and clang offload bundles. The file is hashed whole and every object gets a positional id `<first 8 hex of SHA-256>:<n>`; a later call that passes ids is refused when the file changed. View `objects` (default) lists each object with its stored location, kind, target (sm_75, compute_80, gfx90a...), encoding and notes; `targets` groups them by target; `kernels` decodes the chosen objects (ids, targets, or all) and lists distinct kernel declarations from PTX `.entry` (with parameter count), cubin entry symbols (parameter count from the kernel attributes) and AMD `.kd` descriptors, each with provenance (`stored`: read from the bytes as they are in the file; `decoded`: read after decompressing) and per-object coverage; `ptx` pages the text of one PTX object, offsets and limit in UTF-16 units. Compression: fat binary entries marked LZ4 (flag 0x2000) are decoded and kept only when the result has the declared size and is a valid ELF or PTX; any other compression, and compressed offload bundles (CCOB), stay encoded and report their location. Names are raw, never demangled. No GPU disassembly and no matching of kernels to host launches. Uses the active target unless path is given.",
+        "Find GPU code in any file (PE, ELF, Mach-O or raw): CUDA fat binary containers and their wrapper record, standalone cubins, PTX text, AMD GPU code objects and clang offload bundles. The file is hashed whole and every object gets a positional id `<first 8 hex of SHA-256>:<n>`; a later call that passes ids is refused when the file changed. View `objects` (default) lists each object with its stored location, kind, target (sm_75, compute_80, gfx90a...), encoding and notes; `targets` groups them by target; `kernels` decodes the chosen objects (ids, targets, or all) and lists distinct kernel declarations from PTX `.entry` (with parameter count), cubin entry symbols (parameter count from the kernel attributes) and AMD `.kd` descriptors, each with provenance (`stored`: read from the bytes as they are in the file; `decoded`: read after decompressing) and per-object coverage; `ptx` pages the text of one PTX object, offsets and limit in UTF-16 units. Compression: fat binary entries marked LZ4 (flag 0x2000) or holding a Zstandard frame are decoded and kept only when the result has the declared size and is a valid ELF or PTX; compressed offload bundles (CCOB, zlib or Zstandard) are decoded when the result is an offload bundle, and their entries are listed with `container_id` and offsets inside the decoded bundle. Any other compression stays encoded and reports its location. A fat binary wrapper record whose data pointer maps (PE sections or ELF segments) to a fat binary gets `points_to_id`. Names are raw, never demangled. No GPU disassembly and no matching of kernels to host launches. Uses the active target unless path is given.",
         "Find the GPU programs inside a program or library and list the kernels they define.",
         Toolset::Formats,
         Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
@@ -102,6 +102,12 @@ fn object_row(sha8: &str, o: &gpu_code::GpuObject) -> Value {
     if let Value::Object(m) = &mut v {
         m.insert("id".into(), json!(id_of(sha8, o.index)));
         m.insert("parent_id".into(), json!(o.parent.map(|p| id_of(sha8, p))));
+        if let Some(t) = o.points_to {
+            m.insert("points_to_id".into(), json!(id_of(sha8, t)));
+        }
+        if let Encoding::Within { container } = &o.encoding {
+            m.insert("container_id".into(), json!(id_of(sha8, *container)));
+        }
         m.insert("offset".into(), json!(format!("{:#x}", o.offset)));
         m.insert("offset_decimal".into(), json!(o.offset));
     }
@@ -114,11 +120,11 @@ fn counts(inv: &Inventory) -> Value {
         *by_kind.entry(serde_json::to_value(o.kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()).or_default() += 1;
     }
     let encoded = inv.objects.iter().filter(|o| matches!(o.encoding, Encoding::Encoded { .. })).count();
-    let decoded = inv.objects.iter().filter(|o| matches!(o.encoding, Encoding::Lz4 { .. })).count();
+    let decoded = inv.objects.iter().filter(|o| o.encoding.is_decoded()).count();
     let ptx = inv.objects.iter().filter(|o| o.content == Content::Ptx).count();
     let cubin = inv.objects.iter().filter(|o| o.content == Content::Cubin).count();
     let amd = inv.objects.iter().filter(|o| o.content == Content::AmdCode).count();
-    json!({"by_kind": by_kind, "ptx": ptx, "cubin": cubin, "amd_code": amd, "lz4_decoded": decoded, "encoded_not_decoded": encoded})
+    json!({"by_kind": by_kind, "ptx": ptx, "cubin": cubin, "amd_code": amd, "decoded": decoded, "encoded_not_decoded": encoded})
 }
 
 fn native_gpu_code_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -282,7 +288,7 @@ fn native_gpu_code_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             if o.content != Content::Ptx {
                 return Err(ToolError::invalid(format!("object {} is not PTX text", id_of(&sha8, idx))));
             }
-            let bytes = gpu_code::object_bytes(&input.bytes, o, MAX_DECODED).map_err(|e| {
+            let bytes = gpu_code::object_bytes(&input.bytes, &inv, o, MAX_DECODED).map_err(|e| {
                 ToolError::unsupported(format!(
                     "PTX object {} cannot be read: {e}. Its encoded bytes are at file offset {:#x}, {} bytes.",
                     id_of(&sha8, idx),
@@ -303,8 +309,7 @@ fn native_gpu_code_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             };
             let summary = format!("PTX text of {}: UTF-16 units {}..{} of {}.", id_of(&sha8, idx), p.offset.min(total), end, total);
             lims.push(Limitation::new("text_lossy", "Bytes that are not valid UTF-8 are shown as replacement characters."));
-            let result =
-                base(json!({"object": object_row(&sha8, o), "provenance": if matches!(o.encoding, Encoding::Lz4 { .. }) { "decoded" } else { "stored" },
+            let result = base(json!({"object": object_row(&sha8, o), "provenance": if o.encoding.is_decoded() { "decoded" } else { "stored" },
                 "text_units_total": total, "offset": p.offset, "next_offset": next, "text": slice}));
             finish(ctx, "native_gpu_code_list", &input, params_json(&p), result, summary, cov, lims)
         }

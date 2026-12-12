@@ -10,7 +10,7 @@
 use super::artifact_tools::resolve_evidence_input;
 use super::native_common::{name_of, native};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use craft_anything_evidence::{Confidence, Coverage, Environment, EvidenceBuilder, Location, Subject, ToolError};
+use craft_anything_evidence::{Confidence, Coverage, EvidenceBuilder, Location, Subject, ToolError};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -225,7 +225,7 @@ fn app_function_versions_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<Too
     let b = EvidenceBuilder::new(
         "app_function_versions_compare",
         Subject { kind: "function-pair".into(), sha256: None, name: Some(format!("{} vs {}", lf.name, rf.name)) },
-        Environment::builtin(ctx.session.clean_room()),
+        super::limits_tools::environment(ctx.session),
     )
     .params(json!({"left": l.id, "right": r.id}))
     .result(json!({"status": status, "changes": changes, "left": lf.summary(), "right": rf.summary()}))
@@ -377,7 +377,7 @@ fn core_evidence_exports_compare(ctx: &mut Ctx<'_>, params: Value) -> Result<Too
     let b = EvidenceBuilder::new(
         "core_evidence_exports_compare",
         Subject { kind: "bundle-pair".into(), sha256: None, name: Some("two evidence bundles".into()) },
-        Environment::builtin(ctx.session.clean_room()),
+        super::limits_tools::environment(ctx.session),
     )
     .params(json!({"older_bundle": p.older_bundle, "newer_bundle": p.newer_bundle}))
     .result(result)
@@ -509,7 +509,7 @@ fn app_changes_summarize(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let b = EvidenceBuilder::new(
         "app_changes_summarize",
         Subject { kind: "comparison-set".into(), sha256: None, name: Some(format!("{total} comparisons")) },
-        Environment::builtin(ctx.session.clean_room()),
+        super::limits_tools::environment(ctx.session),
     )
     .params(json!({"comparison_count": total}))
     .result(json!({"total": total, "changed": changed, "unchanged": total - changed, "items": items}))
@@ -622,7 +622,7 @@ fn app_call_path_find(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let b = EvidenceBuilder::new(
         "app_call_path_find",
         Subject { kind: "call-path".into(), sha256: None, name: Some(format!("{start:#x} → {goal:#x}")) },
-        Environment::builtin(ctx.session.clean_room()),
+        super::limits_tools::environment(ctx.session),
     )
     .params(json!({"start": format!("{start:#x}"), "goal": format!("{goal:#x}"), "function_count": p.functions.len()}))
     .result(json!({"found": found, "start": format!("{start:#x}"), "goal": format!("{goal:#x}"), "path": path_json, "nodes": adj.len()}))
@@ -750,7 +750,7 @@ fn app_runtime_correlate(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let b = EvidenceBuilder::new(
         "app_runtime_correlate",
         Subject { kind: "correlation".into(), sha256: None, name: Some(format!("{} mappings", p.mappings.len())) },
-        Environment::builtin(ctx.session.clean_room()),
+        super::limits_tools::environment(ctx.session),
     )
     .params(json!({"mapping_count": p.mappings.len()}))
     .result(json!({"agree": agree, "disagree": disagree, "incomplete": incomplete, "correlations": rows}))
@@ -824,7 +824,7 @@ fn app_rebuild_claim_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let b = EvidenceBuilder::new(
         "app_rebuild_claim_check",
         Subject { kind: "reconstruction".into(), sha256: None, name: Some(p.specification.goal.clone()) },
-        Environment::builtin(ctx.session.clean_room()),
+        super::limits_tools::environment(ctx.session),
     )
     .params(json!({"goal": p.specification.goal, "expectation_count": total}))
     .result(json!({"verified": verified, "satisfied": satisfied, "total": total, "expectations": rows}))
@@ -913,6 +913,26 @@ mod tests {
         let other = call(&e, "native_function_study", json!({"function": "helper"}));
         let diff = call_val(&e, "app_function_versions_compare", json!({"left": a, "right": other})).unwrap();
         assert_eq!(diff["result"]["status"], "changed");
+    }
+
+    /// A tool that is not a native format reader still records the limits it ran under, so the
+    /// evidence filter by profile finds it; under the launch limits the record carries no field.
+    #[test]
+    fn a_comparison_records_the_changed_limits_profile_and_only_then() {
+        let e = engine_with("prog.elf", &elf());
+        let a = call(&e, "native_function_study", json!({"function": "main"}));
+        let compare = || call(&e, "app_function_versions_compare", json!({"left": a.clone(), "right": a.clone()}))["id"].as_str().unwrap().to_string();
+        let show = |p: Value| call_val(&e, "core_evidence_show", p).unwrap()["result"].clone();
+        let at_launch = compare();
+        let rec = show(json!({"evidence_id": at_launch}));
+        assert!(rec["records"][0]["environment"].get("profile_digest").is_none(), "default limits add no field");
+        call_val(&e, "settings_limits_set", json!({"set": {"static_read_max_bytes": 3 * 1024 * 1024}})).unwrap();
+        let changed = compare();
+        assert_ne!(at_launch, changed, "the profile is part of the record's identity once it differs");
+        let digest = show(json!({"evidence_id": changed}))["records"][0]["environment"]["profile_digest"].as_str().expect("digest recorded").to_string();
+        let found = show(json!({"analysis_profile_digest": digest}));
+        assert!(found["records"].as_array().unwrap().iter().any(|r| r["id"] == changed.as_str()));
+        assert!(!found["records"].as_array().unwrap().iter().any(|r| r["id"] == at_launch.as_str()));
     }
 
     #[test]

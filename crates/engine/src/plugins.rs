@@ -362,7 +362,7 @@ fn call_plugin(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError
         engine_version: None,
         host: craft_anything_evidence::host_triple(),
         language_id: None,
-        profile_digest: None,
+        profile_digest: crate::tools::limits_tools::changed_profile_digest(ctx.session),
     };
     let e = EvidenceBuilder::new(ctx.tool, Subject { kind: "plugin".into(), sha256: None, name: Some(plugin.display_name().to_string()) }, env)
         .params(params)

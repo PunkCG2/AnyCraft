@@ -516,7 +516,7 @@ fn web_site_sign_in(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         }
     };
     let mut browser = browser;
-    let env = browser_env(ctx.session.clean_room(), &browser);
+    let env = browser_env(ctx.session, &browser);
     let started = Instant::now();
     let Some(profile) = browser.profile_dir().map(Path::to_path_buf) else {
         return Err(ToolError::internal("the sign-in browser had no profile"));
@@ -873,7 +873,7 @@ fn web_site_sign_out(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     } else {
         format!("No sign-in was saved for {key}, so there was nothing to forget.")
     };
-    let env = web_common::cdp_env(ctx.session.clean_room(), None);
+    let env = web_common::cdp_env(ctx.session, None);
     let ev = EvidenceBuilder::new(SIGN_OUT_TOOL, Subject { kind: "website".into(), sha256: None, name: Some(key.clone()) }, env)
         .params(json!({"site": key}))
         .result(json!({"site": key, "removed": removed}))

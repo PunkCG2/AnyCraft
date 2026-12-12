@@ -18,8 +18,15 @@ pub const MAX_PIXELS_WORKING_SET: u64 = 256 << 20;
 
 /// The evidence environment for a CDP-backed observation, in the run's mode: Clean room's
 /// visitor view of a website is a clean-room result (#157).
-pub fn cdp_env(clean_room: bool, engine_version: Option<String>) -> Environment {
-    Environment { clean_room, engine: "cdp".into(), engine_version, host: host_triple(), language_id: None, profile_digest: None }
+pub fn cdp_env(session: &crate::session::Session, engine_version: Option<String>) -> Environment {
+    Environment {
+        clean_room: session.clean_room(),
+        engine: "cdp".into(),
+        engine_version,
+        host: host_triple(),
+        language_id: None,
+        profile_digest: super::limits_tools::changed_profile_digest(session),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

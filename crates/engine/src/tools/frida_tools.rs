@@ -372,7 +372,7 @@ fn frida_env(ctx: &Ctx<'_>) -> Environment {
         engine_version: None,
         host: craft_anything_evidence::host_triple(),
         language_id: None,
-        profile_digest: None,
+        profile_digest: super::limits_tools::changed_profile_digest(ctx.session),
     }
 }
 

@@ -11,17 +11,28 @@
 //!   header_size`; `u64 stored_size`; `u32 compressed_size`; `u32 unknown`; `u16 minor`; `u16
 //!   major`; `u32 arch`; `u32 name_offset`; `u32 name_len`; `u64 flags`; `u64 zero`; `u64
 //!   decompressed_size`; PTX entries carry a longer header whose size field says so).
-//! - Compression: flag 0x2000 marks an entry stored as one LZ4 block. We decode it, and keep the
-//!   result only when its length equals the declared decompressed size and it is a valid ELF or
-//!   PTX text. Any other compression is reported as encoded, with its location, never guessed.
+//! - Compression: flag 0x2000 marks an entry stored as one LZ4 block; an entry whose payload
+//!   starts with the Zstandard frame magic (flag 0x1000 or a declared decompressed size) is one
+//!   Zstandard frame. We decode either, and keep the result only when its length equals the
+//!   declared decompressed size and it is a valid ELF or PTX text. Any other compression is
+//!   reported as encoded, with its location, never guessed.
 //! - Offload bundle: the 24-byte magic `__CLANG_OFFLOAD_BUNDLE__`, `u64 count`, then per entry
-//!   `u64 offset`, `u64 size`, `u64 id_len` and the id text. Compressed bundles (`CCOB`) are
-//!   named and located but not decoded.
+//!   `u64 offset`, `u64 size`, `u64 id_len` and the id text. A compressed bundle starts with
+//!   `CCOB`, `u16 version` (1..=3), `u16 method` (0 zlib, 1 Zstandard), then a total size (`u32`
+//!   in version 2, `u64` in version 3; none in version 1), the uncompressed size (`u32` in
+//!   versions 1 and 2, `u64` in version 3) and a `u64` hash. The compressed stream follows; the
+//!   hash is recorded and not verified. The decoded bytes must start with the bundle magic, and
+//!   the entries inside are listed with offsets relative to the decoded bytes.
+//! - Wrapper record: `u32 0x466243B1`, `u32 version`, then a pointer to the fat binary (and a
+//!   second pointer), each 8 bytes in 64-bit images and 4 in PE32. The pointer is a virtual
+//!   address: PE images map it through the section table, ELF images through the loadable
+//!   segments, using a relative relocation when the stored pointer is zero.
 
 use crate::bytes::Reader;
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 
 pub const FATBIN_MAGIC: [u8; 4] = [0x50, 0xed, 0x55, 0xba];
 pub const WRAPPER_MAGIC: [u8; 4] = [0xb1, 0x43, 0x62, 0x46];
@@ -30,6 +41,9 @@ pub const EM_CUDA: u16 = 190;
 pub const EM_AMDGPU: u16 = 224;
 const FLAG_LZ4: u64 = 0x2000;
 const FLAG_OTHER_COMPRESSION: u64 = 0x1000;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+/// Largest Zstandard window (log2) accepted; the format's own limit for decoders is 27.
+const MAX_ZSTD_WINDOW_LOG: u32 = 27;
 /// Most entries read from one container.
 const MAX_ENTRIES_PER_CONTAINER: usize = 65_536;
 
@@ -83,6 +97,13 @@ pub enum Encoding {
     Stored,
     /// One LZ4 block that decoded to the declared size and checked out as ELF or PTX.
     Lz4 { decoded_size: u64 },
+    /// One Zstandard frame that decoded to the declared size and checked out.
+    Zstd { decoded_size: u64 },
+    /// One zlib stream (compressed offload bundle) that decoded to the declared size.
+    Zlib { decoded_size: u64 },
+    /// Stored inside the decoded bytes of another object: `offset` and `size` are positions in
+    /// the decoded bytes of object `container`, not in the file.
+    Within { container: usize },
     /// Not decoded; the location is where the encoded bytes are.
     Encoded { reason: String },
 }
@@ -104,7 +125,17 @@ pub struct GpuObject {
     /// Entry id or object name when the container gives one.
     pub name: Option<String>,
     pub flags: Option<u64>,
+    /// For a wrapper record: the fat binary container its data pointer lands on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub points_to: Option<usize>,
     pub notes: Vec<String>,
+}
+
+impl Encoding {
+    /// The object's bytes come from decoding something, not straight from the file.
+    pub fn is_decoded(&self) -> bool {
+        matches!(self, Encoding::Lz4 { .. } | Encoding::Zstd { .. } | Encoding::Zlib { .. } | Encoding::Within { .. })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -200,6 +231,126 @@ pub fn lz4_block(src: &[u8], expected: usize) -> Result<Vec<u8>, &'static str> {
         return Err("output shorter than declared");
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Zstandard and zlib streams that must produce exactly the declared size
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Codec {
+    Lz4,
+    Zstd,
+    Zlib,
+}
+
+/// Window size log2 a Zstandard frame header declares (single-segment frames have no window
+/// field; their window is the content size, which the caller bounds).
+fn zstd_window_log(frame: &[u8]) -> Option<u32> {
+    let desc = *frame.get(4)?;
+    if desc & 0x20 != 0 {
+        return Some(0);
+    }
+    Some(10 + u32::from(*frame.get(5)? >> 3))
+}
+
+/// Decode one Zstandard frame at the start of `src` into exactly `expected` bytes. Returns the
+/// bytes and how many input bytes the frame used.
+fn zstd_frame(src: &[u8], expected: usize) -> Result<(Vec<u8>, usize), String> {
+    if src.get(..4) != Some(&ZSTD_MAGIC) {
+        return Err("no Zstandard frame magic".into());
+    }
+    if zstd_window_log(src).is_none_or(|w| w > MAX_ZSTD_WINDOW_LOG) {
+        return Err(format!("the frame declares a window over 2^{MAX_ZSTD_WINDOW_LOG} bytes"));
+    }
+    let mut input = src;
+    let mut dec = ruzstd::decoding::StreamingDecoder::new(&mut input).map_err(|e| format!("Zstandard header: {e}"))?;
+    let mut out = Vec::new();
+    // One byte more than declared proves the frame is longer than it says.
+    (&mut dec).take(expected as u64 + 1).read_to_end(&mut out).map_err(|e| format!("Zstandard decode failed: {e}"))?;
+    drop(dec);
+    if out.len() != expected {
+        return Err(if out.len() > expected { "output longer than declared".into() } else { "output shorter than declared".into() });
+    }
+    Ok((out, src.len() - input.len()))
+}
+
+/// Decode one zlib stream at the start of `src` into exactly `expected` bytes.
+fn zlib_stream(src: &[u8], expected: usize) -> Result<(Vec<u8>, usize), String> {
+    use miniz_oxide::inflate::TINFLStatus;
+    use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags as f};
+    // Deflate cannot expand beyond about 1032 to 1.
+    if expected as u64 > (src.len() as u64).saturating_mul(1100).saturating_add(64) {
+        return Err("the declared size is larger than the stream can produce".into());
+    }
+    let mut out = vec![0u8; expected];
+    let mut d = DecompressorOxide::new();
+    let (status, used, written) =
+        decompress(&mut d, src, &mut out, 0, f::TINFL_FLAG_PARSE_ZLIB_HEADER | f::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | f::TINFL_FLAG_COMPUTE_ADLER32);
+    if status != TINFLStatus::Done {
+        return Err(format!("zlib decode failed: {status:?}"));
+    }
+    if written != expected {
+        return Err("output shorter than declared".into());
+    }
+    Ok((out, used))
+}
+
+fn decode_stream(codec: Codec, src: &[u8], expected: usize) -> Result<(Vec<u8>, usize), String> {
+    match codec {
+        Codec::Lz4 => lz4_block(src, expected).map(|v| (v, src.len())).map_err(|e| format!("LZ4 decode failed: {e}")),
+        Codec::Zstd => zstd_frame(src, expected),
+        Codec::Zlib => zlib_stream(src, expected),
+    }
+}
+
+/// A compressed offload bundle header.
+#[derive(Debug, Clone, Copy)]
+struct CcobHeader {
+    version: u16,
+    method: u16,
+    /// Declared size of the whole compressed bundle (versions 2 and 3).
+    total: Option<u64>,
+    decoded: u64,
+    hash: u64,
+    header_len: usize,
+}
+
+fn ccob_header(b: &[u8]) -> Option<CcobHeader> {
+    let r = rd(b);
+    if b.get(..4)? != b"CCOB" {
+        return None;
+    }
+    let version = r.u16_le(4)?;
+    let method = r.u16_le(6)?;
+    if !(1..=3).contains(&version) || method > 1 {
+        return None;
+    }
+    let (total, decoded, hash, header_len) = match version {
+        1 => (None, u64::from(r.u32_le(8)?), r.u64_le(12)?, 20),
+        2 => (Some(u64::from(r.u32_le(8)?)), u64::from(r.u32_le(12)?), r.u64_le(16)?, 24),
+        _ => (Some(r.u64_le(8)?), r.u64_le(16)?, r.u64_le(24)?, 32),
+    };
+    Some(CcobHeader { version, method, total, decoded, hash, header_len })
+}
+
+/// Decode the compressed offload bundle at the start of `b`. The result must start with the
+/// bundle magic. Returns the decoded bytes and the bytes of `b` the bundle occupies.
+fn ccob_decode(b: &[u8], max_decoded: u64) -> Result<(Vec<u8>, usize), String> {
+    let h = ccob_header(b).ok_or("not a compressed offload bundle header")?;
+    if h.decoded == 0 || h.decoded > max_decoded {
+        return Err(format!("declared decompressed size {} is zero or over the cap {max_decoded}", h.decoded));
+    }
+    let end = match h.total {
+        Some(t) => usize::try_from(t).ok().filter(|&t| t >= h.header_len && t <= b.len()).ok_or("the declared total size does not fit the file")?,
+        None => b.len(),
+    };
+    let payload = b.get(h.header_len..end).ok_or("the header runs past the file")?;
+    let codec = if h.method == 0 { Codec::Zlib } else { Codec::Zstd };
+    let (out, used) = decode_stream(codec, payload, h.decoded as usize)?;
+    if out.get(..BUNDLE_MAGIC.len()) != Some(BUNDLE_MAGIC.as_slice()) {
+        return Err("the decoded bytes do not start with the offload bundle magic; not trusted".into());
+    }
+    Ok((out, if h.total.is_some() { end } else { h.header_len + used }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -415,6 +566,134 @@ fn strip_comments(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Virtual addresses of the host image (PE and 64-bit ELF)
+
+struct Seg {
+    va: u64,
+    off: u64,
+    len: u64,
+}
+
+struct AddrMap {
+    /// Bytes in a pointer of this image (8, or 4 for PE32).
+    ptr_size: usize,
+    segs: Vec<Seg>,
+    /// ELF: pointer slot address to the addend of the relative relocation that fills it.
+    rel_values: BTreeMap<u64, u64>,
+    /// PE: addresses covered by a base relocation.
+    relocated: BTreeSet<u64>,
+}
+
+/// One offload bundle table row: offset from the bundle start, size, id.
+type BundleRow = (usize, usize, String);
+
+const MAX_RELOCS: usize = 4_000_000;
+
+impl AddrMap {
+    fn to_off(&self, va: u64) -> Option<usize> {
+        let s = self.segs.iter().find(|s| va >= s.va && va - s.va < s.len)?;
+        usize::try_from(s.off + (va - s.va)).ok()
+    }
+
+    fn to_va(&self, off: usize) -> Option<u64> {
+        let off = off as u64;
+        let s = self.segs.iter().find(|s| off >= s.off && off - s.off < s.len)?;
+        Some(s.va + (off - s.off))
+    }
+}
+
+fn pe_map(file: &[u8]) -> Option<AddrMap> {
+    let r = rd(file);
+    let pe = usize::try_from(r.u32_le(0x3c)?).ok()?;
+    if file.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let nsec = usize::from(r.u16_le(pe + 6)?);
+    let optsz = usize::from(r.u16_le(pe + 20)?);
+    let opt = pe + 24;
+    let (base, ptr_size, dirs) = match r.u16_le(opt)? {
+        0x20b => (r.u64_le(opt + 24)?, 8, opt + 112),
+        0x10b => (u64::from(r.u32_le(opt + 28)?), 4, opt + 96),
+        _ => return None,
+    };
+    let hdrs = u64::from(r.u32_le(opt + 60)?).min(file.len() as u64);
+    let mut segs = vec![Seg { va: base, off: 0, len: hdrs }];
+    for i in 0..nsec.min(96) {
+        let at = opt + optsz + i * 40;
+        let (Some(vsize), Some(rva), Some(rawsz), Some(raw)) = (r.u32_le(at + 8), r.u32_le(at + 12), r.u32_le(at + 16), r.u32_le(at + 20)) else { break };
+        let len = if vsize == 0 { rawsz } else { rawsz.min(vsize) };
+        let len = u64::from(len).min((file.len() as u64).saturating_sub(u64::from(raw)));
+        segs.push(Seg { va: base.wrapping_add(u64::from(rva)), off: u64::from(raw), len });
+    }
+    let mut m = AddrMap { ptr_size, segs, rel_values: BTreeMap::new(), relocated: BTreeSet::new() };
+    // Base relocation directory (directory 5): blocks of a page address and 16-bit entries.
+    if let (Some(rva), Some(size)) = (r.u32_le(dirs + 40), r.u32_le(dirs + 44))
+        && let Some(start) = m.to_off(base.wrapping_add(u64::from(rva)))
+    {
+        let end = start.saturating_add(size as usize).min(file.len());
+        let mut p = start;
+        while p + 8 <= end && m.relocated.len() < MAX_RELOCS {
+            let (Some(page), Some(bsz)) = (r.u32_le(p), r.u32_le(p + 4)) else { break };
+            let bsz = bsz as usize;
+            if bsz < 8 {
+                break;
+            }
+            for e in (p + 8..(p + bsz).min(end)).step_by(2) {
+                let Some(v) = r.u16_le(e) else { break };
+                if matches!(v >> 12, 3 | 10) {
+                    m.relocated.insert(base.wrapping_add(u64::from(page)).wrapping_add(u64::from(v & 0xfff)));
+                }
+            }
+            p += bsz;
+        }
+    }
+    Some(m)
+}
+
+fn elf_map(file: &[u8]) -> Option<AddrMap> {
+    let e = Elf::parse(file)?;
+    let r = rd(file);
+    let phoff = usize::try_from(r.u64_le(32)?).ok()?;
+    let phentsize = usize::from(r.u16_le(54)?);
+    let phnum = usize::from(r.u16_le(56)?);
+    let mut segs = Vec::new();
+    if phoff != 0 && phentsize >= 56 {
+        for i in 0..phnum.min(MAX_SECTIONS) {
+            let at = phoff.checked_add(i.checked_mul(phentsize)?)?;
+            if r.u32_le(at) == Some(1)
+                && let (Some(off), Some(va), Some(filesz)) = (r.u64_le(at + 8), r.u64_le(at + 16), r.u64_le(at + 32))
+            {
+                segs.push(Seg { va, off, len: filesz.min((file.len() as u64).saturating_sub(off)) });
+            }
+        }
+    }
+    let relative = match e.machine {
+        62 => Some(8u64),
+        183 => Some(1027),
+        243 => Some(3),
+        _ => None,
+    };
+    let mut rel_values = BTreeMap::new();
+    if let Some(rel) = relative {
+        for sec in e.sections().iter().filter(|s| s.ty == 4) {
+            for j in 0..(sec.size / 24).min(MAX_RELOCS) {
+                let at = sec.offset.saturating_add(j * 24);
+                if let (Some(off), Some(info), Some(add)) = (r.u64_le(at), r.u64_le(at + 8), r.u64_le(at + 16))
+                    && info & 0xffff_ffff == rel
+                {
+                    rel_values.insert(off, add);
+                }
+            }
+        }
+    }
+    Some(AddrMap { ptr_size: 8, segs, rel_values, relocated: BTreeSet::new() })
+}
+
+fn addr_map(file: &[u8]) -> Option<AddrMap> {
+    if file.get(..2) == Some(b"MZ") { pe_map(file) } else { elf_map(file) }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Scan
 
 struct Scan<'a> {
@@ -424,6 +703,9 @@ struct Scan<'a> {
     decoded_total: u64,
     truncated: bool,
     warnings: Vec<String>,
+    map: Option<AddrMap>,
+    /// (wrapper object, file offset its data pointer lands on), resolved after the scan.
+    links: Vec<(usize, usize)>,
 }
 
 impl Scan<'_> {
@@ -454,6 +736,7 @@ impl Scan<'_> {
             target: None,
             name: None,
             flags: None,
+            points_to: None,
             notes: Vec::new(),
         }
     }
@@ -540,7 +823,9 @@ impl Scan<'_> {
                 _ => Content::Unknown,
             };
             let lz4 = flags & FLAG_LZ4 != 0;
-            let stored = if lz4 { csz as usize } else { psz };
+            let payload_magic = self.file.get(payload..payload.saturating_add(4));
+            let zstd = !lz4 && payload_magic == Some(ZSTD_MAGIC.as_slice()) && (flags & FLAG_OTHER_COMPRESSION != 0 || dsz != 0);
+            let stored = if lz4 || (zstd && csz > 0 && (csz as usize) <= psz) { csz as usize } else { psz };
             let mut o = Self::obj(Kind::FatbinEntry, content, Some(cidx), payload, stored.min(self.file.len().saturating_sub(payload)));
             o.flags = Some(flags);
             if nlen > 0
@@ -559,9 +844,16 @@ impl Scan<'_> {
                 o.size = o.size.min(end.saturating_sub(payload) as u64);
             }
             if lz4 {
-                self.check_lz4(&mut o, payload, csz as usize, dsz, kind);
+                self.check_compressed(&mut o, Codec::Lz4, payload, csz as usize, dsz, kind);
+            } else if zstd {
+                let src_len = if csz > 0 && (csz as usize) <= psz { csz as usize } else { psz };
+                self.check_compressed(&mut o, Codec::Zstd, payload, src_len, dsz, kind);
             } else if flags & FLAG_OTHER_COMPRESSION != 0 {
-                o.encoding = Encoding::Encoded { reason: format!("compression flag {FLAG_OTHER_COMPRESSION:#x} is not a scheme we have verified") };
+                o.encoding = Encoding::Encoded {
+                    reason: format!(
+                        "compression flag {FLAG_OTHER_COMPRESSION:#x} is set and the payload does not start with a Zstandard frame; not a scheme we have verified"
+                    ),
+                };
             } else if kind == 2 {
                 let slice = self.file.get(payload..payload.saturating_add(psz).min(end)).unwrap_or(&[]);
                 match Elf::parse(slice) {
@@ -603,7 +895,7 @@ impl Scan<'_> {
         Some(end - at)
     }
 
-    fn check_lz4(&mut self, o: &mut GpuObject, payload: usize, csz: usize, dsz: u64, kind: u16) {
+    fn check_compressed(&mut self, o: &mut GpuObject, codec: Codec, payload: usize, csz: usize, dsz: u64, kind: u16) {
         let enc = |why: String| Encoding::Encoded { reason: why };
         if dsz == 0 || dsz > self.lim.max_decoded_object {
             o.encoding = enc(format!("declared decompressed size {dsz} is zero or over the per-object cap {}", self.lim.max_decoded_object));
@@ -617,8 +909,9 @@ impl Scan<'_> {
             o.encoding = enc("the compressed bytes run past the end of the file".into());
             return;
         };
-        match lz4_block(src, dsz as usize) {
-            Ok(out) => {
+        let name = if codec == Codec::Zstd { "Zstandard" } else { "LZ4" };
+        match decode_stream(codec, src, dsz as usize) {
+            Ok((out, _)) => {
                 self.decoded_total += dsz;
                 let valid = match kind {
                     2 => Elf::parse(&out).is_some_and(|e| e.machine == EM_CUDA),
@@ -626,7 +919,7 @@ impl Scan<'_> {
                     _ => false,
                 };
                 if valid {
-                    o.encoding = Encoding::Lz4 { decoded_size: dsz };
+                    o.encoding = if codec == Codec::Zstd { Encoding::Zstd { decoded_size: dsz } } else { Encoding::Lz4 { decoded_size: dsz } };
                     if kind == 1 {
                         let text = String::from_utf8_lossy(&out);
                         if let Some(t) = ptx_target(&text) {
@@ -634,10 +927,10 @@ impl Scan<'_> {
                         }
                     }
                 } else {
-                    o.encoding = enc("the LZ4 block decoded to the declared size but the result is not a CUDA ELF or PTX text; not trusted".into());
+                    o.encoding = enc(format!("the {name} data decoded to the declared size but the result is not a CUDA ELF or PTX text; not trusted"));
                 }
             }
-            Err(e) => o.encoding = enc(format!("LZ4 decode failed: {e}")),
+            Err(e) => o.encoding = enc(e),
         }
     }
 
@@ -653,15 +946,50 @@ impl Scan<'_> {
         if !(1..=2).contains(&version) {
             return None;
         }
-        let data = r.u64_le(at + 8)?;
-        let mut o = Self::obj(Kind::FatbinWrapper, Content::Container, None, at, 24.min(self.file.len() - at));
-        o.notes.push(format!("wrapper version {version}; the data pointer {data:#x} is a virtual address and is not followed"));
-        self.push(o);
-        Some(24)
+        let ptr = self.map.as_ref().map_or(8, |m| m.ptr_size);
+        let data = if ptr == 4 { u64::from(r.u32_le(at + 8)?) } else { r.u64_le(at + 8)? };
+        let len = 8 + 2 * ptr;
+        let mut o = Self::obj(Kind::FatbinWrapper, Content::Container, None, at, len.min(self.file.len() - at));
+        let mut land = None;
+        match &self.map {
+            None => o.notes.push(format!("wrapper version {version}; the data pointer {data:#x} is a virtual address and this file has no address map (PE or 64-bit ELF), so it is not followed")),
+            Some(m) => {
+                let mut value = data;
+                if value == 0
+                    && let Some(slot) = m.to_va(at + 8)
+                    && let Some(&a) = m.rel_values.get(&slot)
+                {
+                    value = a;
+                    o.notes.push(format!("the stored pointer is zero; the relative relocation at {slot:#x} supplies {a:#x}"));
+                } else if let Some(slot) = m.to_va(at + 8)
+                    && m.relocated.contains(&slot)
+                {
+                    o.notes.push("the pointer slot is covered by a base relocation; the stored value is for the preferred image base".into());
+                }
+                match m.to_off(value) {
+                    None => o.notes.push(format!("wrapper version {version}; the data pointer {value:#x} does not map to bytes stored in the file")),
+                    Some(off) if self.file.get(off..off + 4) == Some(FATBIN_MAGIC.as_slice()) => {
+                        o.notes.push(format!("wrapper version {version}; the data pointer {value:#x} maps to file offset {off:#x}, which starts a fat binary"));
+                        land = Some(off);
+                    }
+                    Some(off) => o.notes.push(format!(
+                        "wrapper version {version}; the data pointer {value:#x} maps to file offset {off:#x}, which does not start a fat binary (first bytes {:02x?})",
+                        self.file.get(off..off.saturating_add(4)).unwrap_or(&[])
+                    )),
+                }
+            }
+        }
+        let idx = self.push(o)?;
+        if let Some(off) = land {
+            self.links.push((idx, off));
+        }
+        Some(len)
     }
 
-    fn bundle_at(&mut self, at: usize) -> Option<usize> {
-        let r = rd(self.file);
+    /// Entries of a bundle table read from `b` (the bundle starts at `at`). Returns the size of
+    /// the table and the entries as (offset from the bundle start, size, id).
+    fn bundle_table(b: &[u8], at: usize) -> Option<(usize, Vec<BundleRow>)> {
+        let r = rd(b);
         let count = usize::try_from(r.u64_le(at + 24)?).ok()?;
         if count > 4096 {
             return None;
@@ -679,20 +1007,22 @@ impl Scan<'_> {
             entries.push((off, size, id));
             p = p.checked_add(24)?.checked_add(idlen)?;
         }
-        let mut extent = p - at;
-        for (off, size, _) in &entries {
-            extent = extent.max(off.saturating_add(*size));
-        }
-        let end = at.saturating_add(extent).min(self.file.len());
-        let c = Self::obj(Kind::OffloadBundle, Content::Container, None, at, end - at);
-        let cidx = self.push(c)?;
+        Some((p - at, entries))
+    }
+
+    /// List bundle entries. `data` holds the bundle from `base`; `within` names the object whose
+    /// decoded bytes `data` is, when it is not the file.
+    fn bundle_entries(&mut self, cidx: usize, entries: Vec<BundleRow>, data: &[u8], base: usize, within: Option<usize>) {
         for (off, size, id) in entries {
-            let start = at.saturating_add(off);
+            let start = base.saturating_add(off);
             let mut o = Self::obj(Kind::BundleEntry, Content::Unknown, Some(cidx), start, size);
+            if let Some(container) = within {
+                o.encoding = Encoding::Within { container };
+            }
             o.name = Some(id.clone());
             o.target = id.rsplit('-').next().filter(|t| t.starts_with("gfx") || t.starts_with("sm_")).map(str::to_string);
-            match start.checked_add(size).and_then(|e| self.file.get(start..e)) {
-                None => o.notes.push("the entry's range is outside the file".into()),
+            match start.checked_add(size).and_then(|e| data.get(start..e)) {
+                None => o.notes.push("the entry's range is outside the data".into()),
                 Some(_) if size == 0 => o.notes.push("empty entry (a placeholder for the host)".into()),
                 Some(bytes) => {
                     if let Some(e) = Elf::parse(bytes) {
@@ -724,29 +1054,55 @@ impl Scan<'_> {
                 break;
             }
         }
+    }
+
+    fn bundle_at(&mut self, at: usize) -> Option<usize> {
+        let (table, entries) = Self::bundle_table(self.file, at)?;
+        let mut extent = table;
+        for (off, size, _) in &entries {
+            extent = extent.max(off.saturating_add(*size));
+        }
+        let end = at.saturating_add(extent).min(self.file.len());
+        let c = Self::obj(Kind::OffloadBundle, Content::Container, None, at, end - at);
+        let cidx = self.push(c)?;
+        let file = self.file;
+        self.bundle_entries(cidx, entries, file, at, None);
         Some(end - at)
     }
 
     fn compressed_bundle_at(&mut self, at: usize) -> Option<usize> {
-        let r = rd(self.file);
-        let version = r.u16_le(at + 4)?;
-        let method = r.u16_le(at + 6)?;
-        if !(1..=3).contains(&version) || method > 1 {
-            return None;
-        }
-        // Declared total size: u32 in version 2, u64 in version 3; version 1 has none.
-        let total = match version {
-            2 => r.u32_le(at + 8).map(u64::from),
-            3 => r.u64_le(at + 8),
-            _ => None,
-        };
-        let size =
-            total.and_then(|t| usize::try_from(t).ok()).filter(|&t| t >= 16 && at.saturating_add(t) <= self.file.len()).unwrap_or(16.min(self.file.len() - at));
+        let tail = self.file.get(at..)?;
+        let h = ccob_header(tail)?;
+        let method = if h.method == 0 { "zlib" } else { "Zstandard" };
+        let mut size = h.total.and_then(|t| usize::try_from(t).ok()).filter(|&t| t >= h.header_len && t <= tail.len()).unwrap_or(h.header_len.min(tail.len()));
         let mut o = Self::obj(Kind::CompressedBundle, Content::Container, None, at, size);
-        o.encoding = Encoding::Encoded {
-            reason: format!("compressed offload bundle (version {version}, method {}); not decoded", if method == 0 { "zlib" } else { "zstd" }),
-        };
-        self.push(o);
+        o.flags = Some(h.hash);
+        o.notes.push(format!(
+            "compressed offload bundle: version {}, method {method}, {} bytes uncompressed, header hash {:#018x} (recorded, not verified)",
+            h.version, h.decoded, h.hash
+        ));
+        let mut inner = None;
+        if self.decoded_total.saturating_add(h.decoded) > self.lim.max_decoded_total {
+            o.encoding = Encoding::Encoded { reason: "the scan's total decode budget is used up; not decoded".into() };
+        } else {
+            match ccob_decode(tail, self.lim.max_decoded_object) {
+                Ok((dec, used)) => {
+                    self.decoded_total += h.decoded;
+                    size = used;
+                    o.size = used as u64;
+                    o.encoding = if h.method == 0 { Encoding::Zlib { decoded_size: h.decoded } } else { Encoding::Zstd { decoded_size: h.decoded } };
+                    inner = Some(dec);
+                }
+                Err(e) => o.encoding = Encoding::Encoded { reason: format!("compressed offload bundle ({method}) not decoded: {e}") },
+            }
+        }
+        let cidx = self.push(o)?;
+        if let Some(dec) = inner {
+            match Self::bundle_table(&dec, 0) {
+                Some((_, entries)) => self.bundle_entries(cidx, entries, &dec, 0, Some(cidx)),
+                None => self.warn(format!("compressed offload bundle at {at:#x}: the decoded bundle's table is not readable")),
+            }
+        }
         Some(size.max(1))
     }
 
@@ -814,7 +1170,7 @@ fn host_sections(file: &[u8]) -> (&'static str, Vec<HostSection>) {
 /// Find every GPU code object in `file`.
 pub fn inventory(file: &[u8], lim: Limits) -> Inventory {
     let (host_format, host_sections) = host_sections(file);
-    let mut s = Scan { file, lim, objects: Vec::new(), decoded_total: 0, truncated: false, warnings: Vec::new() };
+    let mut s = Scan { file, lim, objects: Vec::new(), decoded_total: 0, truncated: false, warnings: Vec::new(), map: addr_map(file), links: Vec::new() };
     let mut i = 0usize;
     while i < file.len() && !s.full() {
         let Some(&c) = file.get(i) else { break };
@@ -831,6 +1187,25 @@ pub fn inventory(file: &[u8], lim: Limits) -> Inventory {
     }
     if s.full() {
         s.truncated = true;
+    }
+    for (w, off) in std::mem::take(&mut s.links) {
+        let target = s.objects.iter().position(|o| o.kind == Kind::FatbinContainer && o.offset == off as u64);
+        match target {
+            Some(t) => {
+                if let Some(o) = s.objects.get_mut(w) {
+                    o.points_to = Some(t);
+                }
+                let woff = s.objects.get(w).map_or(0, |w| w.offset);
+                if let Some(o) = s.objects.get_mut(t) {
+                    o.notes.push(format!("described by the wrapper record at {woff:#x}"));
+                }
+            }
+            None => {
+                if let Some(o) = s.objects.get_mut(w) {
+                    o.notes.push(format!("no fat binary container was listed at file offset {off:#x}; its header or the object cap stopped it"));
+                }
+            }
+        }
     }
     Inventory { host_format, host_sections, objects: s.objects, truncated: s.truncated, warnings: s.warnings }
 }
@@ -859,23 +1234,58 @@ pub fn targets(inv: &Inventory) -> Vec<TargetRow> {
 }
 
 /// The bytes of one object, decoded when it is stored compressed and the scheme is known.
-pub fn object_bytes<'a>(file: &'a [u8], o: &GpuObject, max_decoded: u64) -> Result<Cow<'a, [u8]>, String> {
+pub fn object_bytes<'a>(file: &'a [u8], inv: &Inventory, o: &GpuObject, max_decoded: u64) -> Result<Cow<'a, [u8]>, String> {
+    object_bytes_cached(file, inv, o, max_decoded, &mut None)
+}
+
+/// Like `object_bytes`; `cache` keeps the last decoded container so entries of one compressed
+/// bundle are not decoded again for each.
+fn object_bytes_cached<'a>(
+    file: &'a [u8],
+    inv: &Inventory,
+    o: &GpuObject,
+    max_decoded: u64,
+    cache: &mut Option<(usize, Vec<u8>)>,
+) -> Result<Cow<'a, [u8]>, String> {
+    let range = |len: usize| -> Result<(usize, usize), String> {
+        let off = usize::try_from(o.offset).map_err(|_| "offset out of range".to_string())?;
+        let end = off.checked_add(usize::try_from(o.size).unwrap_or(usize::MAX)).ok_or("range overflow")?;
+        if end > len {
+            return Err("the object's range is outside the file".to_string());
+        }
+        Ok((off, end))
+    };
     match &o.encoding {
         Encoding::Encoded { reason } => Err(reason.clone()),
         _ if o.content == Content::Container => Err("a container; select its entries".into()),
         Encoding::Stored => {
-            let off = usize::try_from(o.offset).map_err(|_| "offset out of range".to_string())?;
-            let end = off.checked_add(usize::try_from(o.size).unwrap_or(usize::MAX)).ok_or("range overflow")?;
+            let (off, end) = range(file.len())?;
             file.get(off..end).map(Cow::Borrowed).ok_or_else(|| "the object's range is outside the file".to_string())
         }
-        Encoding::Lz4 { decoded_size } => {
+        Encoding::Lz4 { decoded_size } | Encoding::Zstd { decoded_size } | Encoding::Zlib { decoded_size } => {
             if *decoded_size > max_decoded {
                 return Err(format!("decoded size {decoded_size} is over the cap {max_decoded}"));
             }
-            let off = usize::try_from(o.offset).map_err(|_| "offset out of range".to_string())?;
-            let end = off.checked_add(usize::try_from(o.size).unwrap_or(usize::MAX)).ok_or("range overflow")?;
+            let (off, end) = range(file.len())?;
             let src = file.get(off..end).ok_or("the object's range is outside the file")?;
-            lz4_block(src, *decoded_size as usize).map(Cow::Owned).map_err(|e| format!("LZ4 decode failed: {e}"))
+            let codec = match o.encoding {
+                Encoding::Zstd { .. } => Codec::Zstd,
+                Encoding::Zlib { .. } => Codec::Zlib,
+                _ => Codec::Lz4,
+            };
+            decode_stream(codec, src, *decoded_size as usize).map(|(v, _)| Cow::Owned(v))
+        }
+        Encoding::Within { container } => {
+            let c = inv.objects.get(*container).ok_or("the container object is missing")?;
+            if cache.as_ref().is_none_or(|(i, _)| i != container) {
+                let start = usize::try_from(c.offset).map_err(|_| "offset out of range".to_string())?;
+                let tail = file.get(start..).ok_or("the container is outside the file")?;
+                let (dec, _) = ccob_decode(tail, max_decoded)?;
+                *cache = Some((*container, dec));
+            }
+            let dec = &cache.as_ref().ok_or("no decoded container")?.1;
+            let (off, end) = range(dec.len()).map_err(|_| "the entry's range is outside the decoded bundle".to_string())?;
+            Ok(Cow::Owned(dec.get(off..end).ok_or("the entry's range is outside the decoded bundle")?.to_vec()))
         }
     }
 }
@@ -1053,20 +1463,21 @@ pub fn kernels(file: &[u8], inv: &Inventory, chosen: &[usize], max_kernels: usiz
     type Key = (String, KernelSource);
     let mut map: BTreeMap<Key, Kernel> = BTreeMap::new();
     let mut coverage = Vec::new();
+    let mut cache: Option<(usize, Vec<u8>)> = None;
     for &idx in chosen {
         let Some(o) = inv.objects.get(idx) else { continue };
         if o.content == Content::Container {
             coverage.push(ObjectKernelCoverage { object: idx, status: "unsupported", kernels: 0, reason: Some("a container; choose its entries".into()) });
             continue;
         }
-        let bytes = match object_bytes(file, o, max_decoded) {
+        let bytes = match object_bytes_cached(file, inv, o, max_decoded, &mut cache) {
             Ok(b) => b,
             Err(reason) => {
                 coverage.push(ObjectKernelCoverage { object: idx, status: "unsupported", kernels: 0, reason: Some(reason) });
                 continue;
             }
         };
-        let decoded = matches!(o.encoding, Encoding::Lz4 { .. });
+        let decoded = o.encoding.is_decoded();
         let remaining = max_kernels.saturating_sub(map.len()).max(1);
         let res = match o.content {
             Content::Ptx => {

@@ -170,8 +170,8 @@ pub(crate) fn deadline(ctx: &Ctx<'_>, timeout_secs: u64) -> Result<Deadline, Too
     Ok(Deadline::new(Duration::from_secs(timeout_secs), ctx.cancel.clone()))
 }
 
-pub(crate) fn browser_env(clean_room: bool, b: &Browser) -> craft_anything_evidence::Environment {
-    web_common::cdp_env(clean_room, Some(b.version.clone()))
+pub(crate) fn browser_env(session: &crate::session::Session, b: &Browser) -> craft_anything_evidence::Environment {
+    web_common::cdp_env(session, Some(b.version.clone()))
 }
 
 pub(crate) fn window_deadline(ctx: &Ctx<'_>, watch_ms: u64, overall: &Deadline) -> Deadline {
@@ -218,7 +218,7 @@ fn web_browser_connect(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         browser.endpoint.origin,
         targets.len()
     );
-    let ev = EvidenceBuilder::new("web_browser_connect", Subject { kind: "browser".into(), sha256: None, name: Some(browser.endpoint.origin.clone()) }, browser_env(ctx.session.clean_room(), &browser))
+    let ev = EvidenceBuilder::new("web_browser_connect", Subject { kind: "browser".into(), sha256: None, name: Some(browser.endpoint.origin.clone()) }, browser_env(ctx.session, &browser))
         .params(json!({"cdp_endpoint": p.cdp_endpoint, "launched": browser.launched}))
         .result(json!({"endpoint": browser.endpoint.origin, "product": browser.product, "protocol_version": browser.version, "launched": browser.launched, "targets": targets.len()}))
         .summary(summary)
@@ -271,7 +271,7 @@ fn web_pages_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let ev = EvidenceBuilder::new(
         "web_pages_list",
         Subject { kind: "browser".into(), sha256: None, name: Some(browser.endpoint.origin.clone()) },
-        browser_env(ctx.session.clean_room(), &browser),
+        browser_env(ctx.session, &browser),
     )
     .params(json!({"cdp_endpoint": p.cdp_endpoint}))
     .result(json!({"endpoint": browser.endpoint.origin, "product": browser.product, "protocol_version": browser.version, "targets": rows}))
@@ -932,17 +932,7 @@ fn web_page_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
         cap.result["frame_origins"].as_array().map_or(0, Vec::len),
         web_common::dialogs_said_in(&cap.result["dialogs"])
     );
-    let ev = passive_evidence(
-        "web_page_show",
-        ctx.session.clean_room(),
-        &browser,
-        &page_url,
-        cap.result,
-        summary,
-        cap.dropped,
-        p.hidden_values.len(),
-        secrets.redactions,
-    )?;
+    let ev = passive_evidence("web_page_show", ctx.session, &browser, &page_url, cap.result, summary, cap.dropped, p.hidden_values.len(), secrets.redactions)?;
     Ok(ToolOutput::evidence(ev))
 }
 
@@ -959,7 +949,7 @@ pub(crate) fn cleanup(client: &mut CdpClient, _dl: &Deadline) {
 #[allow(clippy::too_many_arguments)]
 fn passive_evidence(
     op: &'static str,
-    clean_room: bool,
+    session: &crate::session::Session,
     browser: &Browser,
     origin: &str,
     result: Value,
@@ -969,7 +959,7 @@ fn passive_evidence(
     redactions: u64,
 ) -> Result<craft_anything_evidence::Evidence, ToolError> {
     let outlines_partial = json_outline_limitation(&result);
-    let mut b = EvidenceBuilder::new(op, Subject { kind: "website".into(), sha256: None, name: Some(origin.to_string()) }, browser_env(clean_room, browser))
+    let mut b = EvidenceBuilder::new(op, Subject { kind: "website".into(), sha256: None, name: Some(origin.to_string()) }, browser_env(session, browser))
         .params(json!({"endpoint": browser.endpoint.origin, "sensitive_value_declarations": declared_secrets}))
         .result(result)
         .summary(summary)
@@ -1093,7 +1083,7 @@ fn web_page_js_analyze(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let ev = EvidenceBuilder::new(
         "web_page_js_analyze",
         Subject { kind: "website".into(), sha256: None, name: Some(page_url.clone()) },
-        browser_env(ctx.session.clean_room(), &browser),
+        browser_env(ctx.session, &browser),
     )
     .params(json!({"endpoint": browser.endpoint.origin, "load_source_maps": p.load_source_maps, "offset": p.offset, "limit": p.limit}))
     .result(result)
@@ -1250,17 +1240,7 @@ fn web_page_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
         p.watch_ms,
         web_common::dialogs_said_in(&cap.result["dialogs"])
     );
-    let ev = passive_evidence(
-        "web_page_watch",
-        ctx.session.clean_room(),
-        &browser,
-        &page_url,
-        cap.result,
-        summary,
-        cap.dropped,
-        p.hidden_values.len(),
-        secrets.redactions,
-    )?;
+    let ev = passive_evidence("web_page_watch", ctx.session, &browser, &page_url, cap.result, summary, cap.dropped, p.hidden_values.len(), secrets.redactions)?;
     Ok(ToolOutput::evidence(ev))
 }
 
@@ -1330,7 +1310,7 @@ fn web_mcp_tools_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let ev = EvidenceBuilder::new(
         "web_mcp_tools_list",
         Subject { kind: "website".into(), sha256: None, name: Some(page_url.clone()) },
-        browser_env(ctx.session.clean_room(), &browser),
+        browser_env(ctx.session, &browser),
     )
     .params(json!({"endpoint": browser.endpoint.origin}))
     .result(json!({"origin": page_url, "webmcp_supported": available, "tools": tools, "note": note, "dialogs": dialogs}))
@@ -1392,7 +1372,7 @@ fn web_page_screenshot_take(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let ev = EvidenceBuilder::new(
         "web_page_screenshot_take",
         Subject { kind: "website".into(), sha256: None, name: Some(page_url.clone()) },
-        browser_env(ctx.session.clean_room(), &browser),
+        browser_env(ctx.session, &browser),
     )
     .params(json!({"endpoint": browser.endpoint.origin, "target_id": p.target_id}))
     .result(json!({"origin": page_url, "screenshot": artifact, "dialogs": dialogs}))
@@ -2471,7 +2451,7 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         "secrets_hidden": p.hidden_values.len(),
         "secret_redactions": secrets.redactions,
     });
-    let mut b = EvidenceBuilder::new("web_walkthrough_record", Subject { kind: "website".into(), sha256: None, name: Some(start_url.clone()) }, browser_env(ctx.session.clean_room(), &browser))
+    let mut b = EvidenceBuilder::new("web_walkthrough_record", Subject { kind: "website".into(), sha256: None, name: Some(start_url.clone()) }, browser_env(ctx.session, &browser))
         .params(json!({"endpoint": browser.endpoint.origin, "launched": browser.launched, "action_count": p.actions.len(), "sensitive_value_declarations": p.hidden_values.len()}))
         .result(result)
         .summary(summary)

@@ -502,19 +502,19 @@ fn capped(v: Value) -> (Value, bool) {
     (json!({"truncated_json": text.get(..end).unwrap_or("")}), true)
 }
 
-fn jeb_env(server: &Value) -> Environment {
+fn jeb_env(session: &crate::session::Session, server: &Value) -> Environment {
     Environment {
         clean_room: false,
         engine: "jeb".into(),
         engine_version: server.pointer("/serverInfo/version").and_then(Value::as_str).map(String::from),
         host: host_triple(),
         language_id: None,
-        profile_digest: None,
+        profile_digest: crate::tools::limits_tools::changed_profile_digest(session),
     }
 }
 
-fn evidence(op: &str, subject: Subject, server: &Value, ep: &Endpoint, params: Value) -> EvidenceBuilder {
-    EvidenceBuilder::new(op, subject, jeb_env(server))
+fn evidence(session: &crate::session::Session, op: &str, subject: Subject, server: &Value, ep: &Endpoint, params: Value) -> EvidenceBuilder {
+    EvidenceBuilder::new(op, subject, jeb_env(session, server))
         .params(params)
         .authority(Authority::OutsideService)
         .location(Location::new("url", ep.url.clone()).with_label("JEB MCP server"))
@@ -565,7 +565,7 @@ fn engines_jeb_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         names.len(),
         if missing.is_empty() { String::new() } else { format!(", missing {}", missing.join(", ")) }
     );
-    let b = evidence("engines_jeb_check", server_subject(&ep), &server, &ep, json!({}));
+    let b = evidence(ctx.session, "engines_jeb_check", server_subject(&ep), &server, &ep, json!({}));
     let result = json!({
         "url": ep.url,
         "connected": true,
@@ -616,7 +616,7 @@ fn android_jeb_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let payload = c.call_tool("open_project", json!({"path": p.path}))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
     let subject = Subject { kind: "file".into(), sha256: Some(sha), name: name.clone() };
-    let b = evidence("android_jeb_open", subject, &server, &ep, json!({"path": p.path})).location(Location::new("path", p.path.clone()));
+    let b = evidence(ctx.session, "android_jeb_open", subject, &server, &ep, json!({"path": p.path})).location(Location::new("path", p.path.clone()));
     let summary = format!("JEB opened {}.", name.unwrap_or_else(|| p.path.clone()));
     finish(b, payload, json!({"url": ep.url, "path": p.path}), summary, Confidence::Observed)
 }
@@ -642,7 +642,7 @@ fn android_jeb_units_browse(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
         Some(n) => format!("JEB listed {n} unit(s) from index {}.", p.index),
         None => format!("JEB answered list_units from index {}.", p.index),
     };
-    let b = evidence("android_jeb_units_browse", server_subject(&ep), &server, &ep, args);
+    let b = evidence(ctx.session, "android_jeb_units_browse", server_subject(&ep), &server, &ep, args);
     finish(b, payload, json!({"url": ep.url, "index": p.index, "count": p.count, "units_returned": n}), summary, Confidence::Observed)
 }
 
@@ -664,7 +664,7 @@ fn android_jeb_decompile(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     }
     let payload = c.call_tool("decompile_code_item", args.clone())?;
     let summary = format!("JEB decompiled {kind} {}.", p.item_address);
-    let b = evidence("android_jeb_decompile", server_subject(&ep), &server, &ep, args)
+    let b = evidence(ctx.session, "android_jeb_decompile", server_subject(&ep), &server, &ep, args)
         .location(Location::new(if kind == "type" { "class" } else { "method" }, p.item_address.clone()))
         .limitation(Limitation::new("decompiler_output", "Decompiled source is a reconstruction; it may not compile or match the original exactly."));
     finish(b, payload, json!({"url": ep.url, "item_address": p.item_address, "item_kind": kind}), summary, Confidence::Derived)

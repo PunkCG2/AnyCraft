@@ -286,7 +286,7 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     let ev = EvidenceBuilder::new(
         "web_site_open",
         Subject { kind: "website".into(), sha256: None, name: Some(shown.clone()) },
-        browser_env(ctx.session.clean_room(), &browser),
+        browser_env(ctx.session, &browser),
     )
     .params(json!({"url": shown, "width": p.width, "height": p.height}))
     .result(json!({"url": final_url, "title": title, "facts": facts, "health": health, "dialogs": dialogs, "browser": site.product, "signed_in": want.is_some(), "signed_in_site": want, "own_browser": mine}))
@@ -757,7 +757,7 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let ev = EvidenceBuilder::new(
         "web_page_states_capture",
         Subject { kind: "website".into(), sha256: None, name: Some(shown.clone()) },
-        browser_env(ctx.session.clean_room(), &browser),
+        browser_env(ctx.session, &browser),
     )
     .params(json!({"max_states": p.max_states, "width": p.width}))
     .result(json!({"url": start, "found": found, "states": states, "folder": out.display().to_string()}))
@@ -1067,7 +1067,7 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         out.display()
     );
     let browser = site.handle();
-    let ev = EvidenceBuilder::new("web_site_capture", Subject { kind: "website".into(), sha256: None, name: Some(shown.clone()) }, browser_env(ctx.session.clean_room(), &browser))
+    let ev = EvidenceBuilder::new("web_site_capture", Subject { kind: "website".into(), sha256: None, name: Some(shown.clone()) }, browser_env(ctx.session, &browser))
         .params(json!({"widths": p.widths, "max_height": p.max_height, "include_html": p.include_html, "noise_pass": p.noise_pass, "visitor_view": visitor}))
         .result(json!({
             "output_directory": out.display().to_string(),

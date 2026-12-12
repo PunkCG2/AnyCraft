@@ -1013,7 +1013,7 @@ fn android_method_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let (slice, cov) = page(&rows, p.offset, p.limit);
     let listing: String =
         slice.iter().filter_map(|r| Some(format!("{}: {}", r.get("offset")?.as_str()?, r.get("text")?.as_str()?))).collect::<Vec<_>>().join("\n");
-    let mut env = Environment::builtin(ctx.session.clean_room());
+    let mut env = super::limits_tools::environment(ctx.session);
     let java = if p.java_source {
         let (v, lim) = jadx_source(ctx, &pkg.input.path, &dex::java_name(&class_desc));
         if v.get("status").and_then(Value::as_str) == Some("ok") {
@@ -1023,7 +1023,7 @@ fn android_method_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
                 engine_version: None,
                 host: craft_anything_evidence::host_triple(),
                 language_id: None,
-                profile_digest: None,
+                profile_digest: super::limits_tools::changed_profile_digest(ctx.session),
             };
             lims.push(Limitation::new(
                 "third_party_decompiler",

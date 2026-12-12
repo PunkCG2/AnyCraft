@@ -225,9 +225,8 @@ fn encoded_objects_report_unsupported_coverage_with_location_kept() {
     assert!(e.offset > 0);
 }
 
-#[test]
-fn offload_bundle_entries_carry_their_ids_and_targets() {
-    let amd = amd_object(0x3f, &["hip_k"]);
+/// An offload bundle with an empty host entry and one AMD code object.
+fn offload_bundle(amd: &[u8]) -> Vec<u8> {
     let ids = ["host-x86_64-pc-linux-gnu-", "hip-amdgcn-amd-amdhsa--gfx90a"];
     let table_len: usize = 32 + ids.iter().map(|i| 24 + i.len()).sum::<usize>();
     let mut b = b"__CLANG_OFFLOAD_BUNDLE__".to_vec();
@@ -242,7 +241,14 @@ fn offload_bundle_entries_carry_their_ids_and_targets() {
     b.extend_from_slice(&u64le(ids[1].len() as u64));
     b.extend_from_slice(ids[1].as_bytes());
     b.resize(off, 0);
-    b.extend_from_slice(&amd);
+    b.extend_from_slice(amd);
+    b
+}
+
+#[test]
+fn offload_bundle_entries_carry_their_ids_and_targets() {
+    let amd = amd_object(0x3f, &["hip_k"]);
+    let b = offload_bundle(&amd);
     let file = host(&[&b]);
     let inv = inventory(&file, lim());
     let e = inv.objects.iter().find(|o| o.kind == Kind::BundleEntry && o.content == Content::AmdCode).expect("amd entry");
@@ -253,17 +259,140 @@ fn offload_bundle_entries_carry_their_ids_and_targets() {
     assert!(inv.objects.iter().any(|o| o.kind == Kind::BundleEntry && o.content == Content::Unknown), "the empty host entry is listed");
 }
 
-#[test]
-fn compressed_bundles_are_named_but_stay_encoded() {
+fn zstd_bytes(data: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
+fn zlib_bytes(data: &[u8]) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
+}
+
+/// A compressed offload bundle: `version` 1..=3, `method` 0 zlib or 1 Zstandard.
+fn ccob(version: u16, method: u16, inner: &[u8], declared: u64) -> Vec<u8> {
+    let packed = if method == 0 { zlib_bytes(inner) } else { zstd_bytes(inner) };
+    let header_len = match version {
+        1 => 20,
+        2 => 24,
+        _ => 32,
+    };
+    let total = (header_len + packed.len()) as u64;
     let mut c = b"CCOB".to_vec();
-    c.extend_from_slice(&u16le(2));
-    c.extend_from_slice(&u16le(0));
-    c.extend_from_slice(&u32le(40));
-    c.extend_from_slice(&u32le(100));
-    c.extend_from_slice(&[0; 24]);
+    c.extend_from_slice(&u16le(version));
+    c.extend_from_slice(&u16le(method));
+    match version {
+        1 => c.extend_from_slice(&u32le(declared as u32)),
+        2 => {
+            c.extend_from_slice(&u32le(total as u32));
+            c.extend_from_slice(&u32le(declared as u32));
+        }
+        _ => {
+            c.extend_from_slice(&u64le(total));
+            c.extend_from_slice(&u64le(declared));
+        }
+    }
+    c.extend_from_slice(&u64le(0x1122_3344_5566_7788));
+    c.extend_from_slice(&packed);
+    c
+}
+
+#[test]
+fn compressed_bundles_decode_and_list_their_entries() {
+    let amd = amd_object(0x3f, &["hip_k"]);
+    let inner = offload_bundle(&amd);
+    for version in 1..=3u16 {
+        for method in 0..=1u16 {
+            let c = ccob(version, method, &inner, inner.len() as u64);
+            let file = host(&[&c]);
+            let inv = inventory(&file, lim());
+            let o = inv.objects.iter().find(|o| o.kind == Kind::CompressedBundle).expect("bundle");
+            let want_decoded = inner.len() as u64;
+            match (&o.encoding, method) {
+                (Encoding::Zlib { decoded_size }, 0) | (Encoding::Zstd { decoded_size }, 1) => assert_eq!(*decoded_size, want_decoded, "v{version} m{method}"),
+                (other, _) => panic!("v{version} m{method}: {other:?}"),
+            }
+            assert_eq!(o.size as usize, c.len(), "the object spans exactly the compressed bundle (v{version} m{method})");
+            let e = inv.objects.iter().find(|o| o.content == Content::AmdCode).expect("amd entry inside the decoded bundle");
+            assert_eq!(e.target.as_deref(), Some("gfx90a"));
+            assert_eq!(e.parent, Some(o.index));
+            assert!(matches!(e.encoding, Encoding::Within { container } if container == o.index));
+            // The entry offsets are positions in the decoded bytes, not in the file.
+            assert_eq!(&inner[e.offset as usize..][..e.size as usize], amd.as_slice());
+            let rep = kernels(&file, &inv, &[e.index], 10, 1 << 20);
+            assert_eq!(rep.kernels.first().map(|k| (k.name.as_str(), k.provenance)), Some(("hip_k", "decoded")));
+            let bytes = object_bytes(&file, &inv, e, 1 << 20).expect("entry bytes");
+            assert_eq!(bytes.as_ref(), amd.as_slice());
+        }
+    }
+}
+
+#[test]
+fn compressed_bundle_that_lies_or_decodes_to_something_else_stays_encoded() {
+    let amd = amd_object(0x3f, &["hip_k"]);
+    let inner = offload_bundle(&amd);
+    for method in 0..=1u16 {
+        for declared in [inner.len() as u64 + 3, inner.len() as u64 - 3, 0, u64::MAX] {
+            let file = host(&[&ccob(3, method, &inner, declared)]);
+            let inv = inventory(&file, lim());
+            let o = inv.objects.iter().find(|o| o.kind == Kind::CompressedBundle).expect("bundle is still named");
+            assert!(matches!(o.encoding, Encoding::Encoded { .. }), "m{method} declared {declared}");
+            assert!(o.offset > 0 && o.size > 0, "the location is kept");
+            assert!(inv.objects.iter().all(|o| !matches!(o.encoding, Encoding::Within { .. })), "nothing is listed from bytes that were not trusted");
+        }
+        let text = b"plain text that is not an offload bundle at all";
+        let not_bundle = ccob(2, method, text, text.len() as u64);
+        let inv = inventory(&host(&[&not_bundle]), lim());
+        let o = inv.objects.iter().find(|o| o.kind == Kind::CompressedBundle).expect("bundle");
+        assert!(matches!(&o.encoding, Encoding::Encoded { reason } if reason.contains("magic")));
+    }
+}
+
+#[test]
+fn a_zstd_window_larger_than_the_cap_is_refused_not_allocated() {
+    // Frame header: magic, descriptor with no single-segment flag, window descriptor 0xf8 (2^41).
+    let mut c = ccob(3, 1, b"x", 1);
+    c.truncate(32);
+    c.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0xf8, 0x00, 0x00, 0x00]);
     let inv = inventory(&host(&[&c]), lim());
     let o = inv.objects.iter().find(|o| o.kind == Kind::CompressedBundle).expect("bundle");
-    assert!(matches!(o.encoding, Encoding::Encoded { .. }));
+    assert!(matches!(&o.encoding, Encoding::Encoded { reason } if reason.contains("window")));
+}
+
+#[test]
+fn zstd_fatbin_entries_decode_when_they_check_out_and_stay_encoded_otherwise() {
+    let cub = cubin(75 | (75 << 16), &[("kern_a", 2)]);
+    let zc = zstd_bytes(&cub);
+    let zp = zstd_bytes(PTX.as_bytes());
+    let fb = fatbin(&[
+        entry(2, 75, 0x1041, &zc, zc.len() as u32, cub.len() as u64),
+        entry(1, 80, 0x1041, &zp, zp.len() as u32, PTX.len() as u64),
+        // Declares a longer result than the frame holds.
+        entry(2, 86, 0x1041, &zc, zc.len() as u32, cub.len() as u64 + 9),
+        // Valid Zstandard, but the bytes are not a GPU image.
+        entry(1, 87, 0x1041, &zstd_bytes(b"neither ELF nor PTX"), zstd_bytes(b"neither ELF nor PTX").len() as u32, 19),
+        // The compression flag with a payload that is not a Zstandard frame.
+        entry(2, 90, 0x1041, b"opaque bytes here", 17, 400),
+    ]);
+    let file = host(&[&fb]);
+    let inv = inventory(&file, lim());
+    let entries: Vec<&GpuObject> = inv.objects.iter().filter(|o| o.kind == Kind::FatbinEntry).collect();
+    assert_eq!(entries.len(), 5);
+    assert!(matches!(entries[0].encoding, Encoding::Zstd { decoded_size } if decoded_size == cub.len() as u64));
+    assert!(matches!(entries[1].encoding, Encoding::Zstd { .. }));
+    assert_eq!(entries[1].target.as_deref(), Some("sm_75"), "the decoded PTX names its target");
+    for e in &entries[2..] {
+        assert!(matches!(e.encoding, Encoding::Encoded { .. }), "{:?}", e.encoding);
+        assert!(e.offset > 0 && e.size > 0);
+    }
+    // The stored location is the frame itself.
+    assert_eq!(entries[0].size as usize, zc.len());
+    assert_eq!(&file[entries[0].offset as usize..][..4], &[0x28, 0xb5, 0x2f, 0xfd]);
+    let all: Vec<usize> = entries.iter().map(|o| o.index).collect();
+    let rep = kernels(&file, &inv, &all, 100, 1 << 20);
+    let k = |n: &str, s: KernelSource| rep.kernels.iter().find(|k| k.name == n && k.source == s).unwrap_or_else(|| panic!("{n}"));
+    assert_eq!(k("kern_a", KernelSource::CubinSymbol).provenance, "decoded");
+    assert_eq!(k("kern_a", KernelSource::PtxEntry).params, Some(2));
+    let bytes = object_bytes(&file, &inv, entries[0], 1 << 20).expect("decoded");
+    assert_eq!(bytes.as_ref(), cub.as_slice());
 }
 
 #[test]
@@ -278,6 +407,173 @@ fn wrapper_record_and_standalone_ptx_text_are_found() {
     assert_eq!(p.target.as_deref(), Some("sm_75"));
     let rep = kernels(&host(&[&w, PTX.as_bytes()]), &inv, &[p.index], 10, 1 << 20);
     assert_eq!(rep.kernels.len(), 2);
+}
+
+const IMAGE_BASE: u64 = 0x1_4000_0000;
+const PE32_BASE: u32 = 0x1400_0000;
+const SECTION_RVA: u64 = 0x2000;
+const SECTION_RAW: usize = 0x400;
+
+/// A minimal PE with one data section holding `body`; `reloc_slots` are section offsets listed as
+/// DIR64 (or HIGHLOW) base relocations. `pe32` selects the 32-bit layout (4-byte pointers).
+fn pe_image(body: &[u8], pe32: bool, reloc_slots: &[u32]) -> Vec<u8> {
+    let mut relocs = Vec::new();
+    if !reloc_slots.is_empty() {
+        let page = (SECTION_RVA as u32) & !0xfff;
+        relocs.extend_from_slice(&u32le(page));
+        let n = reloc_slots.len() + reloc_slots.len() % 2;
+        relocs.extend_from_slice(&u32le(8 + 2 * n as u32));
+        for r in reloc_slots {
+            relocs.extend_from_slice(&u16le(((if pe32 { 3 } else { 10 }) << 12) | ((SECTION_RVA as u32 + r) & 0xfff) as u16));
+        }
+        if reloc_slots.len() % 2 == 1 {
+            relocs.extend_from_slice(&u16le(0));
+        }
+    }
+    let reloc_off = body.len().div_ceil(16) * 16;
+    let mut sect = body.to_vec();
+    sect.resize(reloc_off, 0);
+    sect.extend_from_slice(&relocs);
+    let optsz = if pe32 { 224 } else { 240 };
+    let mut f = vec![0u8; SECTION_RAW];
+    f[..2].copy_from_slice(b"MZ");
+    f[0x3c..0x40].copy_from_slice(&u32le(0x80));
+    f[0x80..0x84].copy_from_slice(b"PE\0\0");
+    f[0x86..0x88].copy_from_slice(&u16le(1));
+    f[0x94..0x96].copy_from_slice(&u16le(optsz));
+    let opt = 0x98;
+    f[opt..opt + 2].copy_from_slice(&u16le(if pe32 { 0x10b } else { 0x20b }));
+    if pe32 {
+        f[opt + 28..opt + 32].copy_from_slice(&u32le(PE32_BASE));
+    } else {
+        f[opt + 24..opt + 32].copy_from_slice(&u64le(IMAGE_BASE));
+    }
+    f[opt + 60..opt + 64].copy_from_slice(&u32le(SECTION_RAW as u32));
+    let dirs = opt + if pe32 { 96 } else { 112 };
+    if !relocs.is_empty() {
+        f[dirs + 40..dirs + 44].copy_from_slice(&u32le(SECTION_RVA as u32 + reloc_off as u32));
+        f[dirs + 44..dirs + 48].copy_from_slice(&u32le(relocs.len() as u32));
+    }
+    let sec = opt + usize::from(optsz);
+    f[sec..sec + 6].copy_from_slice(b".nv_fb");
+    f[sec + 8..sec + 12].copy_from_slice(&u32le(sect.len() as u32));
+    f[sec + 12..sec + 16].copy_from_slice(&u32le(SECTION_RVA as u32));
+    f[sec + 16..sec + 20].copy_from_slice(&u32le(sect.len().div_ceil(512) as u32 * 512));
+    f[sec + 20..sec + 24].copy_from_slice(&u32le(SECTION_RAW as u32));
+    f.extend_from_slice(&sect);
+    f
+}
+
+/// A wrapper record whose data pointer is `ptr` (8 bytes, or 4 for PE32).
+fn wrapper(ptr: u64, ptr_size: usize) -> Vec<u8> {
+    let mut w = vec![0xb1, 0x43, 0x62, 0x46];
+    w.extend_from_slice(&u32le(1));
+    for v in [ptr, 0] {
+        if ptr_size == 8 {
+            w.extend_from_slice(&u64le(v));
+        } else {
+            w.extend_from_slice(&u32le(v as u32));
+        }
+    }
+    w
+}
+
+fn small_fatbin() -> Vec<u8> {
+    fatbin(&[entry(2, 75, 0x41, &cubin(75 | (75 << 16), &[("kern_a", 1)]), 0, 0)])
+}
+
+#[test]
+fn a_wrapper_in_a_pe_image_links_to_the_fat_binary_its_pointer_names() {
+    for (pe32, ptr_size) in [(false, 8usize), (true, 4)] {
+        let base = if pe32 { u64::from(PE32_BASE) } else { IMAGE_BASE };
+        let fb = small_fatbin();
+        // Wrapper at section offset 0, fat binary at 0x40, a second wrapper aimed at nothing.
+        let mut body = wrapper(base + SECTION_RVA + 0x40, ptr_size);
+        let second = body.len();
+        body.extend_from_slice(&wrapper(base + SECTION_RVA + 0x9000, ptr_size));
+        body.resize(0x40, 0);
+        body.extend_from_slice(&fb);
+        let file = pe_image(&body, pe32, &[8]);
+        let inv = inventory(&file, lim());
+        let wrappers: Vec<&GpuObject> = inv.objects.iter().filter(|o| o.kind == Kind::FatbinWrapper).collect();
+        assert_eq!(wrappers.len(), 2, "pe32={pe32}");
+        let container = inv.objects.iter().find(|o| o.kind == Kind::FatbinContainer).expect("container");
+        assert_eq!(wrappers[0].points_to, Some(container.index), "pe32={pe32}");
+        assert_eq!(&file[container.offset as usize..][..4], &FATBIN_MAGIC);
+        assert!(wrappers[0].notes.iter().any(|n| n.contains("base relocation")), "the relocated pointer slot is said to be relocated");
+        assert_eq!(wrappers[1].points_to, None);
+        assert!(wrappers[1].notes.iter().any(|n| n.contains("does not map")), "{:?}", wrappers[1].notes);
+        assert_eq!(wrappers[1].offset - wrappers[0].offset, second as u64);
+        assert!(container.notes.iter().any(|n| n.contains("wrapper")));
+    }
+}
+
+#[test]
+fn a_pointer_that_lands_off_a_fat_binary_is_said_so() {
+    let fb = small_fatbin();
+    let mut body = wrapper(IMAGE_BASE + SECTION_RVA + 0x41, 8);
+    body.resize(0x40, 0);
+    body.extend_from_slice(&fb);
+    let inv = inventory(&pe_image(&body, false, &[]), lim());
+    let w = inv.objects.iter().find(|o| o.kind == Kind::FatbinWrapper).expect("wrapper");
+    assert_eq!(w.points_to, None);
+    assert!(w.notes.iter().any(|n| n.contains("does not start a fat binary")), "{:?}", w.notes);
+}
+
+/// A position-independent ELF: one loadable segment over the whole file, and the wrapper's
+/// pointer slot (zero in the file) filled by a relative relocation in a RELA section.
+fn elf_pie(fb_at: usize, wrapper_at: usize, with_reloc: bool) -> Vec<u8> {
+    let vbase = 0x10_0000u64;
+    let mut f = vec![0u8; 0x400];
+    f[..4].copy_from_slice(b"\x7fELF");
+    f[4] = 2;
+    f[5] = 1;
+    f[18..20].copy_from_slice(&u16le(62));
+    f[32..40].copy_from_slice(&u64le(64));
+    f[54..56].copy_from_slice(&u16le(56));
+    f[56..58].copy_from_slice(&u16le(1));
+    f[58..60].copy_from_slice(&u16le(64));
+    // PT_LOAD: file offset 0 at virtual address vbase, covering 0x8000 bytes.
+    f[64..68].copy_from_slice(&u32le(1));
+    f[72..80].copy_from_slice(&u64le(0));
+    f[80..88].copy_from_slice(&u64le(vbase));
+    f[96..104].copy_from_slice(&u64le(0x8000));
+    f[104..112].copy_from_slice(&u64le(0x8000));
+    f.resize(0x8000, 0);
+    let w = wrapper(0, 8);
+    f[wrapper_at..wrapper_at + w.len()].copy_from_slice(&w);
+    let fb = small_fatbin();
+    f[fb_at..fb_at + fb.len()].copy_from_slice(&fb);
+    // RELA section at 0x800 and a section table at 0x900 (null section, then the RELA).
+    let mut rela = Vec::new();
+    if with_reloc {
+        rela.extend_from_slice(&u64le(vbase + wrapper_at as u64 + 8));
+        rela.extend_from_slice(&u64le(8));
+        rela.extend_from_slice(&u64le(vbase + fb_at as u64));
+    }
+    f[0x800..0x800 + rela.len()].copy_from_slice(&rela);
+    f[40..48].copy_from_slice(&u64le(0x900));
+    f[60..62].copy_from_slice(&u16le(2));
+    let sh = 0x900 + 64;
+    f[sh + 4..sh + 8].copy_from_slice(&u32le(4));
+    f[sh + 24..sh + 32].copy_from_slice(&u64le(0x800));
+    f[sh + 32..sh + 40].copy_from_slice(&u64le(rela.len() as u64));
+    f
+}
+
+#[test]
+fn a_wrapper_in_an_elf_image_follows_the_relative_relocation_that_fills_its_pointer() {
+    let file = elf_pie(0xa00, 0x100, true);
+    let inv = inventory(&file, lim());
+    let w = inv.objects.iter().find(|o| o.kind == Kind::FatbinWrapper).expect("wrapper");
+    let c = inv.objects.iter().find(|o| o.kind == Kind::FatbinContainer).expect("container");
+    assert_eq!(w.points_to, Some(c.index));
+    assert_eq!(c.offset, 0xa00);
+    assert!(w.notes.iter().any(|n| n.contains("relative relocation")));
+    // Without the relocation the zero pointer maps nowhere and nothing is linked.
+    let inv = inventory(&elf_pie(0xa00, 0x100, false), lim());
+    let w = inv.objects.iter().find(|o| o.kind == Kind::FatbinWrapper).expect("wrapper");
+    assert_eq!(w.points_to, None);
 }
 
 #[test]
@@ -310,16 +606,31 @@ fn hostile_inputs_never_panic() {
     let fb = fatbin(&[entry(2, 75, 0x41, &cubin(75, &[("k", 1)]), 0, 0), entry(1, 75, 0x2041, &packed, packed.len() as u32, PTX.len() as u64)]);
     let mut bundle = b"__CLANG_OFFLOAD_BUNDLE__".to_vec();
     bundle.extend_from_slice(&u64le(u64::MAX));
-    let seeds: Vec<Vec<u8>> = vec![host(&[&fb, &amd_object(0x3f, &["a"]), PTX.as_bytes()]), bundle, b"CCOB\xff\xff\xff\xff".to_vec()];
+    let inner = offload_bundle(&amd_object(0x3f, &["a"]));
+    let zc = zstd_bytes(&cubin(75, &[("k", 1)]));
+    let zfb = fatbin(&[entry(2, 75, 0x1041, &zc, zc.len() as u32, 400)]);
+    let mut pe_body = wrapper(IMAGE_BASE + SECTION_RVA + 0x40, 8);
+    pe_body.resize(0x40, 0);
+    pe_body.extend_from_slice(&small_fatbin());
+    let seeds: Vec<Vec<u8>> = vec![
+        host(&[&fb, &amd_object(0x3f, &["a"]), PTX.as_bytes()]),
+        bundle,
+        b"CCOB\xff\xff\xff\xff".to_vec(),
+        host(&[&ccob(1, 0, &inner, inner.len() as u64), &ccob(2, 1, &inner, inner.len() as u64), &ccob(3, 1, &inner, inner.len() as u64)]),
+        zfb,
+        pe_image(&pe_body, false, &[8]),
+        pe_image(&pe_body, true, &[8]),
+        elf_pie(0xa00, 0x100, true),
+    ];
     for seed in &seeds {
-        for cut in 0..seed.len().min(3000) {
+        for cut in 0..seed.len().min(4000) {
             let part = &seed[..cut];
             let inv = inventory(part, lim());
             let all: Vec<usize> = inv.objects.iter().map(|o| o.index).collect();
             let _ = kernels(part, &inv, &all, 100, 1 << 20);
         }
         // Flip single bytes across the header area.
-        for at in (0..seed.len().min(600)).step_by(3) {
+        for at in (0..seed.len().min(2600)).step_by(3) {
             let mut m = seed.clone();
             m[at] = m[at].wrapping_add(0x7f);
             let inv = inventory(&m, lim());

@@ -145,7 +145,7 @@ fn web_coverage_measure(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let ev = EvidenceBuilder::new(
         "web_coverage_measure",
         Subject { kind: "website".into(), sha256: None, name: Some(page_url.clone()) },
-        browser_tools::browser_env(ctx.session.clean_room(), &browser),
+        browser_tools::browser_env(ctx.session, &browser),
     )
     .params(json!({"endpoint": browser.endpoint.origin, "watch_ms": p.watch_ms, "offset": p.offset, "limit": limit}))
     .result(result)
@@ -268,7 +268,7 @@ fn web_listeners_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let ev = EvidenceBuilder::new(
         "web_listeners_list",
         Subject { kind: "website".into(), sha256: None, name: Some(page_url.clone()) },
-        browser_tools::browser_env(ctx.session.clean_room(), &browser),
+        browser_tools::browser_env(ctx.session, &browser),
     )
     .params(json!({"endpoint": browser.endpoint.origin, "selector": p.selector}))
     .result(json!({"origin": page_url, "selector": p.selector, "listeners": listeners, "dialogs": dialogs}))
@@ -389,7 +389,7 @@ fn web_modules_trace(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
         unresolved.len(),
         web_common::dialogs_said_in(&dialogs)
     );
-    let ev = EvidenceBuilder::new("web_modules_trace", Subject { kind: "website".into(), sha256: None, name: Some(page_url.clone()) }, browser_tools::browser_env(ctx.session.clean_room(), &browser))
+    let ev = EvidenceBuilder::new("web_modules_trace", Subject { kind: "website".into(), sha256: None, name: Some(page_url.clone()) }, browser_tools::browser_env(ctx.session, &browser))
         .params(json!({"endpoint": browser.endpoint.origin, "offset": p.offset, "limit": limit}))
         .result(json!({"origin": page_url, "nodes": node_page, "nodes_total": total_nodes, "edges": edges, "unresolved": unresolved, "dialogs": dialogs}))
         .summary(summary)

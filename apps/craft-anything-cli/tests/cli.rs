@@ -257,7 +257,8 @@ fn the_cli_inside_an_agent_stays_in_its_runs_clean_room() {
         .iter()
         .map(|message| format!("{message}\n"))
         .collect::<String>();
-        let out = run(agent, &["mcp", "--deep"], input.as_bytes());
+        let (read, write) = (dir.path().to_str().unwrap(), cfg.path().to_str().unwrap());
+        let out = run(agent, &["mcp", "--deep", "--automation-read-root", read, "--automation-write-root", write], input.as_bytes());
         let messages: Vec<Value> = out.stdout_text().lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
         let answer = messages.iter().find(|m| m["id"] == 2).unwrap_or_else(|| panic!("{agent:?}: no answer: {}", out.stderr_text()));
         answer["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("clean_room")
@@ -347,23 +348,35 @@ fn mcp_over_stdio() {
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "core_session_show", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "core_target_open", "arguments": {"path": concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")}}}),
     ]
     .iter()
     .map(|v| format!("{v}\n"))
     .collect::<String>();
-    let out = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
-        .arg("mcp")
-        .env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path())
-        .stdin_bytes(input)
-        .timeout(Duration::from_secs(30))
-        .run()
-        .unwrap();
+    let mcp = |roots: &[&std::path::Path]| {
+        let mut p = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli")).arg("mcp");
+        for (flag, root) in ["--automation-read-root", "--automation-write-root"].iter().zip(roots) {
+            p = p.arg(flag).arg(root);
+        }
+        p.env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path()).stdin_bytes(input.clone()).timeout(Duration::from_secs(30)).run().unwrap()
+    };
+    // AGENTS.md rule 18: no roots, no server.
+    for roots in [&[][..], &[cfg.path()][..]] {
+        let refused = mcp(roots);
+        assert!(!refused.success && refused.stdout_text().is_empty(), "{}", refused.stderr_text());
+        assert!(refused.stderr_text().contains("--automation-write-root"), "{}", refused.stderr_text());
+    }
+    let out = mcp(&[cfg.path(), cfg.path()]);
     assert!(out.success);
     let msgs: Vec<Value> = out.stdout_text().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let by_id = |id: u64| msgs.iter().find(|m| m["id"] == json!(id)).unwrap().clone();
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "craft-anything");
     assert!(by_id(2)["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "core_session_show"));
     assert_eq!(by_id(3)["result"]["isError"], false);
+    // A file outside the roots is refused before the tool runs.
+    let outside = &by_id(4)["result"];
+    assert_eq!(outside["isError"], true, "{outside}");
+    assert!(outside["content"][0]["text"].as_str().unwrap().contains("no_permission"), "{outside}");
 }
 
 #[test]
@@ -381,7 +394,9 @@ fn mcp_restores_the_desktop_target_before_listing_tools() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"core_targets_list","arguments":{}}}),
     ].iter().map(|message| format!("{message}\n")).collect::<String>();
     for mode in ["--deep", "--clean-room"] {
-        let output = cli_with_stdin(&["mcp", mode, "--target", &context], config.path(), input.as_bytes());
+        let (read, write) = (directory.path().to_str().unwrap(), config.path().to_str().unwrap());
+        let args = ["mcp", mode, "--target", &context, "--automation-read-root", read, "--automation-write-root", write];
+        let output = cli_with_stdin(&args, config.path(), input.as_bytes());
         assert!(output.success, "{}", output.stderr_text());
         let messages: Vec<Value> = output.stdout_text().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         let response = messages.iter().find(|message| message["id"] == 2).unwrap();
@@ -510,6 +525,7 @@ fn mcp_restricted_mode_cli() {
         .arg("mcp")
         .arg("--restricted")
         .arg("--all-tools")
+        .args(["--automation-read-root", "--automation-write-root"].into_iter().flat_map(|flag| [std::ffi::OsStr::new(flag), cfg.path().as_os_str()]))
         .env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path())
         .stdin_bytes(input)
         .timeout(Duration::from_secs(30))

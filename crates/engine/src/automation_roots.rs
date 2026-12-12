@@ -1,0 +1,347 @@
+//! The folders an agent entry point (`craft-anything-cli mcp`) may read and write.
+//!
+//! The person names them when the server starts (`--automation-read-root`,
+//! `--automation-write-root`). Every file path in a tool call's params is checked against them
+//! before the tool runs, so text the agent read from a target can't steer it to the rest of the
+//! disk. Paths are compared after resolving links and `..`; a path that doesn't exist yet is
+//! judged by its nearest folder that does.
+
+use craft_anything_evidence::{ErrorCode, ToolError};
+use serde_json::Value;
+use std::path::{Component, Path, PathBuf};
+
+/// Keys whose string values are file paths on this computer, also when relative.
+const PATH_KEYS: &[&str] = &[
+    "path",
+    "paths",
+    "additional_paths",
+    "apk_path",
+    "candidate_path",
+    "capture_path",
+    "cwd",
+    "folder",
+    "input_path",
+    "js_glue_files",
+    "left_path",
+    "local_path",
+    "module_path",
+    "newer_bundle",
+    "observed_har_path",
+    "older_bundle",
+    "openapi_path",
+    "output",
+    "output_dir",
+    "output_directory",
+    "project",
+    "project_folder",
+    "projects_dir",
+    "proto_files",
+    "right_path",
+    "roots",
+    "rule_paths",
+    "save_path",
+    "script_path",
+    "source_map_path",
+    "source_path",
+    "source_paths",
+    "wasm",
+    "watched_paths",
+    "working_directory",
+    "xml_files",
+];
+
+/// Keys that name a program: a bare name is looked up on PATH, so only a value with a folder in
+/// it is a file path.
+const PROGRAM_KEYS: &[&str] = &["executable", "application_executable", "command", "program"];
+
+/// Keys whose values are never paths on this computer (a device, an archive member, a node, a
+/// container, free text), even when they look like one.
+const NOT_LOCAL_KEYS: &[&str] = &[
+    "device_path",
+    "node_path",
+    "unit_path",
+    "parent_unit_path",
+    "path_contains",
+    "path_id",
+    "file",
+    "save_as",
+    "launch",
+    "packages",
+    "base_image",
+    "url",
+    "urls",
+    "text",
+    "request",
+    "targets",
+    "source_text",
+];
+
+/// Keys that name where a tool writes.
+const WRITE_KEYS: &[&str] = &["folder", "output", "output_dir", "output_directory", "project", "project_folder", "projects_dir", "save_path"];
+
+/// Tools whose `path` is where they write, not what they read.
+const WRITES_TO_PATH: &[&str] = &["core_evidence_export", "core_report_save", "core_report_write"];
+
+/// The read and write roots of one agent entry point. Write roots may be read too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomationRoots {
+    read: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+}
+
+/// One path in a call and whether the tool writes there.
+#[derive(Debug, PartialEq, Eq)]
+struct Access {
+    key: String,
+    value: String,
+    write: bool,
+}
+
+impl AutomationRoots {
+    /// The roots as given (relative ones against the current folder). Each must exist; at least
+    /// one of each kind is needed.
+    pub fn new(read: &[PathBuf], write: &[PathBuf]) -> Result<Self, ToolError> {
+        if read.is_empty() || write.is_empty() {
+            return Err(ToolError::invalid("An agent entry point needs at least one --automation-read-root and one --automation-write-root.")
+                .with_remediation(
+                    "Start it as `craft-anything-cli mcp --automation-read-root <folder> --automation-write-root <folder>`: the folders it may read and write.",
+                ));
+        }
+        let canonical = |roots: &[PathBuf], flag: &str| -> Result<Vec<PathBuf>, ToolError> {
+            roots
+                .iter()
+                .map(|root| std::fs::canonicalize(root).map_err(|e| ToolError::invalid(format!("The {flag} {} can't be used: {e}", root.display()))))
+                .collect()
+        };
+        Ok(AutomationRoots { read: canonical(read, "--automation-read-root")?, write: canonical(write, "--automation-write-root")? })
+    }
+
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read
+    }
+
+    pub fn write_roots(&self) -> &[PathBuf] {
+        &self.write
+    }
+
+    /// Whether `path` is inside a read or a write root.
+    pub fn may_read(&self, path: &Path) -> bool {
+        resolve(path).is_some_and(|p| inside(&p, &self.read) || inside(&p, &self.write))
+    }
+
+    /// Whether `path` is inside a write root.
+    pub fn may_write(&self, path: &Path) -> bool {
+        resolve(path).is_some_and(|p| inside(&p, &self.write))
+    }
+
+    /// Refuse a call to `tool` whose params name a file outside the roots.
+    pub fn check_call(&self, tool: &str, params: &Value) -> Result<(), ToolError> {
+        let mut found = Vec::new();
+        collect(tool, None, params, &mut found);
+        for access in found {
+            let path = Path::new(&access.value);
+            let allowed = if access.write { self.may_write(path) } else { self.may_read(path) };
+            if !allowed {
+                let (kind, roots) = if access.write { ("write", &self.write) } else { ("read", &self.read) };
+                let listed = roots.iter().map(|r| shown(r)).collect::<Vec<_>>().join(", ");
+                return Err(ToolError::new(
+                    ErrorCode::NoPermission,
+                    format!("{tool}: `{}` ({}) is outside the folders this agent may {kind}.", access.key, access.value),
+                )
+                .with_remediation(format!(
+                    "Use a path inside {listed}{}, or ask the person to restart the server with that folder as an --automation-{kind}-root.",
+                    if access.write { "" } else { " or a write root" }
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The `mcp` arguments that name `read` and `write` as roots.
+pub fn cli_args(read: &[PathBuf], write: &[PathBuf]) -> Vec<String> {
+    let flag = |flag: &str, roots: &[PathBuf]| roots.iter().flat_map(|r| [flag.to_string(), r.display().to_string()]).collect::<Vec<_>>();
+    let mut args = flag("--automation-read-root", read);
+    args.extend(flag("--automation-write-root", write));
+    args
+}
+
+/// The roots `setup` registers for coding-agent apps: the person's home folder to read, and the
+/// projects folder from Settings to write.
+pub fn default_roots() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let write = crate::Settings::load().projects_dir();
+    let read = dirs::home_dir().unwrap_or_else(|| write.clone());
+    (vec![read], vec![write])
+}
+
+/// Every path-like string in `value`, with the key it sits under (array items take their
+/// array's key).
+fn collect(tool: &str, key: Option<&str>, value: &Value, out: &mut Vec<Access>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if !NOT_LOCAL_KEYS.contains(&k.as_str()) {
+                    collect(tool, Some(k), v, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect(tool, key, item, out);
+            }
+        }
+        Value::String(s) => {
+            let key = key.unwrap_or_default();
+            if is_local_path(key, s) {
+                let write = WRITE_KEYS.contains(&key) || (key == "path" && WRITES_TO_PATH.contains(&tool));
+                out.push(Access { key: key.to_string(), value: s.clone(), write });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_local_path(key: &str, s: &str) -> bool {
+    if s.is_empty() || s.len() > 4096 || s.contains('\n') || s.contains("://") || s == "-" {
+        return false;
+    }
+    if looks_absolute(s) {
+        return true;
+    }
+    if PROGRAM_KEYS.contains(&key) {
+        return s.contains('/') || s.contains('\\');
+    }
+    PATH_KEYS.contains(&key)
+}
+
+/// Rooted or drive-prefixed on this computer (`/x`, `C:\x`, `C:x`, `\\server\x`).
+fn looks_absolute(s: &str) -> bool {
+    matches!(Path::new(s).components().next(), Some(Component::Prefix(_) | Component::RootDir))
+}
+
+/// `path` made absolute, with links and `..` resolved: the nearest existing folder is
+/// canonicalized and the rest appended. None when the rest climbs with `..` (it can't be judged).
+fn resolve(path: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(existing) {
+            let mut out = canonical;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        let name = existing.file_name()?;
+        rest.push(name.to_os_string());
+        existing = existing.parent()?;
+        if rest.iter().any(|p| p == "..") {
+            return None;
+        }
+    }
+}
+
+/// A root as the person wrote it: without Windows' `\\?\` prefix that canonicalizing adds.
+fn shown(root: &Path) -> String {
+    let text = root.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        Some(rest) => rest.strip_prefix("UNC\\").map_or_else(|| text.clone(), |unc| format!(r"\\{unc}")),
+        None => text,
+    }
+}
+
+fn inside(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Dirs {
+        base: PathBuf,
+        read: PathBuf,
+        write: PathBuf,
+        outside: PathBuf,
+    }
+
+    fn dirs() -> Dirs {
+        let base = crate::testing::temp_dir();
+        let d = Dirs { read: base.join("read"), write: base.join("write"), outside: base.join("outside"), base };
+        for p in [&d.read, &d.write, &d.outside] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(d.read.join("app.bin"), b"x").unwrap();
+        std::fs::write(d.outside.join("secret.txt"), b"x").unwrap();
+        d
+    }
+
+    fn roots(d: &Dirs) -> AutomationRoots {
+        AutomationRoots::new(std::slice::from_ref(&d.read), std::slice::from_ref(&d.write)).unwrap()
+    }
+
+    #[test]
+    fn both_kinds_of_root_are_required() {
+        let d = dirs();
+        assert!(AutomationRoots::new(&[], std::slice::from_ref(&d.write)).is_err());
+        assert!(AutomationRoots::new(std::slice::from_ref(&d.read), &[]).is_err());
+        assert!(AutomationRoots::new(&[d.base.join("missing")], std::slice::from_ref(&d.write)).is_err());
+    }
+
+    #[test]
+    fn reads_inside_either_root_pass_and_outside_are_refused() {
+        let d = dirs();
+        let r = roots(&d);
+        let read = |p: &Path| r.check_call("core_target_open", &json!({"path": p}));
+        assert!(read(&d.read.join("app.bin")).is_ok());
+        assert!(read(&d.write.join("made-earlier.bin")).is_ok());
+        let err = read(&d.outside.join("secret.txt")).unwrap_err();
+        assert_eq!(err.code, ErrorCode::NoPermission);
+        // `..` out of a root lands outside it.
+        assert!(read(&d.read.join("..").join("outside").join("secret.txt")).is_err());
+    }
+
+    #[test]
+    fn writes_must_land_in_a_write_root() {
+        let d = dirs();
+        let r = roots(&d);
+        assert!(r.check_call("game_pak_extract", &json!({"output": d.write.join("new/dir/x.umap")})).is_ok());
+        assert!(r.check_call("game_pak_extract", &json!({"output": d.read.join("x.umap")})).is_err());
+        assert!(r.check_call("core_report_save", &json!({"path": d.read.join("report.md"), "text": "hi"})).is_err());
+        assert!(r.check_call("core_report_save", &json!({"path": d.write.join("report.md"), "text": "hi"})).is_ok());
+        // A path that doesn't exist yet can't climb back out with `..`.
+        assert!(r.check_call("game_pak_extract", &json!({"output": d.write.join("new/../../outside/x")})).is_err());
+    }
+
+    #[test]
+    fn nested_and_listed_paths_are_checked_and_non_local_ones_are_not() {
+        let d = dirs();
+        let r = roots(&d);
+        let outside = d.outside.join("secret.txt");
+        assert!(r.check_call("lab_computer_start", &json!({"source": {"kind": "bundle", "path": outside}})).is_err());
+        assert!(r.check_call("js_app_map", &json!({"source_paths": [d.read.join("app.bin"), outside]})).is_err());
+        assert!(r.check_call("runtime_walkthrough_record", &json!({"executable": "notepad", "arguments": [outside]})).is_err());
+        assert!(r.check_call("adb_file_download", &json!({"device_path": "/sdcard/x", "output_directory": d.write, "url": "https://example.com/a"})).is_ok());
+        assert!(r.check_call("game_pak_extract", &json!({"file": "Game/Content/Level.umap", "output": d.write.join("l")})).is_ok());
+    }
+
+    #[test]
+    fn a_relative_path_is_judged_where_it_resolves() {
+        let d = dirs();
+        let r = roots(&d);
+        // The test runs in the crate folder, outside every root.
+        assert!(r.check_call("core_target_open", &json!({"path": "Cargo.toml"})).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_a_root_is_followed() {
+        let d = dirs();
+        let r = roots(&d);
+        std::os::unix::fs::symlink(&d.outside, d.read.join("link")).unwrap();
+        assert!(r.check_call("core_target_open", &json!({"path": d.read.join("link/secret.txt")})).is_err());
+    }
+}

@@ -76,6 +76,9 @@ pub struct ServerOptions {
     /// Lower the budget for a client known to take less (Claude Code), from its name in
     /// `initialize`. Off when the budget was set explicitly.
     pub budget_for_client: bool,
+    /// The folders tool calls may read and write (AGENTS.md rule 18). `craft-anything-cli mcp`
+    /// refuses to start without them; None (embedded and test servers) checks nothing.
+    pub roots: Option<craft_anything_engine::automation_roots::AutomationRoots>,
 }
 
 /// Where a project keeps the toolsets enabled over MCP (project root, next to `project.toml`).
@@ -109,6 +112,7 @@ impl Default for ServerOptions {
             allow_capture: false,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             budget_for_client: true,
+            roots: None,
         }
     }
 }
@@ -749,6 +753,9 @@ impl Server {
             return Err(err);
         }
         let args = self.restricted_args(name, args)?;
+        if let Some(roots) = &self.opts.roots {
+            roots.check_call(self.engine.registry().canonical(name).unwrap_or(name), &args)?;
+        }
         // A tool from a toolset that isn't enabled yet: enable it rather than refusing.
         if let Some(spec) = self.engine.registry().get(name)
             && !self.visible(spec.toolset)

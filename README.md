@@ -178,9 +178,14 @@ whole rebuild without the app:
 
 ```sh
 craft-anything-cli commands                                   # every tool, by toolset
-craft-anything-cli mcp                                        # serve them to any MCP client
+craft-anything-cli mcp --automation-read-root ~/samples \
+  --automation-write-root ~/work                              # serve them to any MCP client
 craft-anything-cli rebuild https://example.com "Recreate this website"
 ```
+
+The MCP server won't start without a folder to read and a folder to write (each flag can be
+repeated), and refuses any tool call that names a file outside them. `setup` registers your home
+folder to read and the projects folder to write.
 
 Results are evidence records with their confidence, coverage and limitations; big ones come back
 as a summary first and are paged with `core_evidence_browse`. `craft-anything-cli setup`

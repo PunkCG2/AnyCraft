@@ -83,6 +83,14 @@ pub enum Command {
         /// Target metadata from the desktop (JSON); repeat for each target, active target last.
         #[arg(long = "target")]
         targets: Vec<String>,
+        /// A folder (or file) tool calls may read; repeat for more. Required: the server refuses
+        /// to start without one, and refuses any read outside them and the write roots.
+        #[arg(long = "automation-read-root", value_name = "PATH")]
+        read_roots: Vec<PathBuf>,
+        /// A folder tool calls may write (and read); repeat for more. Required: the server
+        /// refuses to start without one, and refuses any write outside them.
+        #[arg(long = "automation-write-root", value_name = "PATH")]
+        write_roots: Vec<PathBuf>,
     },
     /// Connect Craft Anything to your coding-agent apps.
     Setup(setup_cmd::SetupArgs),
@@ -302,7 +310,17 @@ fn run(mut cli: Cli) -> u8 {
             }
             0
         }
-        Command::Mcp { all_tools, restricted, allow_web, allow_capture, inbox, targets } => {
+        Command::Mcp { all_tools, restricted, allow_web, allow_capture, inbox, targets, read_roots, write_roots } => {
+            let roots = match mcp_roots(read_roots, write_roots, cli.project.as_deref(), inbox.as_deref(), targets) {
+                Ok(roots) => roots,
+                Err(e) => {
+                    eprintln!("craft-anything mcp: {}", e.message);
+                    if let Some(fix) = &e.remediation {
+                        eprintln!("{fix}");
+                    }
+                    return 2;
+                }
+            };
             let engine = match make_engine(cli.project.as_deref(), cli.deep_for_run()) {
                 Ok(e) => e,
                 Err(e) => {
@@ -334,6 +352,7 @@ fn run(mut cli: Cli) -> u8 {
             opts.allow_web |= *allow_web;
             opts.allow_capture |= *allow_capture;
             opts.allow_run = cli.allow_run;
+            opts.roots = Some(roots);
             match craft_anything_mcp::serve_stdio(engine, opts) {
                 Ok(()) => 0,
                 Err(e) => {
@@ -357,6 +376,34 @@ fn run(mut cli: Cli) -> u8 {
         Command::Ai { command } => ai_cmd::ai(&cli, command, f),
         Command::Tool(args) => tool(&cli, args, f),
     }
+}
+
+/// The MCP server's automation roots (AGENTS.md rule 18). The project and inbox it writes must be
+/// inside a write root, and the shared targets inside a root.
+fn mcp_roots(
+    read: &[PathBuf],
+    write: &[PathBuf],
+    project: Option<&Path>,
+    inbox: Option<&Path>,
+    targets: &[String],
+) -> Result<craft_anything_engine::automation_roots::AutomationRoots, ToolError> {
+    // A write root that doesn't exist yet is made, so a fresh projects folder works.
+    for dir in write {
+        std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+    }
+    let roots = craft_anything_engine::automation_roots::AutomationRoots::new(read, write)?;
+    for (flag, dir) in [("--project", project), ("--inbox", inbox)] {
+        if let Some(dir) = dir.filter(|d| !roots.may_write(d)) {
+            return Err(ToolError::invalid(format!("The {flag} folder {} is outside every --automation-write-root.", dir.display())));
+        }
+    }
+    for target in targets {
+        let path = serde_json::from_str::<Value>(target).ok().and_then(|t| t.get("path").and_then(Value::as_str).map(PathBuf::from));
+        if let Some(path) = path.filter(|p| !roots.may_read(p)) {
+            return Err(ToolError::invalid(format!("The shared target {} is outside every automation root.", path.display())));
+        }
+    }
+    Ok(roots)
 }
 
 fn commands(f: Format) -> u8 {

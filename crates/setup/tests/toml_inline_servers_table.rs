@@ -1,4 +1,4 @@
-use craft_anything_setup::{ActionKind, CheckStatus, DoctorRequest, Host, Os, PlanRequest, apply, clients, config, doctor, plan, uninstall};
+use craft_anything_setup::{ActionKind, CheckStatus, DoctorRequest, Host, Os, PlanRequest, apply, clients, command_for, config, doctor, plan, uninstall};
 use serde_json::json;
 
 fn cli() -> Vec<String> {
@@ -102,7 +102,7 @@ fn setup_plan_apply_doctor_and_uninstall_work_with_inline_mcp_servers() {
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
     std::fs::write(&bin, "#!/bin/sh\n").unwrap();
 
-    let req = PlanRequest { clients: vec!["codex".into()], all_detected: false, command: vec![bin.display().to_string(), "mcp".into()], include_skill: false };
+    let req = PlanRequest { clients: vec!["codex".into()], all_detected: false, command: command_for(&bin), include_skill: false };
     let p = plan(&host, &req).unwrap();
     assert!(!p.blocked, "{p:?}");
     assert_eq!(p.actions[0].action, ActionKind::Update);

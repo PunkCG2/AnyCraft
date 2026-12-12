@@ -85,13 +85,22 @@ pub fn backup_path(p: &Path) -> PathBuf {
     skill::backup_path(p)
 }
 
-/// The default registration: this machine's `craft-anything-cli` plus `mcp`.
+/// The default registration: this machine's `craft-anything-cli`, `mcp` and its automation roots
+/// (the home folder to read, the projects folder to write).
 pub fn default_command() -> Result<Vec<String>, ToolError> {
     let p = craft_anything_platform::self_cli_path().ok_or_else(|| {
         ToolError::new(ErrorCode::EngineMissing, "Couldn't find craft-anything-cli.")
             .with_remediation("Install Craft Anything (the CLI ships next to the app), or pass its path explicitly.")
     })?;
-    Ok(vec![p.display().to_string(), "mcp".into()])
+    Ok(command_for(&p))
+}
+
+/// The registration for the CLI at `cli`: it, `mcp` and the default automation roots.
+pub fn command_for(cli: &Path) -> Vec<String> {
+    let (read, write) = craft_anything_engine::automation_roots::default_roots();
+    let mut command = vec![cli.display().to_string(), "mcp".into()];
+    command.extend(craft_anything_engine::automation_roots::cli_args(&read, &write));
+    command
 }
 
 /// Why reading a client config file failed before syntax parsing.

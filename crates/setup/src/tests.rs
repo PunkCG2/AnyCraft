@@ -38,7 +38,7 @@ fn req(fx: &Fx, clients: &[&str]) -> PlanRequest {
     PlanRequest {
         clients: clients.iter().map(|s| s.to_string()).collect(),
         all_detected: clients.is_empty(),
-        command: vec![fx.cli.display().to_string(), "mcp".into()],
+        command: crate::command_for(&fx.cli),
         include_skill: true,
     }
 }

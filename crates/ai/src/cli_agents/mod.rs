@@ -1000,7 +1000,33 @@ fn mcp_for(spec: &CliSpec, remote: bool) -> McpCommand {
             }
         }
     }
+    let (read, write) = mcp_roots(spec, remote);
+    mcp.args.extend(craft_anything_engine::automation_roots::cli_args(&read, &write));
     mcp
+}
+
+/// The folders our MCP server may read and write for `spec` (AGENTS.md rule 18): it writes in the
+/// working folder, the investigation and the inbox, and reads those and the shared targets. A
+/// run with none of them writes in the projects folder. A remote run gets its own working folder.
+fn mcp_roots(spec: &CliSpec, remote: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    if remote {
+        return (vec![PathBuf::from(".")], vec![PathBuf::from(".")]);
+    }
+    let mut write: Vec<PathBuf> = spec.project.iter().cloned().collect();
+    if let Some(b) = &spec.builder {
+        write.extend(b.investigation.iter().cloned());
+        write.push(b.inbox.clone());
+    }
+    if write.is_empty() {
+        write.push(craft_anything_engine::Settings::load().projects_dir());
+    }
+    let mut read = write.clone();
+    for target in spec.targets.iter().skip(spec.targets.len().saturating_sub(128)) {
+        if target.path.exists() && !read.contains(&target.path) {
+            read.push(target.path.clone());
+        }
+    }
+    (read, write)
 }
 
 impl CliSpec {
@@ -4334,7 +4360,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
                 spec.targets = vec![TargetContext { path: PathBuf::from("/p/original.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
                 let mcp = mcp_for(&spec, true);
                 assert_eq!(mcp.command, "craft-anything-cli", "the remote PATH's");
-                assert!(mcp.args.iter().all(|a| ["mcp", "--deep", "--clean-room", "--all-tools"].contains(&a.as_str())), "{deep} {builder}: {:?}", mcp.args);
+                // No local path: the remote server's roots are its own working folder.
+                let allowed = ["mcp", "--deep", "--clean-room", "--all-tools", "--automation-read-root", "--automation-write-root", "."];
+                assert!(mcp.args.iter().all(|a| allowed.contains(&a.as_str())), "{deep} {builder}: {:?}", mcp.args);
                 assert!(mcp.args.contains(&if deep { "--deep" } else { "--clean-room" }.to_string()), "the run's mode, whatever the remote settings say");
             }
         }

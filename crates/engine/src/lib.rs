@@ -6,6 +6,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod ai_requests;
+pub mod automation_roots;
 pub mod clean_room;
 
 /// Tools an agent app may be told to approve on its own side (Codex's `approval_mode`), because

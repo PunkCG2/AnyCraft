@@ -14,9 +14,11 @@ fn an_mcp_server_becomes_a_toolset_of_proxied_tools() {
     let cfg = tempfile::tempdir().unwrap();
     let projects = tempfile::tempdir().unwrap();
     let exe = env!("CARGO_BIN_EXE_craft-anything-cli");
+    let root = projects.path().display();
+    let args = format!("[\"mcp\", \"--all-tools\", \"--automation-read-root\", '{root}', \"--automation-write-root\", '{root}']");
     std::fs::write(
         cfg.path().join("config.toml"),
-        format!("version = 1\n\n[[plugins.mcp]]\nid = \"selfmcp\"\nname = \"Itself\"\ncommand = '{exe}'\nargs = [\"mcp\", \"--all-tools\"]\nconsent = false\n"),
+        format!("version = 1\n\n[[plugins.mcp]]\nid = \"selfmcp\"\nname = \"Itself\"\ncommand = '{exe}'\nargs = {args}\nconsent = false\n"),
     )
     .unwrap();
 

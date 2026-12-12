@@ -1469,6 +1469,7 @@ impl CraftApp {
                 | "game_unity_list"
                 | "game_iostore_list"
                 | "game_unity_bundle_list"
+                | "game_unity_web_data_list"
                 | "game_unreal_texture_export"
                 | "game_unity_asset_export",
                 r,
@@ -3493,9 +3494,13 @@ mod backend_snapshot_tests {
         );
 
         let fake_archive = game_dir.join("missing.pak").display().to_string();
-        for (kind, tool) in
-            [("unreal_pak", "game_pak_list"), ("unity_assets", "game_unity_list"), ("unreal_iostore", "game_iostore_list"), ("other", "game_unity_bundle_list")]
-        {
+        for (kind, tool) in [
+            ("unreal_pak", "game_pak_list"),
+            ("unity_assets", "game_unity_list"),
+            ("unreal_iostore", "game_iostore_list"),
+            ("unity_webgl_data", "game_unity_web_data_list"),
+            ("other", "game_unity_bundle_list"),
+        ] {
             attach();
             let before_jobs = app.jobs.list.len();
             game_files::open_archive(&mut app, fake_archive.clone(), kind.into());

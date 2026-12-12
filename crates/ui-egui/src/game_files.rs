@@ -21,6 +21,7 @@ fn kind_label(kind: &str) -> (&'static str, &'static str, bool) {
         "unreal_iostore" => ("Unreal IoStore", "package", false),
         "unity_assets" => ("Unity assets", "boxes", true),
         "unity_bundle" => ("Unity bundle", "boxes", true),
+        "unity_webgl_data" => ("Unity WebGL data", "boxes", false),
         _ => ("Archive", "file", false),
     }
 }
@@ -191,6 +192,7 @@ pub(crate) fn open_archive(app: &mut CraftApp, path: String, kind: String) {
         "unreal_pak" => ("game_pak_list", json!({"path": path, "filter": ".uasset", "limit": 20000})),
         "unity_assets" | "unity_bundle" => ("game_unity_list", json!({"path": path, "filter": "texture2d", "limit": 20000})),
         "unreal_iostore" => ("game_iostore_list", json!({"path": path, "limit": 2000})),
+        "unity_webgl_data" => ("game_unity_web_data_list", json!({"path": path, "limit": 2000})),
         _ => ("game_unity_bundle_list", json!({"path": path, "limit": 2000})),
     };
     let job = app.act_detached(tool, params, tr("Read a game's files"));
@@ -355,7 +357,16 @@ pub fn suggested_name(app: &CraftApp) -> String {
 
 /// The Game files tools whose answer belongs to a job the screen started.
 fn looked_up(tool: &str) -> bool {
-    matches!(tool, "game_archives_list" | "core_target_triage" | "game_pak_list" | "game_unity_list" | "game_iostore_list" | "game_unity_bundle_list")
+    matches!(
+        tool,
+        "game_archives_list"
+            | "core_target_triage"
+            | "game_pak_list"
+            | "game_unity_list"
+            | "game_iostore_list"
+            | "game_unity_bundle_list"
+            | "game_unity_web_data_list"
+    )
 }
 
 /// A finished save belongs to the archive still on screen.
@@ -400,7 +411,7 @@ pub fn tool_done(app: &mut CraftApp, job: u64, tool: &str, params: &Value, resul
         }
         (_, Ok(v)) => {
             g.loading = false;
-            g.rows = v["files"].as_array().or_else(|| v["objects"].as_array()).cloned().unwrap_or_default();
+            g.rows = v["files"].as_array().or_else(|| v["objects"].as_array()).or_else(|| v["members"].as_array()).cloned().unwrap_or_default();
         }
         (_, Err(e)) => {
             g.loading = false;

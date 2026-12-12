@@ -6,10 +6,15 @@ use crate::Session;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A fresh folder under the system temp folder, unique to this test process and call.
+/// A fresh, empty folder under the system temp folder, unique to this test process and call.
+///
+/// The name repeats across runs when the system reuses a process id (Windows does), so a folder
+/// an earlier run left behind is emptied first; otherwise a test could find its files already
+/// there.
 pub fn temp_dir() -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!("craft-anything-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

@@ -113,6 +113,7 @@ pub mod c_type_tools;
 pub mod dwarf_type_tools;
 pub mod elf_static_tools;
 pub mod firmware_vector_tools;
+pub mod gpu_code_tools;
 pub mod pe_macho_static_tools;
 pub mod program_facts_tools;
 // Electron fuse wire in a packaged Electron executable.
@@ -207,6 +208,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(rust_tools::specs());
     v.extend(program_facts_tools::specs());
     v.extend(elf_static_tools::specs());
+    v.extend(gpu_code_tools::specs());
     v.extend(dwarf_type_tools::specs());
     v.extend(pe_macho_static_tools::specs());
     v.extend(firmware_vector_tools::specs());

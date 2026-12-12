@@ -81,11 +81,13 @@ pub struct Spec {
     pub load: bool,
     /// Bytes appended after the section headers (a module signature, for one).
     pub trailer: Vec<u8>,
+    /// `e_flags` (CUDA and AMD GPU files carry their target here).
+    pub flags: u32,
 }
 
 impl Spec {
     pub fn new(e_type: u16, machine: u16) -> Spec {
-        Spec { e_type, machine, entry: 0, sections: Vec::new(), segments: Vec::new(), load: e_type != 1, trailer: Vec::new() }
+        Spec { e_type, machine, entry: 0, sections: Vec::new(), segments: Vec::new(), load: e_type != 1, trailer: Vec::new(), flags: 0 }
     }
     /// Add a section; returns its 1-based number.
     pub fn add(&mut self, s: Sec) -> usize {
@@ -234,7 +236,7 @@ pub fn build(spec: &Spec) -> Vec<u8> {
     h.extend_from_slice(&u64le(spec.entry));
     h.extend_from_slice(&u64le(if nseg > 0 { 64 } else { 0 }));
     h.extend_from_slice(&u64le(shoff));
-    h.extend_from_slice(&u32le(0));
+    h.extend_from_slice(&u32le(spec.flags));
     h.extend_from_slice(&u16le(64));
     h.extend_from_slice(&u16le(56));
     h.extend_from_slice(&u16le(nseg as u16));

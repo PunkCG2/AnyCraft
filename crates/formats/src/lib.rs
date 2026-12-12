@@ -48,6 +48,9 @@ pub mod firmware;
 pub mod fsread;
 pub mod go;
 pub mod godot_pck;
+pub mod gpu_code;
+#[cfg(test)]
+mod gpu_code_tests;
 pub mod har;
 pub mod hints;
 pub mod il2cpp;

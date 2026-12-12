@@ -139,6 +139,8 @@ pub mod external_disasm_tools;
 pub mod cutter_tools;
 pub mod gdb_tools;
 pub mod java_decompile_tools;
+pub mod lab_state;
+pub mod lab_tools;
 pub mod radio_tools;
 pub mod rizin_session_tools;
 
@@ -219,6 +221,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(packet_tools::specs());
     v.extend(external_disasm_tools::specs());
     v.extend(gdb_tools::specs());
+    v.extend(lab_tools::specs());
     v.extend(rizin_session_tools::specs());
     v.extend(radio_tools::specs());
     v.extend(cutter_tools::specs());

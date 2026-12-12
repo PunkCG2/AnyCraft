@@ -99,6 +99,8 @@ pub enum Toolset {
     Setup,
     /// A builder's own hands: reading, writing and building the project it works in.
     Build,
+    /// The build lab: a practice computer in a container to install, drive and check an app.
+    Lab,
     /// A group added at run time (its id, lower-case letters, digits and `_`).
     Custom(&'static str),
 }
@@ -110,7 +112,7 @@ impl Serialize for Toolset {
 }
 
 impl Toolset {
-    pub const ALL: [Toolset; 17] = [
+    pub const ALL: [Toolset; 18] = [
         Toolset::Core,
         Toolset::Native,
         Toolset::Apple,
@@ -128,6 +130,7 @@ impl Toolset {
         Toolset::Projects,
         Toolset::Setup,
         Toolset::Build,
+        Toolset::Lab,
     ];
 
     pub fn id(self) -> &'static str {
@@ -149,6 +152,7 @@ impl Toolset {
             Toolset::Projects => "projects",
             Toolset::Setup => "setup",
             Toolset::Build => "build",
+            Toolset::Lab => "lab",
             Toolset::Custom(id) => id,
         }
     }
@@ -177,6 +181,7 @@ impl Toolset {
             Toolset::Projects => "Projects",
             Toolset::Setup => "Engines and settings",
             Toolset::Build => "Building",
+            Toolset::Lab => "Build lab",
             Toolset::Custom(id) => id,
         }
     }

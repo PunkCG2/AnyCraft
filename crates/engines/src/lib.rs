@@ -19,6 +19,7 @@ pub mod jadx;
 pub mod java;
 #[cfg(test)]
 mod known_roots_tests;
+pub mod lab;
 pub mod mcp_client;
 pub mod recipes;
 pub mod rizin;

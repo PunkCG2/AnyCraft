@@ -284,7 +284,7 @@ when: The target is a game folder or one of its package files.
 `game_pak_extract`, `game_unity_asset_export`, `game_unreal_texture_export` and `game_unreal_sound_export` write assets out.
 
 ### Code names
-`game_unity_code_names_show` recovers type and method names from Unity metadata.
+`game_unity_code_names_show` recovers type and method names from Unity metadata. It also reads a Unity WebGL build (its Build folder or `*.data` file; `game_unity_web_data_list` lists what the data file holds) and links the metadata to the build's WebAssembly program.
 
 ## workflow: database-file
 title: Read a database file

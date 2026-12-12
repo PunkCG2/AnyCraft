@@ -2,12 +2,15 @@
 //! literals its C# had before it was compiled to native code. Only this file is read; nothing runs.
 
 use super::native_common::{DEFAULT_LIMIT, MAX_LIMIT, params_json, spec};
-use super::static_input::{builder, load_path};
+use super::static_input::{Input, builder, format_err, load_path};
+use super::unity_web_tools::{self, is_data_name, is_wasm_name};
+use crate::target::Target;
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::{Authority, Confidence, Coverage, ErrorCode, Limitation, Location, ToolError};
 use craft_anything_formats::entropy;
 use craft_anything_formats::il2cpp::{self, Metadata, Reading};
 use craft_anything_formats::il2cpp_link::{self, Link, LinkError, Slot};
+use craft_anything_formats::unity_web::{self, WebData};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,7 +32,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         "game_unity_code_names_show",
         "Read a Unity game's IL2CPP metadata",
-        "Read a Unity IL2CPP global-metadata.dat (path: the file, or a game's folder, where it's found under *_Data/il2cpp_data/Metadata or Data/il2cpp_data/Metadata): the metadata version, its assemblies (images) and how many types, methods, fields and string literals it names. view picks a list to page: images, types (namespace, name, assembly, method and field counts), methods (name, declaring type, parameter count) strings (the string literals, each shown up to 4096 bytes) or generics (each generic type or method with its type parameters, for versions 24 to 31 and for the second version 39 layout, checked for consistency; the first version 39 layout's generic parameter record isn't measured, so it says so; the generic instances a game uses are in its native program, not here); contains keeps rows holding that text (any case). Versions 24 (its later 264-byte-header form), 27, 29, 31 and 39 are read, each only after the file proves it fits; other versions give their header and say so. A version 39 image has no token shown (null). Many games change or encrypt this file: that's stated plainly and nothing is decrypted or guessed. With program (absolute path of the game's GameAssembly.dll, libil2cpp.so or the Mach-O inside UnityFramework; 64-bit little-endian only) the metadata is linked to the native code: the program is searched for IL2CPP's code generation module table (a count equal to the assemblies, each module named as one of them) and each method's native address is read from its assembly's table by token row. Views: addresses (every method with its native address; a zero slot is listed as having no body, shared addresses keep every method) and generic_instances (versions 27, 29, 31 and 39: generic method instances with their type arguments and addresses; version 24 says plainly it isn't read, as no real version 24 game was available to measure; version 39 was measured on one game only). Addresses work for metadata 24 (24.2 and later programs), 27, 29, 31 and 39. Pointers are read as stored, plus ELF RELATIVE and packed (RELR) relocations, and Mach-O chained fixups in the formats DYLD_CHAINED_PTR_64, _64_OFFSET, _ARM64E and _ARM64E_USERLAND (binds, imports from other libraries, read as not mapped; any other format is refused by name). A program that doesn't match gives a plain \"couldn't link\" reason and no guess. Without program only names are given.",
+        "Read a Unity IL2CPP global-metadata.dat (path: the file, a game's folder, where it's found under *_Data/il2cpp_data/Metadata or Data/il2cpp_data/Metadata, or a Unity WebGL build: its *.data or *.data.unityweb file or its Build folder, where the metadata is taken out of the build's UnityWebData1.0 container; the file may be uncompressed, gzip or brotli): the metadata version, its assemblies (images) and how many types, methods, fields and string literals it names. view picks a list to page: images, types (namespace, name, assembly, method and field counts), methods (name, declaring type, parameter count) strings (the string literals, each shown up to 4096 bytes) or generics (each generic type or method with its type parameters, for versions 24 to 31 and for the second version 39 layout, checked for consistency; the first version 39 layout's generic parameter record isn't measured, so it says so; the generic instances a game uses are in its native program, not here); contains keeps rows holding that text (any case). Versions 24 (its later 264-byte-header form), 27, 29, 31 and 39 are read, each only after the file proves it fits; other versions give their header and say so. A version 39 image has no token shown (null). Many games change or encrypt this file: that's stated plainly and nothing is decrypted or guessed. With program (absolute path of the game's GameAssembly.dll, libil2cpp.so, the Mach-O inside UnityFramework, or a WebGL build's *.wasm, *.wasm.unityweb or *.wasm.code.unityweb; 64-bit little-endian native programs and WebAssembly; for a WebGL path the program is found beside the data file when not given) the metadata is linked to the native code: the program is searched for IL2CPP's code generation module table (a count equal to the assemblies, each module named as one of them) and each method's native address is read from its assembly's table by token row. Views: addresses (every method with its native address; a zero slot is listed as having no body, shared addresses keep every method) and generic_instances (versions 27, 29, 31 and 39: generic method instances with their type arguments and addresses; version 24 in a native program says plainly it isn't read, as no native version 24 game was measured; native version 39 was measured on one game only). Addresses work for metadata 24 (24.2 and later programs), 27, 29, 31 and 39. In a WebAssembly program a method's address is a function table index: its row gives table_index, function_index and function_name (the module's own name for it, when it has a name section; none of the measured builds did) and the link reports how the functions' parameter counts agree with the methods'. Generic instances are read in WebAssembly programs for metadata 29 and 39 and for 24, only where the build keeps its registrations in its data (some builds fill them in when they start; that is said, nothing is guessed); 27 and 31 say they weren't measured. Builds made by Unity 2019 or earlier keep one function table per signature: a slot there shows the method has a body (body wasm_indirect) but the value doesn't say which function it is. Pointers are read as stored, plus ELF RELATIVE and packed (RELR) relocations, and Mach-O chained fixups in the formats DYLD_CHAINED_PTR_64, _64_OFFSET, _ARM64E and _ARM64E_USERLAND (binds, imports from other libraries, read as not mapped; any other format is refused by name). A program that doesn't match gives a plain \"couldn't link\" reason and no guess. Without program only names are given.",
         "See the names of the code inside a Unity game built with IL2CPP, even though the code itself is compiled.",
         Toolset::Formats,
         Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
@@ -60,7 +63,7 @@ pub enum View {
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MetadataParams {
-    /// Absolute path of global-metadata.dat, or of a game's folder to find it in.
+    /// Absolute path of global-metadata.dat, of a game's folder to find it in, of a Unity WebGL build's data file (*.data, *.data.unityweb), or of a WebGL build folder.
     pub path: String,
     /// What to list: summary (the default), images, types, methods, strings, generics, addresses or generic_instances.
     #[serde(default)]
@@ -68,7 +71,7 @@ pub struct MetadataParams {
     /// Keep only rows holding this text (any case).
     #[serde(default)]
     pub contains: Option<String>,
-    /// Absolute path of the game's native program (GameAssembly.dll, libil2cpp.so or the UnityFramework Mach-O) to link the metadata to.
+    /// Absolute path of the game's native program (GameAssembly.dll, libil2cpp.so, the UnityFramework Mach-O, or a WebGL build's *.wasm, *.wasm.unityweb or *.wasm.code.unityweb) to link the metadata to. For a WebGL path it's found beside the data file when not given.
     #[serde(default)]
     pub program: Option<String>,
     /// First matching row of the page.
@@ -83,24 +86,54 @@ fn default_limit() -> usize {
     DEFAULT_LIMIT
 }
 
-/// The metadata file for `raw`: itself, or the nearest one under a folder, with any others found.
-fn locate(raw: &str) -> Result<(PathBuf, Vec<String>), ToolError> {
+/// Where the metadata is: a file of its own, or a member of a Unity WebGL build's data file.
+enum Located {
+    Metadata(PathBuf),
+    /// The build's data file and, when the folder had one, its WebAssembly program.
+    Web(PathBuf, Option<PathBuf>),
+}
+
+/// The metadata for `raw`: itself, the nearest one under a folder (with any others found), or the
+/// data file of a WebGL build.
+fn locate(raw: &str) -> Result<(Located, Vec<String>), ToolError> {
     let path = PathBuf::from(raw);
     if !path.is_absolute() {
-        return Err(
-            ToolError::invalid(format!("{raw:?} is not an absolute path")).with_remediation("Pass the full path of global-metadata.dat or the game's folder.")
-        );
+        return Err(ToolError::invalid(format!("{raw:?} is not an absolute path"))
+            .with_remediation("Pass the full path of global-metadata.dat, the game's folder, or a WebGL build's data file or folder."));
     }
     if !path.is_dir() {
-        return Ok((path, Vec::new()));
+        let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        return Ok(if is_data_name(&name) {
+            let wasm = unity_web_tools::wasm_beside(&path);
+            (Located::Web(path, wasm), Vec::new())
+        } else {
+            (Located::Metadata(path), Vec::new())
+        });
     }
     let found = find_in(&path);
     let mut found = found.into_iter();
-    let first = found.next().ok_or_else(|| {
-        ToolError::new(ErrorCode::NotFound, format!("There's no {FILE_NAME} under {raw}."))
-            .with_remediation("A Unity game built with IL2CPP keeps it in <Game>_Data/il2cpp_data/Metadata. A game built with Mono has its code in Managed/ instead: try managed_assembly_show on Assembly-CSharp.dll.")
+    let Some(first) = found.next() else {
+        if let Some(build) = unity_web_tools::find_build(&path) {
+            return Ok((Located::Web(build.data, build.wasm), Vec::new()));
+        }
+        return Err(ToolError::new(ErrorCode::NotFound, format!("There's no {FILE_NAME} under {raw}."))
+            .with_remediation("A Unity game built with IL2CPP keeps it in <Game>_Data/il2cpp_data/Metadata (a WebGL build keeps it inside its *.data file: pass the Build folder). A game built with Mono has its code in Managed/ instead: try managed_assembly_show on Assembly-CSharp.dll."));
+    };
+    Ok((Located::Metadata(first), found.map(|p| p.display().to_string()).collect()))
+}
+
+/// The metadata member of a WebGL build's data file, as an input, with where it came from.
+fn open_web(data: &Path) -> Result<(Input, Value), ToolError> {
+    let (unwrapped, _) = unity_web_tools::read_unwrapped(data)?;
+    let web = WebData::parse(&unwrapped.bytes).map_err(|e| format_err(e, "a UnityWebData1.0 container"))?;
+    let member = web.find(FILE_NAME).ok_or_else(|| {
+        ToolError::new(ErrorCode::NotFound, format!("The data file holds {} members but no {FILE_NAME}.", web.members.len()))
+            .with_remediation("game_unity_web_data_list shows what it holds. A build made without IL2CPP has no metadata file.")
     })?;
-    Ok((first, found.map(|p| p.display().to_string()).collect()))
+    let bytes = web.bytes(&unwrapped.bytes, member).ok_or_else(|| ToolError::unsupported("the metadata member lies outside the data file"))?;
+    let source = json!({"container": data.display().to_string(), "wrapping": unwrapped.wrapping.name(), "member": member.name, "member_size": member.size});
+    let t = Target::from_bytes(data.to_path_buf(), FILE_NAME.to_string(), bytes.to_vec());
+    Ok((Input { bytes: t.bytes.clone(), subject: t.subject(), path: data.to_path_buf(), name: FILE_NAME.to_string(), kind: t.kind }, source))
 }
 
 /// Every metadata file under `root`, nearest first. Bounded, and symbolic links aren't followed.
@@ -231,8 +264,8 @@ fn view_rows(ctx: &Ctx<'_>, m: &Metadata<'_>, link: Option<&Link>, p: &MetadataP
                 |i| {
                     let method = m.method(i)?;
                     let owner = usize::try_from(method.type_index).ok().and_then(|t| m.type_def(t)).map(|t| t.full_name());
-                    let mut row = json!({"index": method.index, "name": method.name, "type": owner, "token": method.token});
-                    add_slot(&mut row, link.methods.get(i).copied().unwrap_or(Slot::Unlisted("it has no slot")));
+                    let mut row = json!({"index": method.index, "name": method.name, "type": owner, "token": method.token, "parameter_count": method.parameter_count, "static": method.flags & 0x10 != 0});
+                    add_slot(&mut row, link.methods.get(i).copied().unwrap_or(Slot::Unlisted("it has no slot")), link);
                     Some(row)
                 },
                 |v| {
@@ -240,14 +273,15 @@ fn view_rows(ctx: &Ctx<'_>, m: &Metadata<'_>, link: Option<&Link>, p: &MetadataP
                         "{} {} {}",
                         v["type"].as_str().unwrap_or_default(),
                         v["name"].as_str().unwrap_or_default(),
-                        v["address"].as_str().unwrap_or_default()
+                        v["address"].as_str().or(v["function_name"].as_str()).unwrap_or_default()
                     )
                 },
                 p,
             )
         }
         View::GenericInstances => {
-            let Some(Ok(instances)) = link.map(|l| &l.generic) else { return Ok((Vec::new(), 0)) };
+            let Some(link) = link else { return Ok((Vec::new(), 0)) };
+            let Ok(instances) = &link.generic else { return Ok((Vec::new(), 0)) };
             rows(
                 ctx,
                 instances.len(),
@@ -262,7 +296,7 @@ fn view_rows(ctx: &Ctx<'_>, m: &Metadata<'_>, link: Option<&Link>, p: &MetadataP
                         "method_type_arguments": g.method_arguments,
                         "arguments_resolved": g.arguments_resolved,
                     });
-                    add_slot(&mut row, g.slot);
+                    add_slot(&mut row, g.slot, link);
                     Some(row)
                 },
                 |v| format!("{} {}", v["name"].as_str().unwrap_or_default(), v["address"].as_str().unwrap_or_default()),
@@ -280,9 +314,34 @@ struct Linked {
 }
 
 /// A native address as text, with what its slot holds, added to a row.
-fn add_slot(row: &mut Value, slot: Slot) {
+fn add_slot(row: &mut Value, slot: Slot, link: &Link) {
+    let wasm = link.wasm.is_some();
     let (address, body, reason) = match slot {
         Slot::Address(a) => (Some(format!("{a:#x}")), "native", None),
+        Slot::Function { table_index, function_index } => {
+            row["table_index"] = json!(table_index);
+            row["function_index"] = json!(function_index);
+            row["function_name"] = json!(link.function_name(function_index));
+            if let Some((params, results)) = link.function_signature(function_index) {
+                row["function_parameters"] = json!(params);
+                row["function_results"] = json!(results);
+            }
+            (None, "wasm_function", None)
+        }
+        Slot::Indirect { table_index } => {
+            row["table_index"] = json!(table_index);
+            (
+                None,
+                "wasm_indirect",
+                Some(
+                    "its slot is nonzero, so it has a body, but the module's older toolchain stores an index inside one signature's function table, which doesn't say which function it is",
+                ),
+            )
+        }
+        Slot::OutsideCode(a) if wasm => {
+            row["table_index"] = json!(a);
+            (None, "outside_code", Some("its slot holds a function table index that no function the module defines answers to"))
+        }
         Slot::NoBody => (None, "none", Some("its address slot holds zero: the method has no native body")),
         Slot::OutsideCode(a) => (Some(format!("{a:#x}")), "outside_code", Some("its address slot points outside the program's code sections")),
         Slot::Unlisted(why) => (None, "unlisted", Some(why)),
@@ -296,7 +355,7 @@ fn add_slot(row: &mut Value, slot: Slot) {
 
 /// How many slots hold each kind of value, and how many addresses are distinct.
 fn slot_counts<'a>(slots: impl Iterator<Item = &'a Slot>) -> Value {
-    let (mut native, mut none, mut outside, mut unlisted) = (0usize, 0usize, 0usize, 0usize);
+    let (mut native, mut functions, mut indirect, mut none, mut outside, mut unlisted) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut distinct = HashSet::new();
     for s in slots {
         match s {
@@ -304,22 +363,48 @@ fn slot_counts<'a>(slots: impl Iterator<Item = &'a Slot>) -> Value {
                 native += 1;
                 distinct.insert(*a);
             }
+            Slot::Function { function_index, .. } => {
+                functions += 1;
+                distinct.insert(u64::from(*function_index));
+            }
+            Slot::Indirect { .. } => indirect += 1,
             Slot::NoBody => none += 1,
             Slot::OutsideCode(_) => outside += 1,
             Slot::Unlisted(_) => unlisted += 1,
         }
     }
-    json!({"with_address": native, "no_body": none, "outside_code": outside, "unlisted": unlisted, "distinct_addresses": distinct.len()})
+    let mut counts = json!({"with_address": native, "no_body": none, "outside_code": outside, "unlisted": unlisted, "distinct_addresses": distinct.len()});
+    if functions > 0 {
+        // A WebAssembly program has functions, not addresses; "distinct_addresses" counts distinct functions.
+        counts["with_function"] = json!(functions);
+    }
+    if indirect > 0 {
+        counts["with_indirect_pointer"] = json!(indirect);
+    }
+    counts
 }
 
 /// Link the metadata to the program at `path`; a program that doesn't match is a result, not an error.
 fn link_program(ctx: &mut Ctx<'_>, m: &Metadata<'_>, path: &str, lims: &mut Vec<Limitation>) -> Result<Linked, ToolError> {
     let program = load_path(path, MAX_FILE)?;
     ctx.report(None, format!("Linking to {}", program.name));
-    let outcome = il2cpp_link::link(m, &program.bytes, &|| ctx.cancel.check().is_err());
+    // A WebGL build's program may be gzip or brotli compressed (.unityweb): take that off first.
+    let lowered = program.name.to_lowercase();
+    let unwrapped = if is_wasm_name(&lowered) && !program.bytes.starts_with(b"\0asm") {
+        let u = unity_web::unwrap(&program.bytes, unity_web_tools::MAX_DECOMPRESSED).map_err(|e| format_err(e, "a Unity WebGL program"))?;
+        lims.push(Limitation::new(
+            "program_unwrapped",
+            format!("{} was {}-compressed and was unpacked in memory to read it.", program.name, u.wrapping.name()),
+        ));
+        Some(u.bytes)
+    } else {
+        None
+    };
+    let bytes: &[u8] = unwrapped.as_deref().unwrap_or(&program.bytes);
+    let outcome = il2cpp_link::link(m, bytes, &|| ctx.cancel.check().is_err());
     lims.push(Limitation::new(
         "link_scope",
-        "Addresses come from IL2CPP's code generation module table, found by matching its module names to the metadata's assemblies; generic instances need metadata 27, 29, 31 or 39 and a metadata registration that matches the metadata's type count. 64-bit little-endian programs only. ELF relative and packed relocations and Mach-O chained fixups (formats 1, 2, 6 and 9) are decoded; other chained fixup formats are refused and chained binds read as not mapped. Nothing runs, so addresses are as stored on disk at the program's preferred address, before any load-time rebasing.",
+        "Addresses come from IL2CPP's code generation module table, found by matching its module names to the metadata's assemblies; generic instances need metadata 27, 29, 31 or 39 and a metadata registration that matches the metadata's type count. 64-bit little-endian programs only, and WebAssembly modules (32-bit pointers; a method's address is a function table index, resolved through the module's element segments to a function it defines). ELF relative and packed relocations and Mach-O chained fixups (formats 1, 2, 6 and 9) are decoded; other chained fixup formats are refused and chained binds read as not mapped. Nothing runs, so addresses are as stored on disk at the program's preferred address, before any load-time rebasing.",
     ));
     let link = match outcome {
         Ok(link) => link,
@@ -350,11 +435,11 @@ fn link_program(ctx: &mut Ctx<'_>, m: &Metadata<'_>, path: &str, lims: &mut Vec<
         }
     };
     let methods = slot_counts(link.methods.iter());
-    let json = json!({
+    let mut json = json!({
         "linked": true,
         "program": program.path,
         "format": link.format,
-        "code_generation_modules": {"count_at": hex(link.modules_count_at), "table_at": hex(link.modules_at)},
+        "code_generation_modules": {"count_at": link.modules_count_at.map(hex), "table_at": hex(link.modules_at)},
         "metadata_registration_at": link.metadata_registration_at.map(hex),
         "generic_method_addresses_at": link.generic_pointers_at.map(hex),
         "relocations": {
@@ -366,27 +451,80 @@ fn link_program(ctx: &mut Ctx<'_>, m: &Metadata<'_>, path: &str, lims: &mut Vec<
         "methods": methods,
         "generic_instances": generic,
     });
-    let summary = format!(
-        "Linked to {} ({}): {} of {} methods have a native address, {} have no body.",
-        program.name,
-        link.format,
-        methods["with_address"],
-        link.methods.len(),
-        methods["no_body"]
-    );
+    let summary = if let Some(image) = &link.wasm {
+        json["pointer_bytes"] = json!(link.pointer_bytes);
+        let named = image.function_names.len();
+        json["webassembly"] = json!({
+            "functions": image.function_count,
+            "imported_functions": image.imported_functions,
+            "table_entries": image.table.iter().filter(|e| e.is_some()).count(),
+            "named_functions": named,
+            "notes": image.notes,
+            "per_signature_tables": image.per_signature_tables,
+            "signature_check": link.signatures.map(|s| json!({"checked": s.checked, "exact": s.exact, "one_more_parameter": s.one_more, "other": s.other, "abstract_methods": s.abstract_methods, "abstract_without_body": s.abstract_without_body, "generic_checked": s.generic_checked, "generic_exact": s.generic_exact, "generic_one_more_parameter": s.generic_one_more, "generic_other": s.generic_other})),
+        });
+        if named == 0 {
+            lims.push(Limitation::new(
+                "no_function_names",
+                "The module has no name section, so its functions have indexes but no names; names come from the metadata's methods.",
+            ));
+        }
+        if image.per_signature_tables {
+            lims.push(Limitation::new(
+                "per_signature_tables",
+                "This module was made by an older toolchain that keeps one function table per signature: a method's slot is an index inside its signature's table, so the slot shows the method has a body but not which function it is. Method names, counts and which methods have no body are read; function indexes are not given.",
+            ));
+        }
+        format!(
+            "Linked to {} ({}): {} of {} methods have a function ({} more have a body at an unresolved per-signature index), {} have no body.",
+            program.name,
+            link.format,
+            methods["with_function"].as_u64().unwrap_or(0),
+            link.methods.len(),
+            methods["with_indirect_pointer"].as_u64().unwrap_or(0),
+            methods["no_body"]
+        )
+    } else {
+        format!(
+            "Linked to {} ({}): {} of {} methods have a native address, {} have no body.",
+            program.name,
+            link.format,
+            methods["with_address"],
+            link.methods.len(),
+            methods["no_body"]
+        )
+    };
     Ok(Linked { link: Some(link), json, summary })
 }
 
 fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: MetadataParams = parse_params(params)?;
-    if matches!(p.view, View::Addresses | View::GenericInstances) && p.program.is_none() {
-        return Err(ToolError::invalid("this view needs program, the game's native program")
-            .with_remediation("Pass program: the absolute path of GameAssembly.dll (Windows), libil2cpp.so (Android, Linux) or the Mach-O inside UnityFramework.framework (iOS, macOS)."));
+    let (located, others) = locate(&p.path)?;
+    let (mut lims, mut source, mut found_program) = (Vec::new(), None, None);
+    let input = match located {
+        Located::Metadata(path) => load_path(&path.display().to_string(), MAX_FILE)?,
+        Located::Web(data, wasm) => {
+            ctx.report(None, format!("Unpacking {}", data.display()));
+            let (input, from) = open_web(&data)?;
+            source = Some(from);
+            found_program = wasm.map(|w| w.display().to_string());
+            input
+        }
+    };
+    let program = match (&p.program, &found_program) {
+        (Some(given), _) => Some(given.clone()),
+        (None, Some(found)) => {
+            lims.push(Limitation::new("program_found", format!("No program was given; the build's WebAssembly file {found} was used.")));
+            Some(found.clone())
+        }
+        (None, None) => None,
+    };
+    if matches!(p.view, View::Addresses | View::GenericInstances) && program.is_none() {
+        return Err(ToolError::invalid("this view needs program, the game's native program").with_remediation(
+            "Pass program: the absolute path of GameAssembly.dll (Windows), libil2cpp.so (Android, Linux), the Mach-O inside UnityFramework.framework (iOS, macOS), or a WebGL build's *.wasm, *.wasm.unityweb or *.wasm.code.unityweb.",
+        ));
     }
-    let (path, others) = locate(&p.path)?;
-    let input = load_path(&path.display().to_string(), MAX_FILE)?;
     ctx.report(None, format!("Reading {}", input.name));
-    let mut lims = Vec::new();
     if !others.is_empty() {
         lims.push(Limitation::new(
             "several_found",
@@ -426,7 +564,7 @@ fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
             (result, summary, Confidence::Inferred, Coverage::complete(0))
         }
         Reading::Readable(m) => {
-            let linked = match p.program.as_deref() {
+            let linked = match program.as_deref() {
                 Some(program) => Some(link_program(ctx, &m, program, &mut lims)?),
                 None => {
                     lims.push(Limitation::new(
@@ -485,6 +623,10 @@ fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
             (result, summary, Confidence::Observed, coverage)
         }
     };
+    let mut result = result;
+    if let Some(source) = source {
+        result["source"] = source;
+    }
     let ev = builder(ctx, "game_unity_code_names_show", input.subject.clone(), params_json(&p))
         .result(result)
         .summary(summary)
@@ -501,7 +643,9 @@ fn game_unity_code_names_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
 mod tests {
     use super::super::native_common::test_support::{call, call_err};
     use crate::Engine;
-    use craft_anything_testkit::games::{Il2cppProgramSample, Il2cppSample, il2cpp_elf, il2cpp_macho, il2cpp_metadata};
+    use craft_anything_testkit::games::{
+        Il2cppProgramSample, Il2cppSample, Il2cppWasmSample, brotli_stored, gzip_stored, il2cpp_elf, il2cpp_macho, il2cpp_metadata, il2cpp_wasm, unity_web_data,
+    };
     use serde_json::{Value, json};
     use std::path::Path;
 
@@ -697,6 +841,136 @@ mod tests {
         let junk = write(dir.path(), "junk.bin", b"MZ not really");
         let v = call(&engine(), "game_unity_code_names_show", json!({"path": path, "program": junk}));
         assert_eq!(v["result"]["link"]["linked"], false);
+    }
+
+    /// A WebGL build in `dir/Build`: its loader, a data file holding the metadata, and a program.
+    /// `wrap` is how the files are compressed; `older` names them as Unity 2019 did.
+    fn webgl_build(dir: &Path, wrap: &str, older: bool) -> (String, Il2cppWasmSample) {
+        let sample_program = Il2cppWasmSample::default();
+        let data = unity_web_data(&[("Il2CppData/Metadata/global-metadata.dat", &sample()), ("StreamingAssets/readme.txt", b"hi")]);
+        let wasm = il2cpp_wasm(&sample_program).bytes;
+        let wrapped = |bytes: &[u8]| match wrap {
+            "gzip" => gzip_stored(bytes),
+            "brotli" => brotli_stored(bytes),
+            _ => bytes.to_vec(),
+        };
+        let (loader, data_name, wasm_name) = match (older, wrap) {
+            (true, _) => ("UnityLoader.js", "WebGL.data.unityweb", "WebGL.wasm.code.unityweb"),
+            (false, "none") => ("game.loader.js", "game.data", "game.wasm"),
+            (false, _) => ("game.loader.js", "game.data.unityweb", "game.wasm.unityweb"),
+        };
+        write(dir, &format!("Build/{loader}"), b"// loader");
+        write(dir, &format!("Build/{data_name}"), &wrapped(&data));
+        write(dir, &format!("Build/{wasm_name}"), &wrapped(&wasm));
+        (dir.join("Build").display().to_string(), sample_program)
+    }
+
+    #[test]
+    fn a_webgl_build_folder_gives_names_and_links_its_program_by_itself() {
+        let e = engine();
+        for (wrap, older) in [("none", false), ("gzip", false), ("brotli", false), ("gzip", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (build, _) = webgl_build(dir.path(), wrap, older);
+            let v = call(&e, "game_unity_code_names_show", json!({"path": build, "view": "addresses"}));
+            let r = &v["result"];
+            assert_eq!(r["reading"], "complete", "{wrap} {older}");
+            assert_eq!(r["metadata_version"], 31);
+            assert_eq!(r["source"]["member"], "Il2CppData/Metadata/global-metadata.dat");
+            assert_eq!(r["link"]["linked"], true, "{wrap} {older}: {}", r["link"]);
+            assert_eq!(r["link"]["format"], "WebAssembly");
+            assert_eq!(r["link"]["methods"]["no_body"], 1);
+            // Enemy.Update's slot is a table index that resolves to a function, with the module's name for it.
+            let first = &r["addresses"][0];
+            assert_eq!(first["body"], "wasm_function");
+            assert!(first["table_index"].is_u64() && first["function_index"].is_u64());
+            assert_eq!(first["function_name"], "Enemy_Update_m1");
+            assert!(first["address"].is_null());
+            assert_eq!(r["addresses"][2]["body"], "none");
+            let limits = limit_codes(&v);
+            assert!(limits.contains(&"program_found"), "{limits:?}");
+            assert_eq!(limits.contains(&"program_unwrapped"), wrap != "none", "{wrap}");
+            assert!(v["summary"].as_str().unwrap().contains("have a function"));
+        }
+    }
+
+    #[test]
+    fn a_webgl_data_file_by_itself_finds_the_program_beside_it_and_a_program_can_be_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let (build, _) = webgl_build(dir.path(), "gzip", false);
+        let e = engine();
+        let data = format!("{build}/game.data.unityweb");
+        let v = call(&e, "game_unity_code_names_show", json!({"path": data}));
+        assert_eq!(v["result"]["link"]["linked"], true);
+        // A program given explicitly is the one used, and names alone work without any.
+        let no_program = write(dir.path(), "other/global-metadata.dat", &sample());
+        assert!(call(&e, "game_unity_code_names_show", json!({"path": no_program}))["result"].get("link").is_none());
+        let given = call(&e, "game_unity_code_names_show", json!({"path": no_program, "program": format!("{build}/game.wasm.unityweb")}));
+        assert_eq!(given["result"]["link"]["format"], "WebAssembly");
+        assert!(!limit_codes(&given).contains(&"program_found"));
+    }
+
+    #[test]
+    fn the_older_toolchains_function_pointers_are_reported_as_a_body_without_a_function() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = write(dir.path(), "global-metadata.dat", &sample());
+        let program = write(dir.path(), "old.wasm", &il2cpp_wasm(&Il2cppWasmSample { per_signature_tables: true, ..Default::default() }).bytes);
+        let v = call(&engine(), "game_unity_code_names_show", json!({"path": meta, "program": program, "view": "addresses"}));
+        let row = &v["result"]["addresses"][0];
+        assert_eq!(row["body"], "wasm_indirect");
+        assert!(row["function_index"].is_null() && row["table_index"].is_u64());
+        assert_eq!(v["result"]["link"]["methods"]["with_indirect_pointer"], 3);
+        assert!(limit_codes(&v).contains(&"per_signature_tables"));
+    }
+
+    #[test]
+    fn a_folder_with_a_webgl_build_but_no_metadata_member_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "Build/game.loader.js", b"//");
+        write(dir.path(), "Build/game.data", &unity_web_data(&[("a.txt", b"x")]));
+        let err = call_err(&engine(), "game_unity_code_names_show", json!({"path": dir.path()}));
+        assert!(err.message.contains("no global-metadata.dat"), "{}", err.message);
+        // A damaged or foreign data file is an error with a reason, not a panic.
+        write(dir.path(), "Build/game.data", b"not a container, not gzip");
+        call_err(&engine(), "game_unity_code_names_show", json!({"path": dir.path()}));
+        let nothing = tempfile::tempdir().unwrap();
+        write(nothing.path(), "Build/readme.txt", b"x");
+        assert!(call_err(&engine(), "game_unity_code_names_show", json!({"path": nothing.path()})).remediation.unwrap().contains("WebGL"));
+    }
+
+    #[test]
+    fn webgl_members_are_listed_filtered_and_paged_from_every_wrapping() {
+        let e = engine();
+        for wrap in ["none", "gzip", "brotli"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (build, _) = webgl_build(dir.path(), wrap, false);
+            let v = call(&e, "game_unity_web_data_list", json!({"path": build}));
+            let r = &v["result"];
+            assert_eq!(r["wrapping"], wrap);
+            assert_eq!(r["member_count"], 2);
+            assert_eq!(r["members"][0]["next_tool"], "game_unity_code_names_show");
+            assert!(r["members"][1]["offset"].as_u64().unwrap() > r["members"][0]["offset"].as_u64().unwrap());
+            let one = call(&e, "game_unity_web_data_list", json!({"path": build, "contains": "README", "limit": 1}));
+            assert_eq!(one["result"]["matching"], 1);
+            assert_eq!(one["result"]["members"][0]["name"], "StreamingAssets/readme.txt");
+            let past = call(&e, "game_unity_web_data_list", json!({"path": build, "offset": 5}));
+            assert_eq!(past["result"]["members"], json!([]));
+        }
+    }
+
+    #[test]
+    fn a_webgl_file_that_is_not_one_is_an_error_for_both_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = write(dir.path(), "x.data.unityweb", b"definitely not gzip or brotli or a container");
+        let e = engine();
+        call_err(&e, "game_unity_web_data_list", json!({"path": junk}));
+        call_err(&e, "game_unity_code_names_show", json!({"path": junk}));
+        assert!(call_err(&e, "game_unity_web_data_list", json!({"path": "relative.data"})).message.contains("absolute"));
+        // Cut-short wrapped files never panic.
+        let good = gzip_stored(&unity_web_data(&[("a", b"hello")]));
+        for n in 0..good.len() {
+            std::fs::write(&junk, &good[..n]).unwrap();
+            let _ = e.call("game_unity_web_data_list", json!({"path": junk}), crate::CallOptions::new(crate::Caller::Mcp));
+        }
     }
 
     #[test]

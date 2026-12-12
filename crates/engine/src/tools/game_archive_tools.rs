@@ -12,6 +12,7 @@ use craft_anything_formats::unity_audio;
 use craft_anything_formats::unity_bundle;
 use craft_anything_formats::unity_serialized;
 use craft_anything_formats::unity_texture;
+use craft_anything_formats::unity_web;
 use craft_anything_formats::unreal_iostore;
 use craft_anything_formats::unreal_pak::{self, Entry, Footer};
 use craft_anything_formats::{pixels, unreal_texture};
@@ -1301,6 +1302,11 @@ fn archive_kind(path: &Path) -> Option<(&'static str, &'static str)> {
         "utoc" => Some(("unreal_iostore", "game_iostore_list")),
         "bundle" | "unity3d" => head(8).filter(|h| h.starts_with(unity_bundle::MAGIC)).map(|_| ("unity_bundle", "game_unity_bundle_list")),
         "assets" => Some(("unity_assets", "game_unity_list")),
+        // A Unity WebGL build's data file: plain (checked by its magic), or wrapped (checked by its name,
+        // and for the generic .br and .gz by the loader script beside it).
+        "data" => head(unity_web::MAGIC.len() as u64).filter(|h| h.starts_with(unity_web::MAGIC)).map(|_| ("unity_webgl_data", "game_unity_web_data_list")),
+        "unityweb" if name.ends_with(".data.unityweb") => Some(("unity_webgl_data", "game_unity_web_data_list")),
+        "br" | "gz" if name.contains(".data.") && super::unity_web_tools::has_loader_beside(path) => Some(("unity_webgl_data", "game_unity_web_data_list")),
         "pck" => head(godot_pck::MAGIC.len() as u64).filter(|h| h.starts_with(godot_pck::MAGIC)).map(|_| ("godot_pck", "core_packed_files_list")),
         // A Godot game can carry its pack at the end of its program.
         "exe" | "x86_64" | "x86_32" | "x86" | "arm64" | "arm32" => godot_start(path).map(|_| ("godot_pck", "core_packed_files_list")),
@@ -2323,6 +2329,24 @@ mod tests {
             "Chromium's pak and the .resS aren't archives"
         );
         assert!(e.call("game_archives_list", json!({"path": "relative"}), CallOptions::new(Caller::Mcp)).is_err());
+    }
+
+    #[test]
+    fn finds_a_unity_webgl_builds_data_file() {
+        use craft_anything_testkit::games::{gzip_stored, unity_web_data};
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("Build");
+        std::fs::create_dir_all(&build).unwrap();
+        std::fs::write(build.join("game.data.unityweb"), gzip_stored(&unity_web_data(&[("a", b"x")]))).unwrap();
+        std::fs::write(build.join("other.data"), unity_web_data(&[("a", b"x")])).unwrap();
+        std::fs::write(build.join("notes.data"), b"just some data").unwrap();
+        let v =
+            Engine::new(crate::testing::session()).call("game_archives_list", json!({"path": dir.path()}), CallOptions::new(Caller::Mcp)).unwrap().to_json();
+        let mut names: Vec<String> = v["result"]["archives"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().replace('\\', "/")).collect();
+        names.sort();
+        assert_eq!(names, ["Build/game.data.unityweb", "Build/other.data"], "a .data file counts only when it has the container's magic");
+        assert_eq!(v["result"]["archives"][0]["list_tool"], "game_unity_web_data_list");
+        assert_eq!(v["result"]["engine"], "unity");
     }
 
     #[test]

@@ -59,6 +59,7 @@ pub mod inspect_tools;
 pub mod game_unreal_sound;
 // Unity IL2CPP global-metadata.dat: images, types, methods and string literals.
 pub mod il2cpp_tools;
+pub mod unity_web_tools;
 // What an installed app of unknown make is built on, from its folder alone.
 pub mod install_tools;
 // JavaScript, web, archive and app graph tools.
@@ -196,6 +197,7 @@ pub fn all() -> Vec<crate::ToolSpec> {
     v.extend(game_archive_tools::specs());
     v.extend(game_unreal_sound::specs());
     v.extend(il2cpp_tools::specs());
+    v.extend(unity_web_tools::specs());
     v.extend(install_tools::specs());
     v.extend(managed_tools::specs());
     v.extend(process_tools::specs());

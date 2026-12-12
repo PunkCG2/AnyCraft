@@ -1432,3 +1432,317 @@ pub fn il2cpp_macho(s: &Il2cppProgramSample, format: u16) -> Il2cppProgram {
     out.extend_from_slice(&blob);
     Il2cppProgram { bytes: out, first, shared, generic_first, generic_second }
 }
+
+/// The shape of a test WebAssembly IL2CPP program ([`il2cpp_wasm`]).
+#[derive(Debug, Clone)]
+pub struct Il2cppWasmSample {
+    /// Write the code and metadata registrations into the module's data. Without them only the
+    /// module records and the table of pointers to them are there (some real builds fill the
+    /// registrations in when they start).
+    pub registrations: bool,
+    /// The older toolchain's table layout: the element segment starts at the imported global
+    /// `tableBase`, and a function pointer is an index inside one signature's table.
+    pub per_signature_tables: bool,
+    /// A `name` custom section naming the defined functions.
+    pub names: bool,
+    /// The module names, in the order of the metadata's images.
+    pub module_names: [&'static str; 2],
+    /// The generic method pointers sit this many bytes before the module count: 0x34 for versions
+    /// 29 and 39, 0x30 for version 24 builds without the adjustor word.
+    pub adjustor_word: bool,
+}
+
+impl Default for Il2cppWasmSample {
+    fn default() -> Self {
+        Il2cppWasmSample {
+            registrations: true,
+            per_signature_tables: false,
+            names: true,
+            module_names: ["mscorlib.dll", "Assembly-CSharp.dll"],
+            adjustor_word: true,
+        }
+    }
+}
+
+/// A test WebAssembly program and the table indices it uses.
+#[derive(Debug, Clone)]
+pub struct Il2cppWasm {
+    pub bytes: Vec<u8>,
+    /// Table indices of Enemy.Update (metadata method 0) and of Player..ctor and
+    /// Player.TakeDamage (1 and 3, which share one). Player.Update (2) has no body.
+    pub first: u32,
+    pub shared: u32,
+    /// Table indices of generic instances 0 and 2 (1 has no body).
+    pub generic_first: u32,
+    pub generic_second: u32,
+    /// The function index each of those table indices resolves to (same order), and the name the
+    /// module gives it.
+    pub function_of: [u32; 4],
+    pub names: [&'static str; 4],
+    /// A table index that holds an imported function.
+    pub imported: u32,
+}
+
+/// Little builder for a block of 4-byte-aligned words at a known memory address.
+struct Words4 {
+    base: u32,
+    bytes: Vec<u8>,
+}
+
+impl Words4 {
+    fn here(&self) -> u32 {
+        self.base + self.bytes.len() as u32
+    }
+
+    fn d(&mut self, v: u32) -> u32 {
+        let at = self.here();
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+        at
+    }
+
+    fn text(&mut self, s: &str) -> u32 {
+        let at = self.here();
+        self.bytes.extend_from_slice(s.as_bytes());
+        self.bytes.push(0);
+        while !self.bytes.len().is_multiple_of(4) {
+            self.bytes.push(0);
+        }
+        at
+    }
+}
+
+fn wasm_leb(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        out.push(b | if v == 0 { 0 } else { 0x80 });
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn wasm_section(m: &mut Vec<u8>, id: u8, body: &[u8]) {
+    m.push(id);
+    wasm_leb(m, body.len() as u32);
+    m.extend_from_slice(body);
+}
+
+fn wasm_name(out: &mut Vec<u8>, s: &str) {
+    wasm_leb(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// A WebAssembly module holding what IL2CPP's generated code keeps in its data, for the metadata
+/// [`il2cpp_metadata`] makes: the two modules, and for `registrations` the code and metadata
+/// registrations with three generic instances. 32-bit pointers; a method's address is a function
+/// table index. Own work: laid out by hand from the measured shapes of public builds' structures.
+pub fn il2cpp_wasm(s: &Il2cppWasmSample) -> Il2cppWasm {
+    const MEMORY_AT: u32 = 1024;
+    // Table indices, as the element segment (starting at 1, or 0 for the older layout) numbers
+    // them: functions 1 to 4 are defined here, function 0 is imported.
+    let (first, shared, generic_first, generic_second, imported) = (1u32, 2u32, 3u32, 4u32, 5u32);
+    let mut w = Words4 { base: MEMORY_AT, bytes: Vec::new() };
+
+    let names = [w.text(s.module_names[0]), w.text(s.module_names[1])];
+    let methods = w.d(first);
+    w.d(shared);
+    w.d(0);
+    w.d(shared);
+    let mut module_ptrs = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        module_ptrs.push(w.d(*name));
+        w.d(if i == 1 { 4 } else { 0 });
+        w.d(if i == 1 { methods } else { 0 });
+        for _ in 0..4 {
+            w.d(0);
+        }
+    }
+    let array = w.here();
+    w.d(module_ptrs[0]);
+    w.d(module_ptrs[1]);
+
+    if s.registrations {
+        let type_record = |w: &mut Words4, kind: u32, data: u32| {
+            let at = w.d(data);
+            w.d(kind << 16);
+            at
+        };
+        let t_int = type_record(&mut w, 8, 0);
+        let t_string = type_record(&mut w, 14, 0);
+        let t_player = type_record(&mut w, 18, 2);
+        let t_array = type_record(&mut w, 29, t_string);
+        let types = w.d(t_int);
+        w.d(t_string);
+        w.d(t_player);
+        w.d(t_array);
+        let inst = |w: &mut Words4, arg: u32| {
+            let argv = w.d(arg);
+            let at = w.d(1);
+            w.d(argv);
+            at
+        };
+        let insts_at = [inst(&mut w, t_int), inst(&mut w, t_player), inst(&mut w, t_array)];
+        let insts = w.d(insts_at[0]);
+        w.d(insts_at[1]);
+        w.d(insts_at[2]);
+        let specs = w.here();
+        for (method, class, method_inst) in [(2i32, -1i32, 0i32), (3, -1, 1), (0, 2, -1)] {
+            w.d(method as u32);
+            w.d(class as u32);
+            w.d(method_inst as u32);
+        }
+        let table = w.here();
+        for k in 0..3u32 {
+            for v in [k, k, 0, u32::MAX] {
+                w.d(v);
+            }
+        }
+        let generic_pointers = w.d(generic_first);
+        w.d(0);
+        w.d(generic_second);
+        let filler = w.d(0);
+        for (count, ptr) in [(0, 0), (3, insts), (3, table), (4, types), (3, specs), (3, filler), (3, filler), (0, 0)] {
+            w.d(count);
+            w.d(ptr);
+        }
+        // The code registration: the module table is its last pair. Reverse P/Invoke wrappers, the
+        // generic method pointers, (the adjustor thunk word,) invokers, the unresolved-call count
+        // and its three pointers, interop data and WinRT factories.
+        for v in [0, 0, 3, generic_pointers] {
+            w.d(v);
+        }
+        if s.adjustor_word {
+            w.d(0);
+        }
+        for _ in 0..(2 + 4 + 2 + 2) {
+            w.d(0);
+        }
+        w.d(2);
+        w.d(array);
+    }
+
+    // Function table: the element segment's functions, in table order.
+    let function_of = [1u32, 2, 3, 4];
+    let names_of = ["Enemy_Update_m1", "Player_ctor_m2", "Player_Update_gen3", "Enemy_Update_gen4"];
+    let mut m = b"\0asm\x01\0\0\0".to_vec();
+    // Types: () -> (); (i32, i32, i32) -> ().
+    wasm_section(&mut m, 1, &[2, 0x60, 0, 0, 0x60, 3, 0x7f, 0x7f, 0x7f, 0]);
+    let mut imports = vec![if s.per_signature_tables { 2 } else { 1 }];
+    imports.extend_from_slice(&[3, b'e', b'n', b'v', 4, b'h', b'o', b's', b't', 0, 0]);
+    if s.per_signature_tables {
+        imports.extend_from_slice(&[3, b'e', b'n', b'v', 9]);
+        imports.extend_from_slice(b"tableBase");
+        imports.extend_from_slice(&[3, 0x7f, 0]);
+    }
+    wasm_section(&mut m, 2, &imports);
+    wasm_section(&mut m, 3, &[4, 1, 1, 1, 1]);
+    wasm_section(&mut m, 4, &[1, 0x70, 0, 16]);
+    wasm_section(&mut m, 5, &[1, 0, 1]);
+    // Elements: functions 1 to 4 and then the imported function 0, from table index 1 (or from
+    // tableBase for the older layout, which makes the index the same: tableBase is 0 and the list
+    // starts with a function for index 0).
+    let mut elem = vec![1u8, 0];
+    if s.per_signature_tables {
+        elem.extend_from_slice(&[0x23, 0, 0x0b, 6, 1, 1, 2, 3, 4, 0]);
+    } else {
+        elem.extend_from_slice(&[0x41, 1, 0x0b, 5, 1, 2, 3, 4, 0]);
+    }
+    wasm_section(&mut m, 9, &elem);
+    wasm_section(&mut m, 10, &[4, 2, 0, 0x0b, 2, 0, 0x0b, 2, 0, 0x0b, 2, 0, 0x0b]);
+    let mut data = vec![1u8, 0, 0x41];
+    // i32.const MEMORY_AT as a signed LEB128 (1024 needs two bytes).
+    data.extend_from_slice(&[0x80, 0x08, 0x0b]);
+    wasm_leb(&mut data, w.bytes.len() as u32);
+    data.extend_from_slice(&w.bytes);
+    wasm_section(&mut m, 11, &data);
+    if s.names {
+        let mut list = vec![function_of.len() as u8];
+        for (f, n) in function_of.iter().zip(names_of) {
+            list.push(*f as u8);
+            wasm_name(&mut list, n);
+        }
+        let mut name = Vec::new();
+        wasm_name(&mut name, "name");
+        name.push(1);
+        wasm_leb(&mut name, list.len() as u32);
+        name.extend_from_slice(&list);
+        wasm_section(&mut m, 0, &name);
+    }
+    Il2cppWasm { bytes: m, first, shared, generic_first, generic_second, function_of, names: names_of, imported }
+}
+
+/// A `UnityWebData1.0` container holding these members (name, bytes), built the way the format
+/// describes: the magic, the header's size, then an entry (offset, size, name length, name) per
+/// member, then the members' bytes in order.
+pub fn unity_web_data(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let header: usize = 20 + members.iter().map(|(n, _)| 12 + n.len()).sum::<usize>();
+    let mut out = b"UnityWebData1.0\0".to_vec();
+    out.extend_from_slice(&(header as u32).to_le_bytes());
+    let mut offset = header;
+    for (name, body) in members {
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        offset += body.len();
+    }
+    for (_, body) in members {
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+/// A gzip file (RFC 1952) holding `data` in stored (uncompressed) deflate blocks.
+pub fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    let mut chunks: Vec<&[u8]> = data.chunks(60000).collect();
+    if chunks.is_empty() {
+        chunks.push(&[]);
+    }
+    let last = chunks.len() - 1;
+    for (i, c) in chunks.iter().enumerate() {
+        out.push(u8::from(i == last));
+        out.extend_from_slice(&(c.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+        out.extend_from_slice(c);
+    }
+    let mut crc = !0u32;
+    for b in data {
+        crc ^= u32::from(*b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+/// A brotli stream (RFC 7932) holding `data` in uncompressed meta-blocks (section 9.2).
+pub fn brotli_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut bits: Vec<bool> = vec![false]; // the window size, 16
+    let push = |bits: &mut Vec<bool>, v: u32, n: u32| (0..n).for_each(|i| bits.push(v >> i & 1 == 1));
+    let flush = |bits: &mut Vec<bool>, out: &mut Vec<u8>| {
+        while !bits.len().is_multiple_of(8) {
+            bits.push(false);
+        }
+        for c in bits.chunks(8) {
+            out.push(c.iter().enumerate().fold(0u8, |a, (i, b)| a | (u8::from(*b) << i)));
+        }
+        bits.clear();
+    };
+    for part in data.chunks(60000) {
+        push(&mut bits, 0, 1); // not the last meta-block
+        push(&mut bits, 0, 2); // four nibbles of length
+        push(&mut bits, part.len() as u32 - 1, 16);
+        push(&mut bits, 1, 1); // uncompressed
+        flush(&mut bits, &mut out);
+        out.extend_from_slice(part);
+    }
+    push(&mut bits, 1, 1); // last
+    push(&mut bits, 1, 1); // empty
+    flush(&mut bits, &mut out);
+    out
+}

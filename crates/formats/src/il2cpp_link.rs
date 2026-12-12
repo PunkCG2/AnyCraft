@@ -38,12 +38,51 @@
 //! which is zero, and the highest invoker index in the table rows (26,446) is inside the invoker
 //! table. Only this one game was measured, and only the layout with the adjustor word.
 //!
-//! Version 24 generic instances are not read: no version 24 game was available to measure how its code
-//! registration and generic method table (a 12-byte row without the adjustor index, and an older
-//! code registration) are laid out, and a layout checked only against a fixture made from the same
-//! guess proves nothing. Version 24 methods still link.
+//! Version 24 generic instances in a native program are not read: no native version 24 game was
+//! available to measure how its code registration and generic method table are laid out. They are
+//! read in WebAssembly programs (below), where real builds were measured.
 //!
-//! Not supported, and said so rather than guessed: 32-bit and big-endian programs, Mach-O programs
+//! # WebAssembly programs (Unity WebGL)
+//!
+//! A program that starts with the WebAssembly magic is read through [`WasmImage`]: its linear memory
+//! is the active data segments laid over zeros, pointers and counts in it are 4 bytes, and the data
+//! is scanned in 4-byte steps. The structures are the same as above with pointer-sized fields
+//! halved: a module is its name pointer, its method count, and its method pointer table (at 0, 4
+//! and 8), a (count, pointer) pair is 8 bytes, the metadata registration's field-offsets and type
+//! sizes counts are 0x28 and 0x30 into it, a type record is its data word and then its bits. A
+//! method's "address" is a function table index; [`Slot::Function`] gives the table index, the
+//! function index the module's element segments put there, and the function's name when the module
+//! has a `name` section. A slot counts as code when its table index leads to a function the module
+//! defines (not one it imports); a nonzero slot that doesn't is [`Slot::OutsideCode`].
+//!
+//! Measured on 45 real Unity WebGL builds (metadata 24, 29, 31 and 39; Unity 2019 to 6; all linked):
+//!
+//! - Newer builds (29, 31, 39): the module table is found by its count and pointer where the code
+//!   registration is in the data (all 29 builds but one, and 6 of the 14 version 39 builds), and
+//!   otherwise as a run of pointers to module records that names every assembly once (some builds set
+//!   the registrations up at start-up; their count words aren't in the data, but the module records
+//!   and their table are). Every abstract method has a zero slot, and the parameter count of the
+//!   function behind each slot agrees with the method (`this`, parameters, method info; one more for
+//!   a returned structure's hidden pointer) in every method of every one of those builds: that check
+//!   uses nothing the link read, so a wrong link would fail it. See [`SignatureCheck`].
+//! - Generic instances were read from the builds that keep both registrations in their data:
+//!   version 29 (code registration: the generic method pointer pair is 0x34 before the module count),
+//!   version 39 (the same, 0x34, unlike native version 39's 0x68), and version 24 (0x30, or 0x34 with
+//!   the adjustor word, and the generic method table's rows are 12 or 16 bytes). Each generic
+//!   instance's function agrees with its generic method's parameter count in every one of them.
+//!   Version 27 wasn't available and version 31 builds never had their registrations in the data, so
+//!   those say why and give no instances.
+//! - Version 24 builds of Unity 2019 and before (the older toolchain, which lays the function table
+//!   out per signature, its element segment starting at the imported `tableBase`): a method's slot is
+//!   an index inside its signature's table, so many methods share the same value and the value doesn't
+//!   say which function it is. Measured: only a few thousand distinct values for tens of thousands of
+//!   methods, and parameter counts that match no better than chance. Such a slot is reported as
+//!   [`Slot::Indirect`] (the method has a body; which function isn't told), and a zero slot is still
+//!   no body. Methods' names and counts, abstract methods and generic instances' names are still
+//!   right.
+//! - No build had a `name` section: functions have indexes, not names, unless a module has one.
+//!
+//! Not supported, and said so rather than guessed: native 32-bit and big-endian programs, Mach-O programs
 //! using a chained fixups pointer format other than those below, and PE/ELF/Mach-O programs that
 //! need a load-time step not described here. A slot holding zero is a method with no native body;
 //! it stays in the list as such.
@@ -73,6 +112,7 @@
 
 use crate::bytes::Reader;
 use crate::il2cpp::Metadata;
+use crate::wasm_image::WasmImage;
 use object::{Architecture, BinaryFormat, Endianness, Object, ObjectSection, RelocationFlags, SectionKind};
 use std::collections::{HashMap, HashSet};
 
@@ -117,7 +157,15 @@ pub enum Slot {
     Address(u64),
     /// The slot holds zero: the method has no native body (abstract, extern or stripped).
     NoBody,
-    /// The slot holds a nonzero value outside every executable section.
+    /// A WebAssembly program: the slot holds a function table index, which the module's element
+    /// segments resolve to a function the module defines.
+    Function { table_index: u32, function_index: u32 },
+    /// A WebAssembly program of the older toolchain: the slot is nonzero, so the method has a body,
+    /// but the value is an index inside the table of one function signature, so which function it
+    /// is isn't told by the value (see [`WasmImage::per_signature_tables`]).
+    Indirect { table_index: u32 },
+    /// The slot holds a nonzero value outside every executable section (for a WebAssembly program:
+    /// a table index that no defined function answers to).
     OutsideCode(u64),
     /// No slot could be found, for this reason.
     Unlisted(&'static str),
@@ -157,10 +205,13 @@ pub struct Relocations {
 /// The result of a link.
 #[derive(Debug)]
 pub struct Link {
-    /// "PE", "ELF" or "Mach-O".
+    /// "PE", "ELF", "Mach-O" or "WebAssembly".
     pub format: &'static str,
-    /// Address of the module count, and of the module pointers it counts.
-    pub modules_count_at: u64,
+    /// Bytes in a pointer of the program: 8, or 4 for WebAssembly.
+    pub pointer_bytes: u64,
+    /// Address of the module count (none when the table was found without it, as in a WebAssembly
+    /// program that sets the count up at start-up), and of the module pointers it counts.
+    pub modules_count_at: Option<u64>,
     pub modules_at: u64,
     pub metadata_registration_at: Option<u64>,
     pub generic_pointers_at: Option<u64>,
@@ -169,6 +220,51 @@ pub struct Link {
     pub methods: Vec<Slot>,
     /// The generic method instances, or why they aren't given.
     pub generic: Result<Vec<GenericInstance>, String>,
+    /// For a WebAssembly program: its function table, names and signatures (the memory is dropped).
+    pub wasm: Option<WasmImage>,
+    /// For a WebAssembly program: how the functions' signatures agree with the metadata.
+    pub signatures: Option<SignatureCheck>,
+}
+
+impl Link {
+    /// A WebAssembly function's name from the module's `name` section, when it has one.
+    pub fn function_name(&self, function_index: u32) -> Option<&str> {
+        self.wasm.as_ref()?.function_names.get(&function_index).map(String::as_str)
+    }
+
+    /// A WebAssembly function's (parameters, results) count.
+    pub fn function_signature(&self, function_index: u32) -> Option<(u32, u32)> {
+        self.wasm.as_ref()?.signature(function_index)
+    }
+}
+
+/// How the parameter counts of the linked WebAssembly functions agree with the metadata's methods.
+///
+/// A compiled IL2CPP method takes its `this` pointer (unless static), its parameters, and a trailing
+/// method-info pointer; one that returns a structure by value takes a hidden result pointer first.
+/// Linking to the wrong function would make these disagree at random, so the share that agree is a
+/// check on the link that doesn't use the link's own tables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignatureCheck {
+    /// Methods with a function (and a readable record).
+    pub checked: usize,
+    /// Function takes exactly `this?` + parameters + method info.
+    pub exact: usize,
+    /// Function takes one more (a returned structure's hidden pointer).
+    pub one_more: usize,
+    /// Anything else.
+    pub other: usize,
+    /// Abstract methods (they have no code) and how many of them have a zero slot.
+    pub abstract_methods: usize,
+    pub abstract_without_body: usize,
+    /// The same parameter-count comparison for generic instances with a function, against the
+    /// generic method they are an instance of (a static method's or an instance method's own count;
+    /// a shared generic instance may also take a hidden generic-context pointer, which counts as
+    /// one more).
+    pub generic_checked: usize,
+    pub generic_exact: usize,
+    pub generic_one_more: usize,
+    pub generic_other: usize,
 }
 
 /// Why no link was made.
@@ -194,6 +290,9 @@ struct Sec {
 }
 
 struct Program<'a> {
+    /// Bytes in a pointer: 8, or 4 for WebAssembly.
+    word: u64,
+    wasm: Option<&'a WasmImage>,
     bytes: &'a [u8],
     secs: Vec<Sec>,
     /// Values relocations put at an address (ELF relative and packed, Mach-O chained rebases).
@@ -233,7 +332,8 @@ impl<'a> Program<'a> {
         if secs.iter().all(|s| s.len == 0) {
             return Err("the program has no sections with contents to search".into());
         }
-        let mut p = Program { bytes, secs, reloc: HashMap::new(), unresolved: HashSet::new(), relocations: Relocations::default(), format };
+        let mut p =
+            Program { word: 8, wasm: None, bytes, secs, reloc: HashMap::new(), unresolved: HashSet::new(), relocations: Relocations::default(), format };
         match file.format() {
             BinaryFormat::Elf => {
                 p.apply_relative(&file);
@@ -243,6 +343,24 @@ impl<'a> Program<'a> {
             _ => {}
         }
         Ok(p)
+    }
+
+    /// A WebAssembly module's linear memory, as one data section at address 0 with 4-byte pointers.
+    fn from_wasm(image: &'a WasmImage) -> Result<Self, String> {
+        if image.memory.is_empty() {
+            return Err("the WebAssembly module has no data segments, so there is no memory to search".into());
+        }
+        let secs = vec![Sec { addr: 0, len: image.memory.len() as u64, off: 0, code: false, data: true }];
+        Ok(Program {
+            word: 4,
+            wasm: Some(image),
+            bytes: &image.memory,
+            secs,
+            reloc: HashMap::new(),
+            unresolved: HashSet::new(),
+            relocations: Relocations::default(),
+            format: "WebAssembly",
+        })
     }
 
     /// ELF `RELATIVE` relocations: the value at the address is the addend.
@@ -428,7 +546,11 @@ impl<'a> Program<'a> {
         self.bytes.get(start..start.checked_add(len)?)
     }
 
-    fn u64_at(&self, va: u64) -> Option<u64> {
+    /// The pointer-sized word at `va`.
+    fn word_at(&self, va: u64) -> Option<u64> {
+        if self.word == 4 {
+            return self.u32_at(va).map(u64::from);
+        }
         if self.unresolved.contains(&va) {
             return None;
         }
@@ -447,7 +569,11 @@ impl<'a> Program<'a> {
     }
 
     fn is_code(&self, va: u64) -> bool {
-        self.sec_at(va).is_some_and(|s| s.code)
+        match self.wasm {
+            Some(image) if image.per_signature_tables => usize::try_from(va).is_ok_and(|v| v < image.table.len()),
+            Some(image) => image.function_index(va).is_some_and(|f| image.is_defined(f)),
+            None => self.sec_at(va).is_some_and(|s| s.code),
+        }
     }
 
     fn is_mapped(&self, va: u64) -> bool {
@@ -469,18 +595,22 @@ impl<'a> Program<'a> {
         let mut seen = 0usize;
         for s in self.secs.iter().filter(|s| s.data) {
             let Some(raw) = usize::try_from(s.len).ok().and_then(|len| self.bytes.get(s.off..s.off.checked_add(len)?)) else { continue };
-            for (i, w) in raw.as_chunks::<8>().0.iter().enumerate() {
+            let step = self.word as usize;
+            for (i, w) in raw.chunks_exact(step).enumerate() {
                 seen += 1;
                 if seen.is_multiple_of(CANCEL_EVERY) && cancelled() {
                     return Err(LinkError::Cancelled);
                 }
-                let va = s.addr.wrapping_add((i * 8) as u64);
+                let va = s.addr.wrapping_add((i * step) as u64);
                 if self.unresolved.contains(&va) {
                     continue;
                 }
                 let value = match self.reloc.get(&va) {
                     Some(v) => *v,
-                    None => u64::from_le_bytes(*w),
+                    None => match <[u8; 8]>::try_from(w) {
+                        Ok(b) => u64::from_le_bytes(b),
+                        Err(_) => <[u8; 4]>::try_from(w).map(|b| u64::from(u32::from_le_bytes(b))).unwrap_or(0),
+                    },
                 };
                 f(va, value);
             }
@@ -521,7 +651,8 @@ struct Module {
 }
 
 struct ModuleTable {
-    count_at: u64,
+    /// The module count word that points at the table; none when only the table itself was found.
+    count_at: Option<u64>,
     at: u64,
     /// By assembly index.
     modules: Vec<Module>,
@@ -537,51 +668,103 @@ struct Registration {
 
 /// The word `count_at` as a plausible module table for `names` (assembly name to its index).
 fn module_table(p: &Program<'_>, count_at: u64, names: &HashMap<String, usize>) -> Option<ModuleTable> {
-    let at = p.u64_at(count_at.checked_add(8)?)?;
+    let w = p.word;
+    let at = p.word_at(count_at.checked_add(w)?)?;
     if !p.is_mapped(at) {
         return None;
     }
     let mut modules: Vec<Option<Module>> = vec![None; names.len()];
     for k in 0..names.len() as u64 {
-        let module = p.u64_at(at.checked_add(k.checked_mul(8)?)?)?;
-        let name = p.name_at(p.u64_at(module)?)?;
-        let image = *names.get(&name)?;
+        let (image, module) = module_at(p, p.word_at(at.checked_add(k.checked_mul(w)?)?)?, names)?;
         let slot = modules.get_mut(image)?;
         if slot.is_some() {
             return None;
         }
-        let count = p.u32_at(module.checked_add(8)?)?;
-        let pointers = p.u64_at(module.checked_add(16)?)?;
-        if count > 0 && !p.is_mapped(pointers) {
-            return None;
-        }
-        *slot = Some(Module { count, pointers });
+        *slot = Some(module);
     }
-    Some(ModuleTable { count_at, at, modules: modules.into_iter().collect::<Option<Vec<_>>>()? })
+    Some(ModuleTable { count_at: Some(count_at), at, modules: modules.into_iter().collect::<Option<Vec<_>>>()? })
+}
+
+/// The module record at `module`: which assembly it is named for, its method count and pointers.
+fn module_at(p: &Program<'_>, module: u64, names: &HashMap<String, usize>) -> Option<(usize, Module)> {
+    let w = p.word;
+    let name = p.name_at(p.word_at(module)?)?;
+    let image = *names.get(&name)?;
+    let count = p.u32_at(module.checked_add(w)?)?;
+    let pointers = p.word_at(module.checked_add(2 * w)?)?;
+    if count > 0 && !p.is_mapped(pointers) {
+        return None;
+    }
+    Some((image, Module { count, pointers }))
+}
+
+/// A WebAssembly module's code generation module table found by itself, as a run of pointers to
+/// module records that names every assembly of the metadata once and nothing else. Some builds set
+/// the registration that holds the module count up at start-up, so its count and pointer aren't in
+/// the module's data; the module records and their table are.
+fn module_run(p: &Program<'_>, names: &HashMap<String, usize>, cancelled: &dyn Fn() -> bool) -> Result<Vec<ModuleTable>, LinkError> {
+    let (mut found, mut start, mut run, mut next): (Vec<ModuleTable>, u64, Vec<(usize, Module)>, u64) = (Vec::new(), 0, Vec::new(), 0);
+    p.scan(cancelled, |va, value| {
+        if found.len() >= MAX_CANDIDATES {
+            return;
+        }
+        let entry = if p.is_mapped(value) { module_at(p, value, names) } else { None };
+        match entry {
+            Some(e) if run.is_empty() || va == next => {
+                if run.is_empty() {
+                    start = va;
+                }
+                run.push(e);
+                next = va.wrapping_add(p.word);
+            }
+            Some(e) => {
+                run.clear();
+                start = va;
+                run.push(e);
+                next = va.wrapping_add(p.word);
+            }
+            None => run.clear(),
+        }
+        if run.len() == names.len() {
+            let mut modules: Vec<Option<Module>> = vec![None; names.len()];
+            let distinct = run.iter().all(|(image, module)| modules.get_mut(*image).is_some_and(|slot| slot.replace(*module).is_none()));
+            if distinct && let Some(all) = modules.into_iter().collect::<Option<Vec<_>>>() {
+                found.push(ModuleTable { count_at: None, at: start, modules: all });
+            }
+            run.clear();
+        }
+    })?;
+    Ok(found)
 }
 
 /// A count and a pointer at `at`, when the pointer is mapped (or the count is zero).
 fn pair(p: &Program<'_>, at: u64) -> Option<(u64, u64)> {
-    let count = p.u64_at(at)?;
-    let ptr = p.u64_at(at.checked_add(8)?)?;
+    let count = p.word_at(at)?;
+    let ptr = p.word_at(at.checked_add(p.word)?)?;
     (count <= MAX_TABLE && (count == 0 || p.is_mapped(ptr))).then_some((count, ptr))
 }
 
 /// The registration at `at`, when its tables agree with `type_count` metadata types.
 fn registration(p: &Program<'_>, at: u64, type_count: u64) -> Option<Registration> {
-    let table = pair(p, at.checked_add(0x20)?)?;
-    let types = pair(p, at.checked_add(0x30)?)?;
-    let specs = pair(p, at.checked_add(0x40)?)?;
-    let insts = pair(p, at.checked_add(0x10)?)?;
-    let offsets = pair(p, at.checked_add(0x50)?)?;
-    let sizes = pair(p, at.checked_add(0x60)?)?;
+    // The registration is seven (count, pointer) pairs in a row: classes, instances, the generic
+    // method table, types, method specs, field offsets and type sizes.
+    let pair_at = |k: u64| at.checked_add(k.checked_mul(2 * p.word)?);
+    let table = pair(p, pair_at(2)?)?;
+    let types = pair(p, pair_at(3)?)?;
+    let specs = pair(p, pair_at(4)?)?;
+    let insts = pair(p, pair_at(1)?)?;
+    let offsets = pair(p, pair_at(5)?)?;
+    let sizes = pair(p, pair_at(6)?)?;
     if offsets.0 != type_count || sizes.0 != type_count || offsets.0 == 0 || types.0 < type_count || types.0 == 0 {
         return None;
     }
     // The first entries of the type table have to be pointers to type records with a known kind.
     for k in 0..types.0.min(32) {
-        let record = p.u64_at(types.1.checked_add(k * 8)?)?;
-        let kind = (p.u32_at(record.checked_add(8)?)? >> 16) & 0xff;
+        let record = p.word_at(types.1.checked_add(k * p.word)?)?;
+        if !p.is_mapped(record) {
+            return None;
+        }
+        let kind = (p.u32_at(record.checked_add(p.word)?)? >> 16) & 0xff;
         if kind > 0x45 {
             return None;
         }
@@ -608,9 +791,16 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
             return fail(format!("two assemblies of the metadata are named {:?}, so modules can't be matched to them by name", image.name));
         }
     }
-    let p = Program::load(program).map_err(LinkError::Failed)?;
+    let mut owned: Option<WasmImage> = None;
+    let p = if program.starts_with(b"\0asm") {
+        let image = WasmImage::read(program).map_err(|e| LinkError::Failed(e.to_string()))?;
+        Program::from_wasm(owned.insert(image)).map_err(LinkError::Failed)?
+    } else {
+        Program::load(program).map_err(LinkError::Failed)?
+    };
 
-    let generic_wanted = matches!(version, 27 | 29 | 31 | 39);
+    // Version 24's registration was measured on WebAssembly builds only, so only those are read.
+    let generic_wanted = matches!(version, 27 | 29 | 31 | 39) || (version == 24 && p.word == 4);
     let (mut tables, mut regs): (Vec<ModuleTable>, Vec<Registration>) = (Vec::new(), Vec::new());
     p.scan(cancelled, |va, value| {
         if value == images as u64
@@ -620,17 +810,21 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
         {
             tables.push(t);
         }
-        // The word is the field-offsets count, which is 0x50 into the registration.
+        // The word is the field-offsets count, which is five pairs into the registration (0x50
+        // for 8-byte pointers, 0x28 for 4-byte ones).
         if generic_wanted
             && value == types as u64
             && types > 0
             && regs.len() < MAX_CANDIDATES
-            && let Some(r) = va.checked_sub(0x50).and_then(|at| registration(&p, at, types as u64))
+            && let Some(r) = va.checked_sub(10 * p.word).and_then(|at| registration(&p, at, types as u64))
             && !regs.iter().any(|x| x.at == r.at)
         {
             regs.push(r);
         }
     })?;
+    if tables.is_empty() && p.word == 4 {
+        tables = module_run(&p, &names, cancelled)?;
+    }
     let table = match tables.len() {
         0 => {
             return fail(format!(
@@ -645,14 +839,22 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
     let (generic, registration_at, pointers_at) = if !generic_wanted {
         (
             Err(format!(
-                "generic instances aren't read for metadata version {version}: only versions 27, 29, 31 and 39 are. For version 24 no game was available to measure the registration layout, and nothing is guessed"
+                "generic instances aren't read for metadata version {version}: only versions 27, 29, 31 and 39 are (and 24 in WebAssembly programs). For version 24 in a native program no game was available to measure the registration layout, and nothing is guessed"
             )),
             None,
             None,
         )
     } else {
         match regs.len() {
-            0 => (Err("no metadata registration matching the metadata's type count was found in the program".to_string()), None, None),
+            0 => (
+                Err(if p.word == 4 {
+                    "no metadata registration matching the metadata's type count was found in the module's data. Some WebAssembly builds fill that registration in when they start instead of storing it in their data, so it can't be read without running the module".to_string()
+                } else {
+                    "no metadata registration matching the metadata's type count was found in the program".to_string()
+                }),
+                None,
+                None,
+            ),
             1 => {
                 let reg = regs.remove(0);
                 let at = reg.at;
@@ -668,22 +870,87 @@ pub fn link(m: &Metadata<'_>, program: &[u8], cancelled: &dyn Fn() -> bool) -> R
             ),
         }
     };
+    let mut signatures = p.wasm.map(|image| signature_check(image, m, &method_slots));
+    if let (Some(check), Some(image), Ok(rows)) = (signatures.as_mut(), p.wasm, &generic) {
+        for g in rows {
+            let Slot::Function { function_index, .. } = g.slot else { continue };
+            let (Some(method), Some((params, _))) = (usize::try_from(g.method_index).ok().and_then(|k| m.method(k)), image.signature(function_index)) else {
+                continue;
+            };
+            let expected = u32::from(method.parameter_count) + 1 + u32::from(method.flags & 0x10 == 0);
+            check.generic_checked += 1;
+            if params == expected {
+                check.generic_exact += 1;
+            } else if params == expected + 1 {
+                check.generic_one_more += 1;
+            } else {
+                check.generic_other += 1;
+            }
+        }
+    }
+    let format = p.format;
+    let pointer_bytes = p.word;
+    let relocations = p.relocations;
+    drop(p);
+    let wasm = owned.map(|mut image| {
+        image.memory = Vec::new();
+        image
+    });
     Ok(Link {
-        format: p.format,
+        format,
+        pointer_bytes,
+        wasm,
+        signatures,
         modules_count_at: table.count_at,
         modules_at: table.at,
         metadata_registration_at: registration_at,
         generic_pointers_at: pointers_at,
-        relocations: p.relocations,
+        relocations,
         methods: method_slots,
         generic,
     })
+}
+
+/// Compare each linked WebAssembly function's parameter count with what its method needs.
+fn signature_check(image: &WasmImage, m: &Metadata<'_>, slots: &[Slot]) -> SignatureCheck {
+    let mut check = SignatureCheck::default();
+    for (i, slot) in slots.iter().enumerate() {
+        const ABSTRACT: u16 = 0x400;
+        if m.method(i).is_some_and(|method| method.flags & ABSTRACT != 0) {
+            check.abstract_methods += 1;
+            check.abstract_without_body += usize::from(*slot == Slot::NoBody);
+        }
+        let Slot::Function { function_index, .. } = slot else { continue };
+        let (Some(method), Some((params, _))) = (m.method(i), image.signature(*function_index)) else { continue };
+        const STATIC: u16 = 0x10;
+        let expected = u32::from(method.parameter_count) + 1 + u32::from(method.flags & STATIC == 0);
+        check.checked += 1;
+        if params == expected {
+            check.exact += 1;
+        } else if params == expected + 1 {
+            check.one_more += 1;
+        } else {
+            check.other += 1;
+        }
+    }
+    check
 }
 
 /// What a slot's value means.
 fn classify(p: &Program<'_>, value: u64) -> Slot {
     if value == 0 {
         Slot::NoBody
+    } else if let Some(image) = p.wasm {
+        if image.per_signature_tables {
+            return match u32::try_from(value) {
+                Ok(table_index) if (value as usize) < image.table.len() => Slot::Indirect { table_index },
+                _ => Slot::OutsideCode(value),
+            };
+        }
+        match image.function_index(value).filter(|f| image.is_defined(*f)) {
+            Some(function_index) => Slot::Function { table_index: value as u32, function_index },
+            None => Slot::OutsideCode(value),
+        }
     } else if p.is_code(value) {
         Slot::Address(value)
     } else {
@@ -724,7 +991,7 @@ fn method_slots(p: &Program<'_>, m: &Metadata<'_>, table: &ModuleTable, types: u
             out.push(Slot::Unlisted("its row is past the end of its assembly's address table"));
             continue;
         }
-        out.push(match module.pointers.checked_add(slot * 8).and_then(|at| p.u64_at(at)) {
+        out.push(match module.pointers.checked_add(slot * p.word).and_then(|at| p.word_at(at)) {
             Some(value) => classify(p, value),
             None => Slot::Unlisted("its address table lies outside the program's contents"),
         });
@@ -739,7 +1006,10 @@ type TableRow = (i32, i32);
 fn generic_rows(p: &Program<'_>, reg: &Registration, version: i32) -> Result<Vec<TableRow>, String> {
     let (count, at) = reg.table;
     let specs = reg.specs.0;
-    let sizes: &[u64] = if version == 27 { &[16, 12] } else { &[16] };
+    let sizes: &[u64] = match version {
+        27 | 24 => &[16, 12],
+        _ => &[16],
+    };
     let mut fitting = Vec::new();
     for size in sizes {
         let mut rows = Vec::with_capacity(count.min(1 << 16) as usize);
@@ -793,7 +1063,7 @@ impl TypeNames<'_, '_, '_> {
 
     fn name_uncached(&mut self, record: u64, depth: usize) -> (String, bool) {
         let unknown = || ("?".to_string(), false);
-        let (Some(data), Some(bits)) = (self.p.u64_at(record), record.checked_add(8).and_then(|at| self.p.u32_at(at))) else { return unknown() };
+        let (Some(data), Some(bits)) = (self.p.word_at(record), record.checked_add(self.p.word).and_then(|at| self.p.u32_at(at))) else { return unknown() };
         let kind = (bits >> 16) & 0xff;
         let primitive = match kind {
             0x01 => "void",
@@ -838,15 +1108,15 @@ impl TypeNames<'_, '_, '_> {
     /// The names of a generic instance's type arguments (`index` into the instance table).
     fn args(&mut self, reg: &Registration, index: i32) -> Option<(Vec<String>, bool)> {
         let index = u64::try_from(index).ok().filter(|i| *i < reg.insts.0)?;
-        let inst = self.p.u64_at(reg.insts.1.checked_add(index * 8)?)?;
+        let inst = self.p.word_at(reg.insts.1.checked_add(index * self.p.word)?)?;
         let argc = self.p.u32_at(inst)?;
-        let argv = self.p.u64_at(inst.checked_add(8)?)?;
+        let argv = self.p.word_at(inst.checked_add(self.p.word)?)?;
         if argc > MAX_ARGS {
             return None;
         }
         let (mut out, mut all) = (Vec::new(), true);
         for k in 0..u64::from(argc) {
-            let (name, ok) = match self.p.u64_at(argv.checked_add(k * 8)?) {
+            let (name, ok) = match self.p.word_at(argv.checked_add(k * self.p.word)?) {
                 Some(record) => self.name(record, 0),
                 None => ("?".to_string(), false),
             };
@@ -862,23 +1132,39 @@ fn generic_instances(
     p: &Program<'_>,
     m: &Metadata<'_>,
     reg: &Registration,
-    modules_count_at: u64,
+    modules_count_at: Option<u64>,
     version: i32,
 ) -> Result<(Vec<GenericInstance>, Option<u64>), String> {
+    let modules_count_at = modules_count_at
+        .ok_or("the module table was found without its count, so the code registration that holds the table of generic method addresses can't be located")?;
     let rows = generic_rows(p, reg, version)?;
     let needed = rows.iter().map(|r| i64::from(r.1) + 1).max().unwrap_or(0).max(0) as u64;
     // The addresses table is a count and a pointer 0x50 or 0x58 before the module count (the later
     // layout has one more pointer between them), 0x68 for version 39; only one of them reads as an
     // address table.
     let mut found = Vec::new();
-    let backs: &[u64] = if version == 39 { &[0x68] } else { &[0x50, 0x58] };
+    let backs: &[u64] = match (p.word, version) {
+        // Measured on WebAssembly builds: version 24 has 0x30 bytes between the pair and the module
+        // count (0x34 in later 24.x builds, which add the adjustor thunk word and a fourth word to
+        // the generic method table's rows), versions 29 and 39 have 0x34 (the adjustor thunk word). Versions 27 and 31 weren't
+        // measured: no build of them had its registration in its data.
+        (4, 24) => &[0x30, 0x34],
+        (4, 29 | 39) => &[0x34],
+        (4, _) => {
+            return Err(format!(
+                "the code registration of a WebAssembly program with metadata version {version} wasn't measured (no build of that version had its registration in its data), so the table of generic method addresses isn't looked for"
+            ));
+        }
+        (_, 39) => &[0x68],
+        _ => &[0x50, 0x58],
+    };
     for back in backs.iter().copied() {
         let Some(at) = modules_count_at.checked_sub(back) else { continue };
         let Some((count, ptr)) = pair(p, at) else { continue };
         if count < needed || count == 0 {
             continue;
         }
-        let all_fit = (0..count.min(1 << 20)).all(|k| ptr.checked_add(k * 8).and_then(|a| p.u64_at(a)).is_some_and(|v| v == 0 || p.is_code(v)));
+        let all_fit = (0..count.min(1 << 20)).all(|k| ptr.checked_add(k * p.word).and_then(|a| p.word_at(a)).is_some_and(|v| v == 0 || p.is_code(v)));
         if all_fit {
             found.push((at, count, ptr));
         }
@@ -925,7 +1211,7 @@ fn generic_instances(
                 if k >= count {
                     Slot::Unlisted("its address slot is past the end of the table")
                 } else {
-                    match ptr.checked_add(k * 8).and_then(|a| p.u64_at(a)) {
+                    match ptr.checked_add(k * p.word).and_then(|a| p.word_at(a)) {
                         Some(v) => classify(p, v),
                         None => Slot::Unlisted("its address table lies outside the program's contents"),
                     }
@@ -941,7 +1227,7 @@ fn generic_instances(
 mod tests {
     use super::*;
     use crate::il2cpp::{self, Reading};
-    use craft_anything_testkit::games::{Il2cppProgramSample, Il2cppSample, il2cpp_elf, il2cpp_macho, il2cpp_metadata};
+    use craft_anything_testkit::games::{Il2cppProgramSample, Il2cppSample, Il2cppWasmSample, il2cpp_elf, il2cpp_macho, il2cpp_metadata, il2cpp_wasm};
 
     fn metadata(version: i32) -> Vec<u8> {
         let (header_size, type_size) = match version {
@@ -1113,6 +1399,108 @@ mod tests {
         match run(29, b"not a program at all") {
             Err(LinkError::Failed(why)) => assert!(why.contains("PE, ELF or Mach-O")),
             other => panic!("{other:?}"),
+        }
+    }
+
+    fn function(slot: Slot) -> (u32, u32) {
+        match slot {
+            Slot::Function { table_index, function_index } => (table_index, function_index),
+            other => panic!("not a function: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_wasm_method_slot_is_a_table_index_resolved_to_a_defined_function() {
+        let prog = il2cpp_wasm(&Il2cppWasmSample::default());
+        let link = run(29, &prog.bytes).unwrap();
+        assert_eq!((link.format, link.pointer_bytes), ("WebAssembly", 4));
+        assert_eq!(link.methods.len(), 4);
+        assert_eq!(function(link.methods[0]), (prog.first, prog.function_of[0]));
+        assert_eq!(function(link.methods[1]), (prog.shared, prog.function_of[1]));
+        assert_eq!(link.methods[2], Slot::NoBody);
+        assert_eq!(link.methods[3], link.methods[1]);
+        // The module's name section names the functions.
+        assert_eq!(link.function_name(prog.function_of[0]), Some(prog.names[0]));
+        let plain = run(29, &il2cpp_wasm(&Il2cppWasmSample { names: false, ..Default::default() }).bytes).unwrap();
+        assert_eq!(plain.methods, link.methods);
+        assert_eq!(plain.function_name(prog.function_of[0]), None);
+        assert!(link.signatures.is_some_and(|s| s.checked == 3));
+    }
+
+    #[test]
+    fn a_wasm_generic_instance_resolves_like_a_method() {
+        let prog = il2cpp_wasm(&Il2cppWasmSample::default());
+        let link = run(29, &prog.bytes).unwrap();
+        let native = names(run(29, &il2cpp_elf(&Il2cppProgramSample::default()).bytes).unwrap());
+        let rows = link.generic.unwrap();
+        // Pointers of 4 bytes read the same names as pointers of 8.
+        assert_eq!(rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>(), native);
+        assert_eq!(function(rows[0].slot), (prog.generic_first, prog.function_of[2]));
+        assert_eq!(rows[1].slot, Slot::NoBody);
+        assert_eq!(function(rows[2].slot), (prog.generic_second, prog.function_of[3]));
+        // Version 24's smaller code registration (no adjustor word) and its measured place.
+        let old = il2cpp_wasm(&Il2cppWasmSample { adjustor_word: false, ..Default::default() });
+        let rows = run(24, &old.bytes).unwrap().generic.unwrap();
+        assert_eq!(function(rows[0].slot).0, old.generic_first);
+        // A version whose registration wasn't measured in a wasm build is refused with a reason.
+        let why = run(27, &prog.bytes).unwrap().generic.unwrap_err();
+        assert!(why.contains("wasn't measured"), "{why}");
+    }
+
+    #[test]
+    fn a_wasm_module_without_its_registrations_in_data_still_links_its_methods() {
+        let prog = il2cpp_wasm(&Il2cppWasmSample { registrations: false, ..Default::default() });
+        let link = run(29, &prog.bytes).unwrap();
+        assert_eq!(function(link.methods[0]).0, prog.first);
+        assert_eq!(link.modules_count_at, None);
+        assert!(link.generic.unwrap_err().contains("start"));
+    }
+
+    #[test]
+    fn the_older_toolchains_per_signature_tables_give_a_body_but_no_function() {
+        let prog = il2cpp_wasm(&Il2cppWasmSample { per_signature_tables: true, ..Default::default() });
+        let link = run(24, &prog.bytes).unwrap();
+        assert_eq!(link.methods[0], Slot::Indirect { table_index: prog.first });
+        assert_eq!(link.methods[2], Slot::NoBody);
+        assert!(link.wasm.is_some_and(|w| w.per_signature_tables));
+    }
+
+    #[test]
+    fn a_wasm_slot_that_no_defined_function_answers_to_is_outside_code() {
+        let prog = il2cpp_wasm(&Il2cppWasmSample::default());
+        // The method address array reads: Enemy.Update, shared, none, shared. Point the first at an
+        // imported function's table index and the third past the end of the table.
+        let words = |a: u32, b: u32, c: u32, d: u32| [a, b, c, d].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let (from, to) = (words(prog.first, prog.shared, 0, prog.shared), words(prog.imported, prog.shared, 99_999, prog.shared));
+        let at = prog.bytes.windows(16).position(|w| w == from.as_slice()).unwrap();
+        let mut bytes = prog.bytes.clone();
+        bytes[at..at + 16].copy_from_slice(&to);
+        let link = run(29, &bytes).unwrap();
+        assert_eq!(link.methods[0], Slot::OutsideCode(u64::from(prog.imported)));
+        assert_eq!(link.methods[2], Slot::OutsideCode(99_999));
+        assert_eq!(function(link.methods[1]).0, prog.shared);
+    }
+
+    #[test]
+    fn a_wasm_program_of_another_game_is_refused() {
+        let other = il2cpp_wasm(&Il2cppWasmSample { module_names: ["mscorlib.dll", "Other.dll"], ..Default::default() });
+        assert!(matches!(run(29, &other.bytes), Err(LinkError::Failed(why)) if why.contains("module table")));
+    }
+
+    #[test]
+    fn every_cut_short_and_damaged_wasm_program_is_handled() {
+        let good = il2cpp_wasm(&Il2cppWasmSample::default()).bytes;
+        for n in 0..good.len() {
+            if let Ok(l) = run(29, &good[..n]) {
+                assert_eq!(l.methods.len(), 4);
+            }
+        }
+        for at in 0..good.len() {
+            for value in [0u8, 0xff, 0x80, 0x7f] {
+                let mut data = good.clone();
+                data[at] = value;
+                let _ = run(29, &data);
+            }
         }
     }
 

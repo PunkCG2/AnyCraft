@@ -753,9 +753,16 @@ impl Server {
             return Err(err);
         }
         let args = self.restricted_args(name, args)?;
-        if let Some(roots) = &self.opts.roots {
-            roots.check_call(self.engine.registry().canonical(name).unwrap_or(name), &args)?;
-        }
+        let args = match &self.opts.roots {
+            Some(roots) => {
+                let tool = self.engine.registry().canonical(name).unwrap_or(name);
+                let projects_dir = self.engine.session().settings.projects_dir();
+                let args = roots.with_defaults(tool, args, &projects_dir);
+                roots.check_call(tool, &args)?;
+                args
+            }
+            None => args,
+        };
         // A tool from a toolset that isn't enabled yet: enable it rather than refusing.
         if let Some(spec) = self.engine.registry().get(name)
             && !self.visible(spec.toolset)

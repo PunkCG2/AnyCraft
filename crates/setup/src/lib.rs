@@ -24,7 +24,8 @@ pub mod yaml;
 pub use clients::{Client, Format, Host, Os, SERVER_NAME, Shape, clients, is_owned_entry};
 pub use doctor::{Check, CheckStatus, DoctorReport, DoctorRequest, doctor, mcp_self_test};
 pub use plan::{
-    Action, ActionKind, ApplyReport, FileResult, Outcome, Plan, PlanRequest, SkillPlan, UninstallReport, apply, command_for, default_command, plan, uninstall,
+    Action, ActionKind, ApplyReport, FileResult, Outcome, Plan, PlanRequest, SkillPlan, UninstallReport, apply, command_for, command_for_roots,
+    command_with_roots, default_command, plan, roots_in, uninstall,
 };
 
 /// Ids of the clients detected on this host.

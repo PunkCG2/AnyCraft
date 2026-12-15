@@ -58,6 +58,19 @@ fn detects_installed_clients() {
 }
 
 #[test]
+fn roots_the_person_chose_are_registered_and_doctor_keeps_them() {
+    let fx = fixture();
+    let (read, write) = (fx.host.home.join("samples"), fx.host.home.join("work"));
+    let mut r = req(&fx, &["codex"]);
+    r.command = command_for_roots(&fx.cli, std::slice::from_ref(&read), std::slice::from_ref(&write));
+    assert_eq!(apply(&plan(&fx.host, &r).unwrap()).status, "configured");
+    assert_eq!(roots_in(&r.command), (vec![read], vec![write]));
+    let rep = doctor(&fx.host, &DoctorRequest { cli_path: Some(fx.cli.clone()), self_test: false, engines: false, ..Default::default() });
+    let codex = rep.checks.iter().find(|c| c.name == "registration:codex").unwrap();
+    assert_eq!(codex.status, CheckStatus::Ok, "{codex:?}");
+}
+
+#[test]
 fn full_setup_preserves_comments_backs_up_and_is_idempotent() {
     let fx = fixture();
     let h = &fx.host.home;

@@ -24,6 +24,14 @@ pub struct SetupArgs {
     /// Don't install the skill.
     #[arg(long)]
     pub no_skill: bool,
+    /// A folder (or file) the registered MCP server may read; repeat for more. Default: your
+    /// home folder.
+    #[arg(long = "automation-read-root", value_name = "PATH")]
+    pub read_roots: Vec<std::path::PathBuf>,
+    /// A folder the registered MCP server may write (and read); repeat for more. Default: the
+    /// projects folder from Settings.
+    #[arg(long = "automation-write-root", value_name = "PATH")]
+    pub write_roots: Vec<std::path::PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -77,7 +85,7 @@ fn print_plan(plan: &craft_anything_setup::Plan) {
 
 pub fn setup(a: &SetupArgs, f: Format) -> u8 {
     let host = Host::current();
-    let command = match craft_anything_setup::default_command() {
+    let command = match craft_anything_setup::command_with_roots(&a.read_roots, &a.write_roots) {
         Ok(c) => c,
         Err(e) => return fail(&e, f),
     };

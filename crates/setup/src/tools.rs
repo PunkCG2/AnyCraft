@@ -75,6 +75,12 @@ pub struct SetupParams {
     /// Also install the skill (default true).
     #[serde(default = "yes")]
     pub skill: bool,
+    /// Folders the registered MCP server may read (absolute); empty: the home folder.
+    #[serde(default)]
+    pub read_roots: Vec<std::path::PathBuf>,
+    /// Folders the registered MCP server may write (absolute); empty: the projects folder.
+    #[serde(default)]
+    pub write_roots: Vec<std::path::PathBuf>,
 }
 
 fn yes() -> bool {
@@ -94,7 +100,12 @@ pub struct DoctorParams {
 pub struct NoParams {}
 
 fn the_plan(p: &SetupParams) -> Result<crate::Plan, ToolError> {
-    let req = PlanRequest { clients: p.clients.clone(), all_detected: p.all_detected, command: crate::default_command()?, include_skill: p.skill };
+    let req = PlanRequest {
+        clients: p.clients.clone(),
+        all_detected: p.all_detected,
+        command: crate::command_with_roots(&p.read_roots, &p.write_roots)?,
+        include_skill: p.skill,
+    };
     crate::plan(&Host::current(), &req)
 }
 

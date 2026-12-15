@@ -18,6 +18,15 @@ const PATH_KEYS: &[&str] = &[
     "apk_path",
     "candidate_path",
     "capture_path",
+    "core",
+    "descriptor_set",
+    "handle_file",
+    "left",
+    "pdb",
+    "pictures",
+    "right",
+    "sup",
+    "ui_tree",
     "cwd",
     "folder",
     "input_path",
@@ -36,6 +45,7 @@ const PATH_KEYS: &[&str] = &[
     "project_folder",
     "projects_dir",
     "proto_files",
+    "read_roots",
     "right_path",
     "roots",
     "rule_paths",
@@ -47,6 +57,7 @@ const PATH_KEYS: &[&str] = &[
     "wasm",
     "watched_paths",
     "working_directory",
+    "write_roots",
     "xml_files",
 ];
 
@@ -74,10 +85,44 @@ const NOT_LOCAL_KEYS: &[&str] = &[
     "request",
     "targets",
     "source_text",
+    // Search text, filters and selectors: matched against names and rows, never opened.
+    "context",
+    "contains",
+    "display_filter",
+    "filter",
+    "match",
+    "matching",
+    "name_contains",
+    "new_text",
+    "old_text",
+    "pattern",
+    "patterns",
+    "query",
+    "selector",
+    "url_contains",
+    "library",
+    "literal_segments",
+    "static_urls",
+    "reason",
+    // A picture inside the project; the tool refuses anything outside it.
+    "image",
 ];
 
+/// A key that is free text in one tool only (elsewhere it may hold a path).
+const NOT_LOCAL_FOR: &[(&str, &str)] = &[("app_feature_follow", "value"), ("js_function_explain", "value")];
+
+/// Whether `key` of `tool` is sorted into one of the lists above: a path, a program, a write
+/// destination, or never a path. A test keeps every tool's path-like params sorted.
+pub fn classified(tool: &str, key: &str) -> bool {
+    [PATH_KEYS, PROGRAM_KEYS, NOT_LOCAL_KEYS, WRITE_KEYS].iter().any(|list| list.contains(&key)) || NOT_LOCAL_FOR.contains(&(tool, key))
+}
+
 /// Keys that name where a tool writes.
-const WRITE_KEYS: &[&str] = &["folder", "output", "output_dir", "output_directory", "project", "project_folder", "projects_dir", "save_path"];
+const WRITE_KEYS: &[&str] =
+    &["folder", "output", "output_dir", "output_directory", "project", "project_folder", "projects_dir", "save_path", "ui_tree", "write_roots"];
+
+/// A write key that a tool only reads from (it lists or filters by that folder).
+const READS_FROM: &[(&str, &str)] = &[("project_list", "projects_dir"), ("project_pins_list", "project")];
 
 /// Tools whose `path` is where they write, not what they read.
 const WRITES_TO_PATH: &[&str] = &["core_evidence_export", "core_report_save", "core_report_write"];
@@ -134,6 +179,24 @@ impl AutomationRoots {
         resolve(path).is_some_and(|p| inside(&p, &self.write))
     }
 
+    /// `params` with the destinations a tool would otherwise take from Settings pointed inside
+    /// a write root: a new project from `rebuild_start` goes in the first write root when the
+    /// projects folder (`projects_dir`, from Settings) is outside every write root.
+    pub fn with_defaults(&self, tool: &str, mut params: Value, projects_dir: &Path) -> Value {
+        if tool == "rebuild_start" && !self.may_write(projects_dir) {
+            if params.is_null() {
+                params = Value::Object(Default::default());
+            }
+            if let Some(map) = params.as_object_mut()
+                && !["project", "project_folder", "projects_dir"].iter().any(|k| map.get(*k).is_some_and(|v| !v.is_null()))
+                && let Some(root) = self.write.first()
+            {
+                map.insert("projects_dir".into(), Value::String(shown(root)));
+            }
+        }
+        params
+    }
+
     /// Refuse a call to `tool` whose params name a file outside the roots.
     pub fn check_call(&self, tool: &str, params: &Value) -> Result<(), ToolError> {
         let mut found = Vec::new();
@@ -180,7 +243,7 @@ fn collect(tool: &str, key: Option<&str>, value: &Value, out: &mut Vec<Access>) 
     match value {
         Value::Object(map) => {
             for (k, v) in map {
-                if !NOT_LOCAL_KEYS.contains(&k.as_str()) {
+                if !NOT_LOCAL_KEYS.contains(&k.as_str()) && !NOT_LOCAL_FOR.contains(&(tool, k.as_str())) {
                     collect(tool, Some(k), v, out);
                 }
             }
@@ -193,7 +256,7 @@ fn collect(tool: &str, key: Option<&str>, value: &Value, out: &mut Vec<Access>) 
         Value::String(s) => {
             let key = key.unwrap_or_default();
             if is_local_path(key, s) {
-                let write = WRITE_KEYS.contains(&key) || (key == "path" && WRITES_TO_PATH.contains(&tool));
+                let write = (WRITE_KEYS.contains(&key) && !READS_FROM.contains(&(tool, key))) || (key == "path" && WRITES_TO_PATH.contains(&tool));
                 out.push(Access { key: key.to_string(), value: s.clone(), write });
             }
         }
@@ -326,6 +389,29 @@ mod tests {
         assert!(r.check_call("runtime_walkthrough_record", &json!({"executable": "notepad", "arguments": [outside]})).is_err());
         assert!(r.check_call("adb_file_download", &json!({"device_path": "/sdcard/x", "output_directory": d.write, "url": "https://example.com/a"})).is_ok());
         assert!(r.check_call("game_pak_extract", &json!({"file": "Game/Content/Level.umap", "output": d.write.join("l")})).is_ok());
+    }
+
+    #[test]
+    fn search_text_is_not_a_path_and_listing_a_projects_folder_is_a_read() {
+        let d = dirs();
+        let r = roots(&d);
+        let outside = d.outside.join("secret.txt");
+        assert!(r.check_call("native_strings_find", &json!({"pattern": outside, "path": d.read.join("app.bin")})).is_ok());
+        assert!(r.check_call("core_evidence_browse", &json!({"matching": {"path": outside}})).is_ok());
+        assert!(r.check_call("project_list", &json!({"projects_dir": d.read})).is_ok());
+        assert!(r.check_call("rebuild_start", &json!({"projects_dir": d.read})).is_err());
+    }
+
+    #[test]
+    fn a_new_project_goes_in_a_write_root_when_settings_point_elsewhere() {
+        let d = dirs();
+        let r = roots(&d);
+        let filled = r.with_defaults("rebuild_start", json!({"request": "x"}), &d.outside);
+        assert!(r.check_call("rebuild_start", &filled).is_ok());
+        assert!(r.may_write(Path::new(filled["projects_dir"].as_str().unwrap())));
+        // The person's choice and a projects folder already inside a write root are kept.
+        assert_eq!(r.with_defaults("rebuild_start", json!({"project": "p"}), &d.outside), json!({"project": "p"}));
+        assert_eq!(r.with_defaults("rebuild_start", json!({}), &d.write), json!({}));
     }
 
     #[test]

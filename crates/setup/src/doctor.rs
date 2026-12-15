@@ -142,7 +142,9 @@ pub fn doctor(host: &Host, req: &DoctorRequest) -> DoctorReport {
                     .fix(format!("{setup_cmd} (replaces it)"))
             }
             Ok(Some(e)) => {
-                let desired = cli.as_ref().map(|p| c.desired_entry(&crate::plan::command_for(p)));
+                // Roots the person chose are theirs: only the program and its shape are compared.
+                let (read, write) = entry_command(&e).map(|cmd| crate::roots_in(&cmd)).unwrap_or_default();
+                let desired = cli.as_ref().map(|p| c.desired_entry(&crate::command_for_roots(p, &read, &write)));
                 // The app starts a bare name from PATH, so look for it there (and in the usual
                 // install folders), not in doctor's own folder.
                 let program_ok = entry_command(&e).and_then(|v| v.into_iter().next()).is_some_and(|p| {

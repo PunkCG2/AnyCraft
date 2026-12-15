@@ -650,3 +650,101 @@ fn install_missing_never_installs_without_a_terminal() {
     assert!(out.stderr_text().contains("no terminal"), "{}", out.stderr_text());
     assert!(!cfg.path().join("engines").exists(), "nothing was installed");
 }
+
+/// Every param that may hold a file path is sorted for the MCP server's automation roots
+/// (`automation_roots`), so a new tool's paths can't skip the check: a string param whose name
+/// or description speaks of a path, file or folder must be in one of its lists, or below.
+#[test]
+fn every_path_like_param_is_sorted_for_the_automation_roots() {
+    use craft_anything_engine::automation_roots::classified;
+    // Never a path on this computer, or only ever an absolute one (checked by its value).
+    const NOT_PATHS: &[&str] = &[
+        "abi",
+        "analysis_profile_digest",
+        "architecture",
+        "bytecode",
+        "containing",
+        "document",
+        "element",
+        "file_guid",
+        "format",
+        "image_base",
+        "key_sha256",
+        "kind",
+        "message_type",
+        "objects",
+        "profile",
+        "python_version",
+        "root",
+        "static_graph",
+        "target",
+        "tshark_fields",
+        "vector_table_offset",
+    ];
+    let cfg = tempfile::tempdir().unwrap();
+    let input = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ]
+    .iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+    let root = cfg.path().to_str().unwrap();
+    let args = ["mcp", "--deep", "--all-tools", "--automation-read-root", root, "--automation-write-root", root];
+    let out = cli_with_stdin(&args, cfg.path(), input.as_bytes());
+    assert!(out.success, "{}", out.stderr_text());
+    let msgs: Vec<Value> = out.stdout_text().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let tools = msgs.iter().find(|m| m["id"] == 2).and_then(|m| m["result"]["tools"].as_array()).cloned().unwrap();
+    assert!(tools.len() > 300, "every tool is listed");
+
+    fn is_string(v: &Value) -> bool {
+        let t = &v["type"];
+        t == "string"
+            || t.as_array().is_some_and(|a| a.iter().any(|x| x == "string"))
+            || v["anyOf"].as_array().is_some_and(|a| a.iter().any(|x| x["type"] == "string"))
+            || v["items"]["type"] == "string"
+    }
+    fn path_like(key: &str, v: &Value) -> bool {
+        let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_ascii_lowercase).collect::<Vec<_>>();
+        let named =
+            words(key).iter().any(|w| ["path", "paths", "dir", "directory", "folder", "file", "files", "root", "roots", "output"].contains(&w.as_str()));
+        let described = words(v["description"].as_str().unwrap_or_default())
+            .iter()
+            .any(|w| ["path", "paths", "file", "files", "folder", "directory"].contains(&w.as_str()));
+        named || described
+    }
+    fn walk(tool: &str, schema: &Value, defs: &Value, seen: &mut Vec<String>, missing: &mut Vec<String>) {
+        if let Some(props) = schema["properties"].as_object() {
+            for (key, v) in props {
+                if is_string(v) && path_like(key, v) && !classified(tool, key) && !NOT_PATHS.contains(&key.as_str()) {
+                    missing.push(format!("{tool}.{key}"));
+                }
+                walk(tool, v, defs, seen, missing);
+            }
+        }
+        for k in ["items", "additionalProperties"] {
+            if schema[k].is_object() {
+                walk(tool, &schema[k], defs, seen, missing);
+            }
+        }
+        for k in ["anyOf", "oneOf", "allOf"] {
+            for s in schema[k].as_array().into_iter().flatten() {
+                walk(tool, s, defs, seen, missing);
+            }
+        }
+        if let Some(name) = schema["$ref"].as_str().and_then(|r| r.rsplit('/').next())
+            && !seen.iter().any(|s| s == name)
+        {
+            seen.push(name.to_string());
+            walk(tool, &defs[name], defs, seen, missing);
+        }
+    }
+    let mut missing = Vec::new();
+    for t in &tools {
+        let schema = &t["inputSchema"];
+        let defs = if schema["$defs"].is_object() { &schema["$defs"] } else { &schema["definitions"] };
+        walk(t["name"].as_str().unwrap(), schema, defs, &mut Vec::new(), &mut missing);
+    }
+    assert!(missing.is_empty(), "sort these params in crates/engine/src/automation_roots.rs: {missing:?}");
+}

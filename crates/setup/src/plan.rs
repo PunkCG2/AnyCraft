@@ -88,19 +88,52 @@ pub fn backup_path(p: &Path) -> PathBuf {
 /// The default registration: this machine's `craft-anything-cli`, `mcp` and its automation roots
 /// (the home folder to read, the projects folder to write).
 pub fn default_command() -> Result<Vec<String>, ToolError> {
+    command_with_roots(&[], &[])
+}
+
+/// This machine's `craft-anything-cli` and `mcp`, with `read` and `write` as its automation
+/// roots; an empty list takes the default (the home folder to read, the projects folder to
+/// write). Roots are made absolute, since the agent app starts the server in a folder of its
+/// own, and a read root must exist (a write root is made when the server starts).
+pub fn command_with_roots(read: &[PathBuf], write: &[PathBuf]) -> Result<Vec<String>, ToolError> {
     let p = craft_anything_platform::self_cli_path().ok_or_else(|| {
         ToolError::new(ErrorCode::EngineMissing, "Couldn't find craft-anything-cli.")
             .with_remediation("Install Craft Anything (the CLI ships next to the app), or pass its path explicitly.")
     })?;
-    Ok(command_for(&p))
+    let absolute = |roots: &[PathBuf]| roots.iter().map(|r| std::path::absolute(r).map_err(|e| ToolError::io(r.display(), e))).collect::<Result<Vec<_>, _>>();
+    let (read, write) = (absolute(read)?, absolute(write)?);
+    if let Some(missing) = read.iter().find(|r| !r.exists()) {
+        return Err(ToolError::invalid(format!("The read root {} doesn't exist.", missing.display())));
+    }
+    Ok(command_for_roots(&p, &read, &write))
 }
 
 /// The registration for the CLI at `cli`: it, `mcp` and the default automation roots.
 pub fn command_for(cli: &Path) -> Vec<String> {
-    let (read, write) = craft_anything_engine::automation_roots::default_roots();
+    command_for_roots(cli, &[], &[])
+}
+
+/// The registration for the CLI at `cli` with these roots (an empty list takes the default).
+pub fn command_for_roots(cli: &Path, read: &[PathBuf], write: &[PathBuf]) -> Vec<String> {
+    let (default_read, default_write) = craft_anything_engine::automation_roots::default_roots();
+    let read = if read.is_empty() { default_read } else { read.to_vec() };
+    let write = if write.is_empty() { default_write } else { write.to_vec() };
     let mut command = vec![cli.display().to_string(), "mcp".into()];
     command.extend(craft_anything_engine::automation_roots::cli_args(&read, &write));
     command
+}
+
+/// The automation roots a registered command names: (read, write).
+pub fn roots_in(command: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut read, mut write) = (Vec::new(), Vec::new());
+    for pair in command.windows(2) {
+        match pair[0].as_str() {
+            "--automation-read-root" => read.push(PathBuf::from(&pair[1])),
+            "--automation-write-root" => write.push(PathBuf::from(&pair[1])),
+            _ => {}
+        }
+    }
+    (read, write)
 }
 
 /// Why reading a client config file failed before syntax parsing.

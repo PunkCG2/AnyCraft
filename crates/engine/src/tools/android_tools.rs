@@ -482,7 +482,7 @@ fn android_package_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                     any_scheme_verified = true;
                 }
                 json!({
-                    "scheme": s.scheme, "digests": s.digests, "signature_algorithms": s.signature_algorithms,
+                    "scheme": s.scheme, "digests": s.digests, "signature_algorithms": s.signature_algorithms, "attribute_ids": s.attribute_ids,
                     "min_sdk": s.min_sdk, "max_sdk": s.max_sdk, "public_key_bytes": s.public_key_bytes,
                     "certificates": s.certificates.iter().map(|c| cert_json(c)).collect::<Vec<_>>(),
                     "verification": v,
@@ -492,7 +492,7 @@ fn android_package_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     });
     lims.push(Limitation::new(
         "verification_scope",
-        "Signatures ARE verified cryptographically here (v2/v3 signature over the signed data plus a recomputed APK content digest; v1 PKCS#7 over the .SF plus MANIFEST.MF per-file digests). NOT checked: certificate revocation, v3 key-rotation lineage/proof-of-rotation, rollback protection, source-stamp, and whether the signing certificate is one you trust (the certificate SHA-256 fingerprint is reported so you can compare it yourself).",
+        "Signatures ARE verified cryptographically here (v2/v3 signature over the signed data plus a recomputed APK content digest; v1 PKCS#7 over the .SF plus MANIFEST.MF per-file digests). A v3 signer's proof-of-rotation (lineage) is checked too: each certificate's signature over the next, and that the last is the signer's (signing block > signers > verification > lineage); its flags are reported as stored. NOT checked: certificate revocation, rollback protection, source stamps (there is no public specification of their layout to check them against; their blocks are listed by id), and whether the signing certificate is one you trust (the certificate SHA-256 fingerprint is reported so you can compare it yourself).",
     ));
     // DEX
     let dex_info: Vec<Value> = pkg
@@ -1549,6 +1549,19 @@ mod tests {
         assert_eq!(v1["integrity"]["files_mismatched"], 0);
         assert!(v1["integrity"]["files_matched"].as_u64().unwrap() >= 3);
         assert!(v["summary"].as_str().unwrap().contains("cryptographically VERIFIED"), "{}", v["summary"]);
+
+        // A signer that rotated from an older key: its lineage is checked link by link.
+        let rotated = craft_anything_testkit::temp_file("rotated.apk", &fx::signed_apk_with_lineage(false));
+        let vr = call(&e, "android_package_show", json!({"path": rotated}));
+        let v3 = vr["result"]["signing"]["signing_block"]["signers"].as_array().unwrap().iter().find(|s| s["scheme"] == "v3").unwrap().clone();
+        assert_eq!(v3["verification"]["verified"], true, "{v3}");
+        assert_eq!(v3["verification"]["lineage"]["verified"], true, "{v3}");
+        assert_eq!(v3["verification"]["lineage"]["nodes"].as_array().unwrap().len(), 2);
+        assert!(v3["attribute_ids"].as_array().unwrap().iter().any(|a| a == "0x3ba06f8c"));
+        let broken = craft_anything_testkit::temp_file("rotated-broken.apk", &fx::signed_apk_with_lineage(true));
+        let vb = call(&e, "android_package_show", json!({"path": broken}));
+        let v3 = vb["result"]["signing"]["signing_block"]["signers"].as_array().unwrap().iter().find(|s| s["scheme"] == "v3").unwrap().clone();
+        assert_eq!(v3["verification"]["lineage"]["links_valid"], false, "{v3}");
 
         // A tampered APK: signatures stay well-formed but every content digest must fail.
         let bad = craft_anything_testkit::temp_file("bad.apk", &fx::signed_apk(true));

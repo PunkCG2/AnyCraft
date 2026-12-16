@@ -131,6 +131,33 @@ pub fn p256_signer() -> (Vec<u8>, Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>) {
 // ---------------------------------------------------------------------------------------------
 // CMS SignedData (detached), as Apple code signing and JAR (v1) signatures use.
 
+/// A proof-of-rotation value (the v3 signer attribute `0x3ba06f8c`), laid out as the APK
+/// Signature Scheme v3 documentation describes and apksigner writes it: version 1, then the
+/// length-prefixed nodes, oldest first. The
+/// oldest certificate is a self-signed P-256 one (`old_cn`); it signs (ECDSA SHA-256, algorithm
+/// `0x0201`) the second node, which holds `new_cert`. Flags are `0x17` on both nodes. With
+/// `tamper`, a byte of that signature is flipped.
+pub fn apk_lineage(old_cn: &str, o: &str, new_cert: &[u8], tamper: bool) -> Vec<u8> {
+    let old_cert = make_cert(old_cn, o, old_cn, &p256_spki(), "1.2.840.10045.4.3.2", &p256_sign_sha256);
+    let node = |cert: &[u8], prev_alg: u32, next_alg: u32, sign: Option<&dyn Fn(&[u8]) -> Vec<u8>>| {
+        let mut signed = lp(cert);
+        signed.extend(prev_alg.to_le_bytes());
+        let mut signature = sign.map(|s| s(&signed)).unwrap_or_default();
+        if tamper && !signature.is_empty() {
+            signature[8] ^= 0xff;
+        }
+        let mut n = lp(&signed);
+        n.extend(0x17u32.to_le_bytes());
+        n.extend(next_alg.to_le_bytes());
+        n.extend(lp(&signature));
+        n
+    };
+    let mut out = 1u32.to_le_bytes().to_vec();
+    out.extend(lp(&node(&old_cert, 0, 0x0201, None)));
+    out.extend(lp(&node(new_cert, 0x0201, 0, Some(&p256_sign_sha256))));
+    out
+}
+
 /// Standard base64 (padded) — the encoding JAR manifests use for digests.
 pub fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -216,6 +243,11 @@ fn lp(b: &[u8]) -> Vec<u8> {
 /// SHA-256) carried in the signed data, an RSA signature over that signed data, the RSA SPKI, and
 /// the self-signed RSA certificate. `tamper_sig` flips a byte of the signature.
 pub fn apk_rsa_signer(v3: bool, cn: &str, o: &str, content_digest: &[u8; 32], tamper_sig: bool) -> Vec<u8> {
+    apk_rsa_signer_with(v3, cn, o, content_digest, tamper_sig, &[])
+}
+
+/// [`apk_rsa_signer`] with these additional attributes (id, value) in the signed data.
+pub fn apk_rsa_signer_with(v3: bool, cn: &str, o: &str, content_digest: &[u8; 32], tamper_sig: bool, attributes: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let cert = self_signed_rsa(cn, o);
     let pubkey = rsa_spki();
     let mut digest_item = 0x0103u32.to_le_bytes().to_vec();
@@ -226,7 +258,13 @@ pub fn apk_rsa_signer(v3: bool, cn: &str, o: &str, content_digest: &[u8; 32], ta
         signed.extend(24u32.to_le_bytes());
         signed.extend(0x7fff_ffffu32.to_le_bytes());
     }
-    signed.extend(lp(&[])); // additional attributes
+    let mut attrs = Vec::new();
+    for (id, value) in attributes {
+        let mut item = id.to_le_bytes().to_vec();
+        item.extend(value);
+        attrs.extend(lp(&item));
+    }
+    signed.extend(lp(&attrs)); // additional attributes
     let mut signature = rsa_sign_sha256(&signed);
     if tamper_sig && !signature.is_empty() {
         signature[0] ^= 0xff;

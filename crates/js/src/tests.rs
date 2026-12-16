@@ -693,3 +693,12 @@ fn lexer_fallback_caps_endpoints_and_exposed() {
     assert!(a.facts.truncated.iter().any(|t| t == "endpoints"), "{:?}", a.facts.truncated);
     assert_eq!(a.facts.exposed.len(), crate::facts::MAX_LIST);
 }
+
+#[test]
+fn a_source_too_big_for_scope_analysis_says_so() {
+    let small = run("small.js", "var a = 1;\n");
+    assert!(!small.facts.truncated.iter().any(|t| t.contains("scope analysis")));
+    let big = "var a = 1;\n".repeat((super::SEMANTIC_MAX_BYTES / 11) + 1000);
+    let a = run("big.js", &big);
+    assert!(a.facts.truncated.iter().any(|t| t.contains("scope analysis")), "{:?}", a.facts.truncated);
+}

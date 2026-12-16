@@ -210,6 +210,10 @@ fn parse_and_visit(src: &str, st: SourceType) -> Option<Analysis> {
     v.visit_program(&ret.program);
     v.finish();
     let mut facts = v.facts;
+    if scoping.is_none() {
+        // Said, so a reader knows aliases were followed by name only.
+        facts.truncated.push(format!("scope analysis (skipped over {} MiB; aliases follow names, not bindings)", SEMANTIC_MAX_BYTES >> 20));
+    }
     facts.parse_errors = ret.diagnostics.errors().count();
     if facts.parse_errors > 0 {
         facts.mode = ParseMode::ParsedWithErrors;

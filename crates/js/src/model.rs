@@ -280,7 +280,7 @@ pub struct ModuleFacts {
     /// Name-insensitive structural fingerprint of the whole source (sha256 hex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
-    /// Lists cut short by a limit.
+    /// Lists cut short by a limit, and analysis steps skipped at one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncated: Vec<String>,
 }

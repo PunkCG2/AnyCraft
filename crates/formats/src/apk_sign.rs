@@ -23,6 +23,10 @@ const MAX_CERT: usize = 64 * 1024;
 pub const V2_ID: u32 = 0x7109_871a;
 pub const V3_ID: u32 = 0xf053_68c0;
 pub const V31_ID: u32 = 0x1b93_ad61;
+/// The v3 signer attribute holding the proof-of-rotation (the signing certificate lineage), per
+/// the "Proof-of-rotation" structs of Android's APK Signature Scheme v3 documentation
+/// (source.android.com/docs/security/features/apksigning/v3).
+pub const PROOF_OF_ROTATION_ID: u32 = 0x3ba0_6f8c;
 
 /// What a block id means, when we know.
 pub fn block_name(id: u32) -> &'static str {
@@ -94,6 +98,12 @@ pub struct Signer {
     /// The digests (algorithm id, raw bytes) carried inside the signed data.
     #[serde(skip)]
     pub signed_digests: Vec<(u32, Vec<u8>)>,
+    /// The ids of the additional attributes in the signed data (`0x3ba06f8c` is the
+    /// proof-of-rotation).
+    pub attribute_ids: Vec<String>,
+    /// The additional attributes (id, value) in the signed data.
+    #[serde(skip)]
+    pub attributes: Vec<(u32, Vec<u8>)>,
     /// Required fields were incomplete or unsigned algorithm/SDK values differed from
     /// their signed copies. Signature verification must not accept a recovered prefix.
     #[serde(skip)]
@@ -497,6 +507,7 @@ fn parse_signer(scheme: &'static str, s: &[u8], warnings: &mut Vec<String>) -> O
     let mut digests = Vec::new();
     let mut signed_digests = Vec::new();
     let mut certificates = Vec::new();
+    let mut attributes = Vec::new();
     if let Some((ds, next)) = sl.at(0) {
         for item in Lp::items(ds) {
             let ir = Reader::new(item);
@@ -505,13 +516,22 @@ fn parse_signer(scheme: &'static str, s: &[u8], warnings: &mut Vec<String>) -> O
                 signed_digests.push((id, d.to_vec()));
             }
         }
-        if let Some((cs, _)) = sl.at(next) {
+        if let Some((cs, after)) = sl.at(next) {
             for c in Lp::items(cs) {
                 if c.len() > MAX_CERT {
                     warnings.push(format!("a {scheme} certificate is {} bytes; skipped", c.len()));
                     continue;
                 }
                 certificates.push(c.to_vec());
+            }
+            // v3 and later carry the SDK range before the attributes.
+            let at = if scheme == "v2" { after } else { after.saturating_add(8) };
+            if let Some((attrs, _)) = sl.at(at) {
+                for item in Lp::items(attrs) {
+                    if let (Some(id), Some(value)) = (Reader::new(item).u32_le(0), item.get(4..)) {
+                        attributes.push((id, value.to_vec()));
+                    }
+                }
             }
         }
     }
@@ -527,6 +547,8 @@ fn parse_signer(scheme: &'static str, s: &[u8], warnings: &mut Vec<String>) -> O
         signed_data: signed.to_vec(),
         signatures,
         signed_digests,
+        attribute_ids: attributes.iter().map(|(id, _)| format!("{id:#010x}")).collect(),
+        attributes,
         verification_error: verification_fields(scheme, s).err(),
     })
 }

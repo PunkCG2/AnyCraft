@@ -636,7 +636,127 @@ pub struct ApkSigner {
     pub certificate_sha256: Option<String>,
     pub min_sdk: Option<u32>,
     pub max_sdk: Option<u32>,
+    /// The proof-of-rotation the signer carries (v3 and later), checked link by link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<ApkLineage>,
     pub notes: Vec<String>,
+}
+
+/// One certificate in a signing-certificate lineage.
+#[derive(Debug, Clone, Serialize)]
+pub struct LineageNode {
+    /// SHA-256 of the certificate (DER).
+    pub certificate_sha256: String,
+    /// The node's flags, as stored (the documentation gives their meaning, not their bits).
+    pub flags: String,
+    /// The algorithm the previous certificate signed this node with; none for the first.
+    pub signed_with: Option<String>,
+    /// The previous certificate's signature over this node; none for the first (oldest).
+    pub signature: Option<Verified>,
+}
+
+/// A v3 signer's proof-of-rotation: the oldest certificate first, each later one signed by the
+/// one before it, the last being the signer's own.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApkLineage {
+    pub version: u32,
+    pub nodes: Vec<LineageNode>,
+    /// The last certificate is the signer's own.
+    pub ends_at_signer: bool,
+    /// Every link's signature verified.
+    pub links_valid: bool,
+    /// Well formed, every link valid and ending at the signer.
+    pub verified: bool,
+    pub notes: Vec<String>,
+}
+
+/// The most nodes a lineage is read to.
+const MAX_LINEAGE_NODES: usize = 64;
+
+/// Read and check a proof-of-rotation attribute value (`version`, then the length-prefixed nodes
+/// to the end of the value, as apksigner writes it; each node is length-prefixed signed data — the certificate,
+/// length-prefixed, and the algorithm the previous certificate signed it with — then flags, the
+/// algorithm this certificate signs the next node with, and the length-prefixed signature).
+/// `signer_certificate` is the signer's own certificate, which must be the last node.
+pub fn verify_apk_lineage(value: &[u8], signer_certificate: Option<&[u8]>) -> ApkLineage {
+    let mut notes = Vec::new();
+    let le = |b: &[u8], at: usize| b.get(at..at.checked_add(4)?).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]));
+    let lp = |b: &'_ [u8], at: usize| -> Option<(Vec<u8>, usize)> {
+        let n = le(b, at)? as usize;
+        let start = at.checked_add(4)?;
+        let end = start.checked_add(n)?;
+        Some((b.get(start..end)?.to_vec(), end))
+    };
+    let malformed = |version: u32, nodes: Vec<LineageNode>, mut notes: Vec<String>, why: &str| {
+        notes.push(why.to_string());
+        ApkLineage { version, nodes, ends_at_signer: false, links_valid: false, verified: false, notes }
+    };
+    let Some(version) = le(value, 0) else {
+        return malformed(0, Vec::new(), notes, "the proof-of-rotation is too short to hold its version");
+    };
+    if version != 1 {
+        notes.push(format!("version {version} is not the documented version 1; read as version 1"));
+    }
+    let list = value.get(4..).unwrap_or_default().to_vec();
+    // (certificate, signed data, previous-algorithm id, flags, next-algorithm id, signature)
+    let mut raw = Vec::new();
+    let mut pos = 0;
+    while pos < list.len() {
+        if raw.len() == MAX_LINEAGE_NODES {
+            return malformed(version, Vec::new(), notes, "the lineage has more nodes than are read");
+        }
+        let Some((node, next)) = lp(&list, pos) else {
+            return malformed(version, Vec::new(), notes, "a lineage node is cut short");
+        };
+        pos = next;
+        let parsed = (|| {
+            let (signed, after) = lp(&node, 0)?;
+            let flags = le(&node, after)?;
+            let next_alg = le(&node, after + 4)?;
+            let (signature, end) = lp(&node, after + 8)?;
+            let (cert, cert_end) = lp(&signed, 0)?;
+            let prev_alg = le(&signed, cert_end)?;
+            (end == node.len()).then_some((cert, signed, prev_alg, flags, next_alg, signature))
+        })();
+        let Some(n) = parsed else {
+            return malformed(version, Vec::new(), notes, "a lineage node's fields are incomplete");
+        };
+        raw.push(n);
+    }
+    if raw.is_empty() {
+        return malformed(version, Vec::new(), notes, "the lineage has no nodes");
+    }
+    let mut nodes = Vec::new();
+    let mut links_valid = true;
+    for (i, (cert, signed, prev_alg, flags, _, signature)) in raw.iter().enumerate() {
+        let (signed_with, checked) = if i == 0 {
+            (None, None)
+        } else {
+            let (prev_cert, _, _, _, prev_next_alg, _) = &raw[i - 1];
+            if prev_next_alg != prev_alg {
+                notes.push(format!("node {i}: the previous node says it signs with {prev_next_alg:#06x}, this node says {prev_alg:#06x}"));
+            }
+            let result = match (apk_algorithm(*prev_alg), der::certificate_spki(prev_cert)) {
+                (Some((scheme, _, _)), Some(spki)) => verify_signature(spki, scheme, signed, signature),
+                (None, _) => Verified::unsupported(format!("signature algorithm {prev_alg:#06x} is not supported")),
+                (_, None) => Verified::unsupported("the previous certificate's public key could not be read"),
+            };
+            if !result.is_valid() {
+                links_valid = false;
+            }
+            (Some(crate::apk_sign::algorithm_name(*prev_alg).to_string()), Some(result))
+        };
+        nodes.push(LineageNode { certificate_sha256: sha256_hex(cert), flags: format!("{flags:#x}"), signed_with, signature: checked });
+    }
+    let ends_at_signer = match (raw.last(), signer_certificate) {
+        (Some((last, ..)), Some(signer)) => last.as_slice() == signer,
+        _ => false,
+    };
+    if !ends_at_signer {
+        notes.push("the lineage's last certificate is not the signer's certificate".into());
+    }
+    let verified = links_valid && ends_at_signer;
+    ApkLineage { version, nodes, ends_at_signer, links_valid, verified, notes }
 }
 
 /// Map an APK signature-algorithm id to `(scheme, content-digest, algorithm name)`.
@@ -688,6 +808,7 @@ pub fn verify_apk_signer(apk: &[u8], block_offset: u64, signer: &crate::apk_sign
             certificate_sha256,
             min_sdk: signer.min_sdk,
             max_sdk: signer.max_sdk,
+            lineage: lineage_of(signer),
             notes,
         };
     };
@@ -722,8 +843,15 @@ pub fn verify_apk_signer(apk: &[u8], block_offset: u64, signer: &crate::apk_sign
         certificate_sha256,
         min_sdk: signer.min_sdk,
         max_sdk: signer.max_sdk,
+        lineage: lineage_of(signer),
         notes,
     }
+}
+
+/// The signer's proof-of-rotation, checked, when it has one.
+fn lineage_of(signer: &crate::apk_sign::Signer) -> Option<ApkLineage> {
+    let (_, value) = signer.attributes.iter().find(|(id, _)| *id == crate::apk_sign::PROOF_OF_ROTATION_ID)?;
+    Some(verify_apk_lineage(value, signer.certificates.first().map(Vec::as_slice)))
 }
 
 /// The APK v2/v3 content digest: 1 MiB chunks of (ZIP entries | central directory | end-of-central
@@ -994,6 +1122,27 @@ pub fn verify_jar_integrity(manifest_mf: &[u8], sf: &[u8], mut read_entry: impl 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_proof_of_rotation_verifies_link_by_link_and_must_end_at_the_signer() {
+        use craft_anything_testkit::crypto;
+        let signer = crypto::self_signed_rsa("Craft Signer", "Craft Org");
+        let good = super::verify_apk_lineage(&crypto::apk_lineage("Old", "Craft Org", &signer, false), Some(&signer));
+        assert!(good.verified && good.links_valid && good.ends_at_signer, "{good:?}");
+        assert_eq!(good.nodes.len(), 2);
+        assert!(good.nodes[0].signature.is_none() && good.nodes[1].signature.as_ref().is_some_and(|s| s.is_valid()));
+        let broken = super::verify_apk_lineage(&crypto::apk_lineage("Old", "Craft Org", &signer, true), Some(&signer));
+        assert!(!broken.links_valid && !broken.verified);
+        let other = crypto::self_signed_rsa("Someone Else", "Elsewhere");
+        let elsewhere = super::verify_apk_lineage(&crypto::apk_lineage("Old", "Craft Org", &signer, false), Some(&other));
+        assert!(elsewhere.links_valid && !elsewhere.ends_at_signer && !elsewhere.verified);
+        // Cut short anywhere: malformed, never verified.
+        let full = crypto::apk_lineage("Old", "Craft Org", &signer, false);
+        for cut in [3, 9, full.len() / 2, full.len() - 1] {
+            let l = super::verify_apk_lineage(&full[..cut], Some(&signer));
+            assert!(!l.verified && !l.notes.is_empty(), "cut at {cut}");
+        }
+    }
+
     use super::*;
 
     fn der_fields(data: &[u8]) -> Vec<Vec<u8>> {

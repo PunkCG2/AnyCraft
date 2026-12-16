@@ -1006,12 +1006,13 @@ use crate::crypto;
 const SIGN_CN: &str = "Craft Signer";
 const SIGN_O: &str = "Craft Org";
 
-/// A v2 + v3 signing block carrying a real RSA signature over a real content digest.
-fn real_signing_block(content_digest: &[u8; 32], tamper_sig: bool) -> Vec<u8> {
+/// A v2 + v3 signing block carrying a real RSA signature over a real content digest; its v3
+/// signer carries these additional attributes.
+fn real_signing_block_with(content_digest: &[u8; 32], tamper_sig: bool, v3_attributes: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut pairs = Vec::new();
     for (id, value) in [
         (0x7109_871au32, crypto::apk_rsa_signer(false, SIGN_CN, SIGN_O, content_digest, tamper_sig)),
-        (0xf053_68c0, crypto::apk_rsa_signer(true, SIGN_CN, SIGN_O, content_digest, tamper_sig)),
+        (0xf053_68c0, crypto::apk_rsa_signer_with(true, SIGN_CN, SIGN_O, content_digest, tamper_sig, v3_attributes)),
         (0x4272_6577, vec![0; 12]),
     ] {
         pairs.extend(((value.len() + 4) as u64).to_le_bytes());
@@ -1044,6 +1045,18 @@ fn v1_files(entries: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
 /// real v2/v3 signing block. With `tamper`, a content byte is flipped after signing so every
 /// digest check must fail (the signatures themselves stay well-formed).
 pub fn signed_apk(tamper: bool) -> Vec<u8> {
+    signed_apk_with(tamper, &[])
+}
+
+/// [`signed_apk`] whose v3 signer rotated from an older P-256 key: its signed data carries a
+/// proof-of-rotation ([`crypto::apk_lineage`]) ending at the signer's certificate. With
+/// `tamper_lineage`, the link's signature is broken (the APK signature itself stays valid).
+pub fn signed_apk_with_lineage(tamper_lineage: bool) -> Vec<u8> {
+    let lineage = crypto::apk_lineage("Craft Old Signer", SIGN_O, &crypto::self_signed_rsa(SIGN_CN, SIGN_O), tamper_lineage);
+    signed_apk_with(false, &[(0x3ba0_6f8c, lineage)])
+}
+
+fn signed_apk_with(tamper: bool, v3_attributes: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let manifest = manifest_axml();
     let dex = notes_dex();
     let arsc = resources_arsc();
@@ -1057,7 +1070,7 @@ pub fn signed_apk(tamper: bool) -> Vec<u8> {
     let eocd = zip.len() - 22;
     let cd_off = u32::from_le_bytes(zip[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
     let digest = crypto::apk_content_digest_sha256(&zip, cd_off);
-    let mut apk = with_signing_block(&zip, &real_signing_block(&digest, false));
+    let mut apk = with_signing_block(&zip, &real_signing_block_with(&digest, false, v3_attributes));
     if tamper {
         // Flip a byte inside the first local-file entry (AndroidManifest data), breaking the
         // content digest (v2/v3) and the per-file digest (v1) without touching any signature.

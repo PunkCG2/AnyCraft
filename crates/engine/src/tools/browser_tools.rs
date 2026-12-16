@@ -1060,6 +1060,9 @@ fn web_page_js_analyze(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let cancel = ctx.cancel.clone();
     let check = move || cancel.is_cancelled();
     let graph = analyze_application(&input, &AppOptions::default(), &check).map_err(|_| ToolError::cancelled())?;
+    // The analyser's own caps (lists cut, nodes dropped, sources only token-scanned) count here
+    // as they do for js_app_map.
+    let graph_limits: Vec<Limitation> = graph.limitations.iter().map(|(c, m)| Limitation::new(c.clone(), m.clone())).collect();
     let bundlers = graph.bundlers.clone();
     let total_modules = graph.modules.len();
     let endpoints = graph.endpoints.len();
@@ -1095,6 +1098,7 @@ fn web_page_js_analyze(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
         "Only the scripts this live page had loaded during the window were analysed; lazily loaded chunks may be missing.",
     ))
     .limitation(Limitation::new("static_only", "Static reading only: code built at run time (eval, computed imports) is invisible."))
+    .limitations(graph_limits)
     .coverage(if p.offset == 0 && p.limit >= total_modules {
         Coverage::complete(total_modules as u64)
     } else {

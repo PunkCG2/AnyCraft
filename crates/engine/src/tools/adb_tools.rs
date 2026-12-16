@@ -463,7 +463,7 @@ struct PushParams {
     local_path: String,
     /// Absolute destination path on the device.
     device_path: String,
-    /// Refuse if the device path already exists (default false → adb push overwrites).
+    /// Replace the device path if it already exists (default false: refuse).
     #[serde(default)]
     overwrite: bool,
 }
@@ -1133,7 +1133,7 @@ fn adb_app_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let combined = format!("{}{}", out.stdout_text(), out.stderr_text());
     if !out.success || !combined.contains("Success") {
         return Err(ToolError::new(ErrorCode::ProgramFailed, format!("adb install failed: {}", tail_text(&combined).trim()))
-            .with_remediation("The APK may be incompatible, unsigned for this device, or already installed; see the message."));
+            .with_remediation(install_remediation(&combined)));
     }
     let e = dev_ev(ctx, "adb_app_install", serial, json!({"serial": serial, "apk_path": apk_s, "replace": p.replace}))
         .result(json!({"apk_path": apk, "replace": p.replace, "output": tail_text(&combined)}))
@@ -1144,12 +1144,38 @@ fn adb_app_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     done(e)
 }
 
+/// What to do about a failed `adb install`, from its output.
+fn install_remediation(output: &str) -> &'static str {
+    if output.contains("INSTALL_FAILED_USER_RESTRICTED") {
+        "The phone refused the install. Accept the prompt on the phone, or allow installing apps over USB in its developer options, then try again."
+    } else {
+        "The APK may be incompatible, unsigned for this device, or already installed; see the message."
+    }
+}
+
+/// Whether `pm path PACKAGE` printed at least one APK path.
+fn has_apk_path(pm_path_output: &str) -> bool {
+    pm_path_output.lines().any(|l| l.trim().strip_prefix("package:").is_some_and(|p| !p.trim().is_empty()))
+}
+
+/// Refuse a package the device does not have, so a tool does not report acting on it.
+fn ensure_installed(adb: &Adb, serial: &str, package: &str) -> Result<(), ToolError> {
+    // `pm path` exits 1 with no output for a missing package, so its status is not an error here.
+    let out = adb.shell(serial, &format!("pm path {package}"))?;
+    if has_apk_path(&out.stdout_text()) {
+        return Ok(());
+    }
+    Err(ToolError::new(ErrorCode::NotFound, format!("Package {package} is not installed on {serial}."))
+        .with_remediation("List installed packages with adb_apps_list."))
+}
+
 fn adb_app_remove(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: PackageParams = parse_params(params)?;
     let serial = serial_of(&p.serial)?;
     let package = adb::validate_package(&p.package)?;
     let adb = adb_for(ctx)?;
     ensure_online(&adb, serial)?;
+    ensure_installed(&adb, serial, package)?;
     let out = adb.targeted(serial, ["uninstall", package])?;
     let combined = format!("{}{}", out.stdout_text(), out.stderr_text());
     if !out.success || !combined.contains("Success") {
@@ -1171,11 +1197,12 @@ fn adb_app_launch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let package = adb::validate_package(&p.package)?;
     let adb = adb_for(ctx)?;
     ensure_online(&adb, serial)?;
+    ensure_installed(&adb, serial, package)?;
     let line = format!("monkey -p {package} -c android.intent.category.LAUNCHER 1");
     let out = adb.shell(serial, &line)?;
     let combined = format!("{}{}", out.stdout_text(), out.stderr_text());
     if combined.contains("No activities found") || combined.contains("Error") {
-        return Err(ToolError::new(ErrorCode::ProgramFailed, format!("Could not launch {package}: {}", tail_text(&combined).trim()))
+        return Err(ToolError::new(ErrorCode::ProgramFailed, format!("Could not launch {package}: {}", without_arg_echo(&tail_text(&combined)).trim()))
             .with_remediation("The app may have no launcher activity; use adb_activity_open with an explicit component."));
     }
     let e = dev_ev(ctx, "adb_app_launch", serial, json!({"serial": serial, "package": package}))
@@ -1185,6 +1212,11 @@ fn adb_app_launch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
         .coverage(Coverage::complete(1))
         .build()?;
     done(e)
+}
+
+/// `monkey` echoes each argument as a `bash arg:` line before its answer; keep only the answer.
+fn without_arg_echo(text: &str) -> String {
+    text.lines().filter(|l| !l.trim_start().starts_with("bash arg:")).collect::<Vec<_>>().join("\n")
 }
 
 fn adb_activity_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -1270,6 +1302,7 @@ fn adb_app_force_stop(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let package = adb::validate_package(&p.package)?;
     let adb = adb_for(ctx)?;
     ensure_online(&adb, serial)?;
+    ensure_installed(&adb, serial, package)?;
     let out = adb.shell(serial, &format!("am force-stop {package}"))?;
     let combined = format!("{}{}", out.stdout_text(), out.stderr_text());
     if combined.contains("Error") || combined.contains("Exception") {
@@ -1509,6 +1542,18 @@ mod tests {
         assert!(!package_found("Unable to find package: com.example.missing\n", "com.example.missing"));
         assert!(!package_found("Packages:\n  Package [com.example.other] (1a2b):\n", "com.example"));
         assert!(package_found("Packages:\n  Package [com.example.app] (1a2b3c):\n    versionName=1.0\n", "com.example.app"));
+    }
+
+    /// A refused install says how to allow it, and a missing package is not acted on.
+    #[test]
+    fn phone_answers_are_read() {
+        let refused = "Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]";
+        assert_ne!(install_remediation(refused), install_remediation("Failure [INSTALL_FAILED_OLDER_SDK]"));
+        assert!(has_apk_path("package:/data/app/~~x/com.example.app-1/base.apk\n"));
+        assert!(!has_apk_path(""));
+        assert!(!has_apk_path("package:\n"));
+        let echoed = "  bash arg: -p\n  bash arg: com.example.app\n** No activities found to run, monkey aborted.";
+        assert_eq!(without_arg_echo(echoed), "** No activities found to run, monkey aborted.");
     }
 
     #[test]

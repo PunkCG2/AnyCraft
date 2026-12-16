@@ -132,6 +132,38 @@ impl DockerRuntime {
     }
 }
 
+/// Why `docker build` failed, said plainly: a download whose SHA-256 differs from the one given
+/// is named, and otherwise the end of the build's output is kept (where the error is) without
+/// the builder's deprecation notice.
+fn build_failure(stdout: &str, stderr: &str, code: Option<i32>) -> ToolError {
+    let all = format!("{stdout}\n{stderr}");
+    let mismatch = |file: &str| all.lines().any(|l| l.trim_end().ends_with(&format!("{file}: FAILED")));
+    let details = serde_json::json!({"exit_code": code});
+    if mismatch("/etc/apt/keyrings/lab.asc") {
+        return ToolError::invalid("The repository key downloaded from key_url does not have the SHA-256 given in key_sha256, so nothing was installed.")
+            .with_remediation("Check key_sha256 against the key file the repository's publisher gives (its SHA-256, not its fingerprint).")
+            .with_details(details);
+    }
+    if mismatch("/tmp/app.deb") {
+        return ToolError::invalid("The .deb downloaded from url does not have the SHA-256 given in sha256, so it was not installed.")
+            .with_remediation("Check sha256 against the one the publisher gives for that exact file.")
+            .with_details(details);
+    }
+    let kept: Vec<&str> = all
+        .lines()
+        .filter(|l| {
+            let l = l.trim();
+            !l.is_empty()
+                && !l.starts_with("DEPRECATED: The legacy builder")
+                && !l.starts_with("Install the buildx component")
+                && !l.starts_with("https://docs.docker.com/go/buildx")
+        })
+        .collect();
+    let tail: String = kept.iter().rev().take(12).rev().copied().collect::<Vec<_>>().join("\n");
+    let tail: String = tail.chars().rev().take(1200).collect::<Vec<_>>().into_iter().rev().collect();
+    ToolError::new(ErrorCode::ProgramFailed, format!("building the image failed: {}", if tail.is_empty() { "no message" } else { &tail })).with_details(details)
+}
+
 trait StderrExt {
     fn stderr_tail_or_all(&self) -> Vec<u8>;
 }
@@ -170,7 +202,10 @@ impl BuildRuntime for DockerRuntime {
             .stdin_bytes(context_tar.to_vec())
             .cancel(cancel.clone())
             .run()?;
-        self.checked("building the image", out).map(|_| ())
+        if out.success {
+            return Ok(());
+        }
+        Err(build_failure(&text(&out.stdout), &text(&out.stderr_tail_or_all()), out.code))
     }
 
     fn run_container(&self, spec: &ContainerSpec, cancel: &Cancel) -> Result<(), ToolError> {
@@ -372,5 +407,24 @@ impl BuildRuntime for DockerRuntime {
         let out = self.run(&["image", "ls", "--filter", &filter, "--format", "{{.Repository}}:{{.Tag}}"], cancel)?;
         let out = self.checked("listing images", out)?;
         Ok(text(&out.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_failure;
+
+    #[test]
+    fn a_checksum_mismatch_is_named_and_other_build_errors_keep_their_end() {
+        let key = build_failure("/etc/apt/keyrings/lab.asc: FAILED\n", "sha256sum: WARNING: 1 computed checksum did NOT match", Some(1));
+        assert!(key.message.contains("key_sha256"), "{}", key.message);
+        let deb = build_failure("Step 4/9\n/tmp/app.deb: FAILED\n", "", Some(1));
+        assert!(deb.message.contains("sha256"), "{}", deb.message);
+        let other = build_failure(
+            "DEPRECATED: The legacy builder is deprecated and will be removed in a future release.\nStep 1/2\nE: Unable to locate package nosuchpkg\n",
+            "The command returned a non-zero code: 100",
+            Some(1),
+        );
+        assert!(other.message.contains("Unable to locate package nosuchpkg") && !other.message.contains("DEPRECATED"), "{}", other.message);
     }
 }

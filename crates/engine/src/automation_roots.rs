@@ -112,7 +112,8 @@ const NOT_LOCAL_KEYS: &[&str] = &[
 ];
 
 /// A key that is free text in one tool only (elsewhere it may hold a path).
-const NOT_LOCAL_FOR: &[(&str, &str)] = &[("app_feature_follow", "value"), ("js_function_explain", "value")];
+const NOT_LOCAL_FOR: &[(&str, &str)] =
+    &[("app_feature_follow", "value"), ("js_function_explain", "value"), ("lab_task_check", "path"), ("lab_task_check", "checks")];
 
 /// Whether `key` of `tool` is sorted into one of the lists above: a path, a program, a write
 /// destination, or never a path. A test keeps every tool's path-like params sorted.
@@ -485,6 +486,16 @@ mod tests {
         for dir in [&made, &other] {
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_path_inside_a_lab_computer_is_not_a_path_here() {
+        let d = dirs();
+        let r = roots(&d);
+        let checks = json!({"id": "lab_1", "name": "t", "checks": [{"kind": "file_exists", "path": "/home/lab/out.txt"}]});
+        assert!(r.check_call("lab_task_check", &checks).is_ok());
+        // The same path given to a tool that reads this computer is still checked.
+        assert!(r.check_call("core_target_open", &json!({"path": d.outside.join("secret.txt")})).is_err());
     }
 
     #[test]

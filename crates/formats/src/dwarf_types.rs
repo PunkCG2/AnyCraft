@@ -876,6 +876,12 @@ pub fn read(data: &[u8], limits: Limits) -> Result<DwarfTypes, FormatError> {
     read_with(data, limits, &Companions::default())
 }
 
+/// Whether an object file has a `.debug_info` section (`__debug_info` in Mach-O). False for
+/// anything that isn't an object file.
+pub fn has_debug_sections(data: &[u8]) -> bool {
+    object::File::parse(data).is_ok_and(|file| file.section_by_name(".debug_info").or_else(|| file.section_by_name("__debug_info")).is_some())
+}
+
 /// [`read`], also following skeleton units into the given split files and references into the
 /// given supplementary file.
 pub fn read_with(data: &[u8], limits: Limits, companions: &Companions<'_>) -> Result<DwarfTypes, FormatError> {

@@ -352,6 +352,9 @@ fn run(mut cli: Cli) -> u8 {
             opts.allow_web |= *allow_web;
             opts.allow_capture |= *allow_capture;
             opts.allow_run = cli.allow_run;
+            // Tools that find a companion file themselves (a PDB beside a program) read it only
+            // inside the roots too.
+            engine.session().ext.insert(Arc::new(roots.clone()));
             opts.roots = Some(roots);
             match craft_anything_mcp::serve_stdio(engine, opts) {
                 Ok(()) => 0,

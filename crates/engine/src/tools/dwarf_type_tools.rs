@@ -14,6 +14,7 @@ use craft_anything_formats::pdb_types::{self, PdbReference};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
 pub fn specs() -> Vec<ToolSpec> {
     let e = Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT;
@@ -22,7 +23,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_dwarf_types_list",
             "Types in DWARF or PDB debug data",
-            "List the types, global variables and function-local variables named by the debug information of an ELF, Mach-O (a separate .dSYM file may be given as the path) or PE file (DWARF 2 to 5, including type units in .debug_types and DWARF 5 type units), or of a Microsoft PDB file (pass the .pdb path; the MSF 7.00 container is detected by its magic): entry offset (a type index for a PDB), kind, name, size, compile unit, and for variables the fixed address and type. Optional name filter (contains, case-insensitive) and kind filter: struct, class, union, enum, base, typedef, pointer, reference, rvalue_reference, const, volatile, restrict, atomic, array, subroutine, member_pointer, variable (global variables with a fixed address; for a PDB the address is the relative virtual address), function (functions with a body: name, address, external, local count, and for a PDB the function type, its id record and class), local (local variables and parameters of functions: type, the location as a frame offset, register, register offset, fixed address, location list or expression, a readable location_text such as [rbp-0x18], rdi or pieces with the architecture's register names, program-counter ranges for a location list, and the function name and address; filter by function with the function parameter; never mixed into the global address lookup; not part of all), or all; the default is the named kinds struct, class, union, enum, base and typedef. Given a PE file, the result says where its PDB is (path, GUID, age from the CodeView debug directory) without opening it; give the PDB's path in pdb with the PE file and it is read, refused unless its GUID and age match, and its addresses become virtual addresses with the PE's image base (or image_base, which also applies when a PDB is the path). Split DWARF: skeleton units in the main file report the .dwo name and DWO id they expect (skeleton_units); pass the .dwo or .dwp files in dwo (one path or an array) to read their units, matched by DWO id. A supplementary file (.debug_sup or .gnu_debugaltlink, DW_FORM_ref_sup/strp_sup) is read when its path is in sup. A PDB's id stream gives types their source file and line (source) and functions their ids. Paged. Other debug formats are not read. Reading is capped (max_entries debug entries or type records) and the result says when a cap was hit or only part was read.",
+            "List the types, global variables and function-local variables named by the debug information of an ELF, Mach-O (a separate .dSYM file may be given as the path) or PE file (DWARF 2 to 5, including type units in .debug_types and DWARF 5 type units), or of a Microsoft PDB file (pass the .pdb path; the MSF 7.00 container is detected by its magic): entry offset (a type index for a PDB), kind, name, size, compile unit, and for variables the fixed address and type. Optional name filter (contains, case-insensitive) and kind filter: struct, class, union, enum, base, typedef, pointer, reference, rvalue_reference, const, volatile, restrict, atomic, array, subroutine, member_pointer, variable (global variables with a fixed address; for a PDB the address is the relative virtual address), function (functions with a body: name, address, external, local count, and for a PDB the function type, its id record and class), local (local variables and parameters of functions: type, the location as a frame offset, register, register offset, fixed address, location list or expression, a readable location_text such as [rbp-0x18], rdi or pieces with the architecture's register names, program-counter ranges for a location list, and the function name and address; filter by function with the function parameter; never mixed into the global address lookup; not part of all), or all; the default is the named kinds struct, class, union, enum, base and typedef. Given a PE file without DWARF, its PDB is looked for beside it (under the name the CodeView debug directory records, then under the PE's own name) and at the recorded path, and read when its GUID and age match; otherwise the result says where the PDB should be (path, GUID, age) and why the ones found were not used. Give the PDB's path in pdb with the PE file and it is read, refused unless its GUID and age match, and its addresses become virtual addresses with the PE's image base (or image_base, which also applies when a PDB is the path). Split DWARF: skeleton units in the main file report the .dwo name and DWO id they expect (skeleton_units); pass the .dwo or .dwp files in dwo (one path or an array) to read their units, matched by DWO id. A supplementary file (.debug_sup or .gnu_debugaltlink, DW_FORM_ref_sup/strp_sup) is read when its path is in sup. A PDB's id stream gives types their source file and line (source) and functions their ids. Paged. Other debug formats are not read. Reading is capped (max_entries debug entries or type records) and the result says when a cap was hit or only part was read.",
             "See which data structures and global variables a program with debug information defines.",
             f,
             e,
@@ -33,7 +34,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_dwarf_type_show",
             "Show a type from DWARF or PDB debug data",
-            "Show one type recovered from DWARF or PDB debug information, chosen by exact name (`foo`, or `struct foo`, `union foo`, `enum foo`, or a C++ name with its namespaces and enclosing records such as `game::Player`), by debug-entry offset (die_offset, from native_dwarf_types_list; a type index for a PDB), or by the address of a global variable (the type of the data object that starts there, or the one that holds the address, with the offset inside it). Returns size, alignment when known, a packing hint (natural, likely_packed or unknown, from member offsets), fields with byte offsets, bit-fields with bit offset and size, enumerator values, array dimensions, the typedef/pointer/const/volatile chain and the entry offset of each child type. Source-level authority (macros, pragma pack, attributes) and whether a trailing array is a flexible array member are marked unknown. A name defined identically in several compile units is shown once with the units listed; a name with different definitions lists every candidate with its unit and offset instead (narrow with unit or die_offset). With c_declaration=true it also returns C declaration text for the type and what it holds by value, parsed back with this app's C reader and size-checked; it stores nothing: pass the text to native_c_types_define to keep it. A PDB file is read when its path is given (or with a PE file in pdb): a forward reference resolves to the full definition by unique name or name, and typedefs come from the symbol stream. Static data members, member functions (with access, virtual and slot offset), nested types and virtual bases are listed in other_members apart from the fields; a virtual function table pointer is a field; a pointer to a class member is a member_pointer type with its class and representation. Split DWARF (dwo) and supplementary (sup) files complete the types as for native_dwarf_types_list. In the C declaration an enum whose size is not 4 becomes an integer typedef with the enumerators as constants (EnumName_Value), and a record with no members gets a placeholder so the size matches.",
+            "Show one type recovered from DWARF or PDB debug information, chosen by exact name (`foo`, or `struct foo`, `union foo`, `enum foo`, or a C++ name with its namespaces and enclosing records such as `game::Player`), by debug-entry offset (die_offset, from native_dwarf_types_list; a type index for a PDB), or by the address of a global variable (the type of the data object that starts there, or the one that holds the address, with the offset inside it). Returns size, alignment when known, a packing hint (natural, likely_packed or unknown, from member offsets), fields with byte offsets, bit-fields with bit offset and size, enumerator values, array dimensions, the typedef/pointer/const/volatile chain and the entry offset of each child type. Source-level authority (macros, pragma pack, attributes) and whether a trailing array is a flexible array member are marked unknown. A name defined identically in several compile units is shown once with the units listed; a name with different definitions lists every candidate with its unit and offset instead (narrow with unit or die_offset). With c_declaration=true it also returns C declaration text for the type and what it holds by value, parsed back with this app's C reader and size-checked; it stores nothing: pass the text to native_c_types_define to keep it. A PDB file is read when its path is given (or with a PE file in pdb, or found beside a PE file without DWARF when its GUID and age match): a forward reference resolves to the full definition by unique name or name, and typedefs come from the symbol stream. Static data members, member functions (with access, virtual and slot offset), nested types and virtual bases are listed in other_members apart from the fields; a virtual function table pointer is a field; a pointer to a class member is a member_pointer type with its class and representation. Split DWARF (dwo) and supplementary (sup) files complete the types as for native_dwarf_types_list. In the C declaration an enum whose size is not 4 becomes an integer typedef with the enumerators as constants (EnumName_Value), and a record with no members gets a placeholder so the size matches.",
             "Look at the exact layout of a data structure from a program's debug information.",
             f,
             e,
@@ -169,8 +170,10 @@ struct Loaded {
     types: DwarfTypes,
     /// The PDB a PE file names, when no PDB was given (it was not opened).
     reference: Option<PdbReference>,
-    /// The PDB given for a PE file, which matched its CodeView record.
+    /// The PDB given for a PE file, or found beside it, which matched its CodeView record.
     matched_pdb: Option<(String, PdbReference)>,
+    /// PDBs found for a PE file that weren't used, and why.
+    pdb_search: Vec<String>,
 }
 
 const MAX_COMPANIONS: usize = 4096;
@@ -195,33 +198,28 @@ fn read_types(ctx: &mut Ctx<'_>, path: Option<&str>, max_file: u64, max_entries:
             return Err(ToolError::invalid("pdb is for a PE file with a CodeView debug record (an RSDS entry naming its PDB); this input has none")
                 .with_remediation("Give the PDB itself as path to read it, or pass the PE file here."));
         };
-        let pdb_input = static_input::load_path(pdb_path, max_file)?;
-        if !pdb_types::is_pdb(&pdb_input.bytes) {
-            return Err(ToolError::invalid(format!("{pdb_path} is not a PDB (MSF 7.00) file")));
-        }
-        let mut t = pdb_types::read(&pdb_input.bytes, limits).map_err(|e| refuse(e, "a PDB (MSF 7.00) file"))?;
-        let (guid, age) = t.pdb.as_ref().map_or((None, None), |p| (p.guid.clone(), p.age));
-        if guid.as_deref() != Some(reference.guid.as_str()) || age != Some(reference.age) {
-            return Err(ToolError::invalid(format!(
-                "the PDB does not belong to this PE file: the PE names GUID {} age {}, the PDB has GUID {} age {}",
-                reference.guid,
-                reference.age,
-                guid.as_deref().unwrap_or("unknown"),
-                age.map_or("unknown".to_string(), |a| a.to_string())
-            ))
-            .with_remediation("Use the PDB the linker wrote for this exact build (see pdb_reference from native_dwarf_types_list on the PE file)."));
-        }
-        if let Some(base) = image_base.or_else(|| pdb_types::pe_image_base(&input.bytes)) {
-            t.apply_image_base(base);
-        }
-        return Ok(Loaded { input, types: t, reference: None, matched_pdb: Some((pdb_input.path.display().to_string(), reference)) });
+        let (t, path) = matching_pdb(&input, pdb_path, &reference, limits, max_file, image_base)?;
+        return Ok(Loaded { input, types: t, reference: None, matched_pdb: Some((path, reference)), pdb_search: Vec::new() });
     }
     if pdb_types::is_pdb(&input.bytes) {
         let mut t = pdb_types::read(&input.bytes, limits).map_err(|e| refuse(e, "a PDB (MSF 7.00) file"))?;
         if let Some(base) = image_base {
             t.apply_image_base(base);
         }
-        return Ok(Loaded { input, types: t, reference: None, matched_pdb: None });
+        return Ok(Loaded { input, types: t, reference: None, matched_pdb: None, pdb_search: Vec::new() });
+    }
+    // A PE file that names its PDB and has no DWARF: the PDB is looked for beside it.
+    let reference = pdb_types::pe_pdb_reference(&input.bytes);
+    if let Some(reference) = reference.as_ref().filter(|_| dwo.is_empty() && c.sup.is_none() && !dwarf_types::has_debug_sections(&input.bytes)) {
+        let (found, tried) = find_pdb(ctx, &input, reference, limits, max_file, image_base);
+        if let Some((t, path)) = found {
+            return Ok(Loaded { input, types: t, reference: None, matched_pdb: Some((path, reference.clone())), pdb_search: tried });
+        }
+        if image_base.is_none() {
+            let t = dwarf_types::read_with(&input.bytes, limits, &Companions { split: &[], sup: None })
+                .map_err(|e| refuse(e, "an ELF, Mach-O or PE file with DWARF, or a PDB file"))?;
+            return Ok(Loaded { input, types: t, reference: Some(reference.clone()), matched_pdb: None, pdb_search: tried });
+        }
     }
     if image_base.is_some() {
         return Err(ToolError::invalid("image_base applies to PDB addresses; this file is read as DWARF, whose addresses are already virtual"));
@@ -234,12 +232,94 @@ fn read_types(ctx: &mut Ctx<'_>, path: Option<&str>, max_file: u64, max_entries:
     let slices: Vec<&[u8]> = split_inputs.iter().map(|i| &i.bytes[..]).collect();
     let companions = Companions { split: &slices, sup: sup_input.as_ref().map(|i| &i.bytes[..]) };
     let t = dwarf_types::read_with(&input.bytes, limits, &companions).map_err(|e| refuse(e, "an ELF, Mach-O or PE file with DWARF, or a PDB file"))?;
-    let reference = pdb_types::pe_pdb_reference(&input.bytes);
-    Ok(Loaded { input, types: t, reference, matched_pdb: None })
+    Ok(Loaded { input, types: t, reference, matched_pdb: None, pdb_search: Vec::new() })
+}
+
+/// The PDB at `pdb_path`, read and checked against the PE's CodeView record: (types, path).
+fn matching_pdb(
+    input: &static_input::Input,
+    pdb_path: &str,
+    reference: &PdbReference,
+    limits: Limits,
+    max_file: u64,
+    image_base: Option<u64>,
+) -> Result<(DwarfTypes, String), ToolError> {
+    let pdb_input = static_input::load_path(pdb_path, max_file)?;
+    if !pdb_types::is_pdb(&pdb_input.bytes) {
+        return Err(ToolError::invalid(format!("{pdb_path} is not a PDB (MSF 7.00) file")));
+    }
+    let mut t = pdb_types::read(&pdb_input.bytes, limits).map_err(|e| refuse(e, "a PDB (MSF 7.00) file"))?;
+    let (guid, age) = t.pdb.as_ref().map_or((None, None), |p| (p.guid.clone(), p.age));
+    if guid.as_deref() != Some(reference.guid.as_str()) || age != Some(reference.age) {
+        return Err(ToolError::invalid(format!(
+            "the PDB does not belong to this PE file: the PE names GUID {} age {}, the PDB has GUID {} age {}",
+            reference.guid,
+            reference.age,
+            guid.as_deref().unwrap_or("unknown"),
+            age.map_or("unknown".to_string(), |a| a.to_string())
+        ))
+        .with_remediation("Use the PDB the linker wrote for this exact build (see pdb_reference from native_dwarf_types_list on the PE file)."));
+    }
+    if let Some(base) = image_base.or_else(|| pdb_types::pe_image_base(&input.bytes)) {
+        t.apply_image_base(base);
+    }
+    Ok((t, pdb_input.path.display().to_string()))
+}
+
+/// Where a PE file's PDB may be, in order: beside the PE under the name it records, beside it
+/// under the PE's own name, then the path it records. Each is listed once.
+fn pdb_candidates(pe: &Path, reference: &PdbReference) -> Vec<PathBuf> {
+    let recorded = reference.path.rsplit(['\\', '/']).next().filter(|n| !n.is_empty());
+    let mut out = Vec::new();
+    if let Some(dir) = pe.parent() {
+        out.extend(recorded.map(|n| dir.join(n)));
+        out.push(pe.with_extension("pdb"));
+    }
+    let named = PathBuf::from(&reference.path);
+    if named.is_absolute() {
+        out.push(named);
+    }
+    let mut seen = Vec::new();
+    out.retain(|p| {
+        let key = p.to_string_lossy().to_lowercase();
+        let new = !seen.contains(&key);
+        seen.push(key);
+        new
+    });
+    out
+}
+
+/// The first candidate PDB that matches the PE's CodeView record, and what was tried (`path:
+/// why not`). A candidate outside the agent's automation roots is not opened.
+fn find_pdb(
+    ctx: &Ctx<'_>,
+    input: &static_input::Input,
+    reference: &PdbReference,
+    limits: Limits,
+    max_file: u64,
+    image_base: Option<u64>,
+) -> (Option<(DwarfTypes, String)>, Vec<String>) {
+    let roots = ctx.session.ext.get::<crate::automation_roots::AutomationRoots>();
+    let mut tried = Vec::new();
+    for candidate in pdb_candidates(&input.path, reference) {
+        if !candidate.is_file() {
+            continue;
+        }
+        let shown = candidate.display().to_string();
+        if roots.as_ref().is_some_and(|r| !r.may_read(&candidate)) {
+            tried.push(format!("{shown}: outside the folders this agent may read"));
+            continue;
+        }
+        match matching_pdb(input, &shown, reference, limits, max_file, image_base) {
+            Ok(found) => return (Some(found), tried),
+            Err(e) => tried.push(format!("{shown}: {}", e.message)),
+        }
+    }
+    (None, tried)
 }
 
 /// Limitations every result carries, plus what the read hit.
-fn base_limits(t: &DwarfTypes, max_entries: usize, locals: bool, reference: Option<&PdbReference>) -> (Vec<Limitation>, bool) {
+fn base_limits(t: &DwarfTypes, max_entries: usize, locals: bool, reference: Option<&PdbReference>, pdb_search: &[String]) -> (Vec<Limitation>, bool) {
     let pdb = t.format == DebugFormat::Pdb;
     let mut lims = vec![if pdb {
         Limitation::new(
@@ -259,7 +339,20 @@ fn base_limits(t: &DwarfTypes, max_entries: usize, locals: bool, reference: Opti
     if let Some(r) = reference {
         lims.push(Limitation::new(
             "pdb_not_opened",
-            format!("This file names a PDB ({}, GUID {}, age {}); it was not opened. Pass the .pdb file's path to read its types.", r.path, r.guid, r.age),
+            if pdb_search.is_empty() {
+                format!(
+                    "This file names a PDB ({}, GUID {}, age {}); none was found beside the file or at that path. Pass the .pdb file's path in pdb to read its types.",
+                    r.path, r.guid, r.age
+                )
+            } else {
+                format!(
+                    "This file names a PDB ({}, GUID {}, age {}); the ones found were not used ({}). Pass the right .pdb file's path in pdb to read its types.",
+                    r.path,
+                    r.guid,
+                    r.age,
+                    pdb_search.join("; ")
+                )
+            },
         ));
     }
     if locals {
@@ -528,7 +621,7 @@ fn native_dwarf_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         },
     };
     let cp = CompanionParams { pdb: p.pdb.as_deref(), image_base: p.image_base.as_deref(), dwo: p.dwo.as_ref(), sup: p.sup.as_deref() };
-    let Loaded { input, types: t, reference, matched_pdb } = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries, want_locals, &cp)?;
+    let Loaded { input, types: t, reference, matched_pdb, pdb_search } = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries, want_locals, &cp)?;
     let needle = p.contains.as_deref().map(str::to_lowercase);
     let hit = |name: &Option<String>| needle.as_ref().is_none_or(|n| name.as_deref().is_some_and(|s| s.to_lowercase().contains(n.as_str())));
     let default_kinds = [Kind::Struct, Kind::Class, Kind::Union, Kind::Enum, Kind::Base, Kind::Typedef];
@@ -597,7 +690,7 @@ fn native_dwarf_types_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         })
         .collect();
     let cov = Coverage::page(rows.len() as u64, items.len() as u64, p.offset as u64);
-    let (mut lims, partial_read) = base_limits(&t, p.max_entries, want_locals, reference.as_ref());
+    let (mut lims, partial_read) = base_limits(&t, p.max_entries, want_locals, reference.as_ref(), &pdb_search);
     if t.has_debug_info() && items.is_empty() {
         lims.push(absence("no_match", "Nothing in the debug data matches the filter."));
     }
@@ -654,8 +747,8 @@ fn native_dwarf_type_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     let die_offset = p.die_offset.as_deref().map(parse_address).transpose()?;
     let address = p.address.as_deref().map(parse_address).transpose()?;
     let cp = CompanionParams { pdb: p.pdb.as_deref(), image_base: p.image_base.as_deref(), dwo: p.dwo.as_ref(), sup: p.sup.as_deref() };
-    let Loaded { input, types: t, reference, matched_pdb } = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries, false, &cp)?;
-    let (mut lims, partial_read) = base_limits(&t, p.max_entries, false, reference.as_ref());
+    let Loaded { input, types: t, reference, matched_pdb, pdb_search } = read_types(ctx, p.path.as_deref(), p.max_file_bytes, p.max_entries, false, &cp)?;
+    let (mut lims, partial_read) = base_limits(&t, p.max_entries, false, reference.as_ref(), &pdb_search);
     let mut cov_partial = partial_read;
 
     // What was asked for: the types to show (one entry offset each) and extra result fields.
@@ -869,6 +962,36 @@ mod tests {
         assert!(l["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "no_dwarf"));
         let e = engine_with("junk.bin", b"plain text here");
         assert!(!call_err(&e, "native_dwarf_types_list", json!({})).message.is_empty());
+    }
+
+    #[test]
+    fn a_pe_files_pdb_is_found_beside_it_only_when_it_matches_and_may_be_read() {
+        let place = |age: u32| {
+            let dir = crate::testing::temp_dir();
+            std::fs::write(dir.join("game.exe"), pe_with_codeview(CLASS_GUID, age)).unwrap();
+            std::fs::write(dir.join("game.pdb"), class_pdb()).unwrap();
+            dir
+        };
+        let not_opened = |l: &serde_json::Value| {
+            l["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "pdb_not_opened").map(|l| l["message"].as_str().unwrap().to_string())
+        };
+        let e = engine_with("other.bin", b"x");
+        let dir = place(CLASS_AGE);
+        let l = call(&e, "native_dwarf_types_list", json!({"path": dir.join("game.exe")}));
+        assert_eq!(l["result"]["format"], "pdb", "{l}");
+        assert!(l["result"]["pdb_matched"]["path"].as_str().unwrap().ends_with("game.pdb"));
+        assert!(not_opened(&l).is_none());
+        // A PDB from another build of it is left alone, and said so.
+        let stale = place(CLASS_AGE + 1);
+        let l = call(&e, "native_dwarf_types_list", json!({"path": stale.join("game.exe")}));
+        assert!(l["result"]["pdb_matched"].is_null());
+        assert!(not_opened(&l).unwrap().contains("does not belong"), "{l}");
+        // Under automation roots, a PDB the agent may not read is not opened.
+        let roots = crate::automation_roots::AutomationRoots::new(&[dir.join("game.exe")], std::slice::from_ref(&stale)).unwrap();
+        e.session().ext.insert(std::sync::Arc::new(roots));
+        let l = call(&e, "native_dwarf_types_list", json!({"path": dir.join("game.exe")}));
+        assert!(l["result"]["pdb_matched"].is_null());
+        assert!(not_opened(&l).unwrap().contains("outside the folders"), "{l}");
     }
 
     #[test]

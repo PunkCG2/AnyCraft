@@ -805,7 +805,7 @@ impl Server {
             },
             r => r,
         };
-        match attempt() {
+        let result = match attempt() {
             // A helper program that Craft Anything can install is missing: offer it, then try once more.
             Err(e) if e.code == ErrorCode::EngineMissing => match self.offer_install(&e, token, &opts)? {
                 Offer::Installed => attempt(),
@@ -813,7 +813,12 @@ impl Server {
                 Offer::Unavailable => Err(self.with_install_hint(e)),
             },
             r => r,
+        };
+        // What a tool extracted to the temp folder may be read next.
+        if let (Some(roots), Ok(output)) = (&self.opts.roots, &result) {
+            roots.note_outputs(&output.to_json()["result"]);
         }
+        result
     }
 
     /// The engine id a `engine_missing` error names, when Craft Anything can install it here.

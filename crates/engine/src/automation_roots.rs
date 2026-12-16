@@ -7,8 +7,10 @@
 //! judged by its nearest folder that does.
 
 use craft_anything_evidence::{ErrorCode, ToolError};
+use craft_anything_platform::sync::Mutex;
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, PoisonError};
 
 /// Keys whose string values are file paths on this computer, also when relative.
 const PATH_KEYS: &[&str] = &[
@@ -20,6 +22,7 @@ const PATH_KEYS: &[&str] = &[
     "capture_path",
     "core",
     "descriptor_set",
+    "dwo",
     "handle_file",
     "left",
     "pdb",
@@ -127,12 +130,17 @@ const READS_FROM: &[(&str, &str)] = &[("project_list", "projects_dir"), ("projec
 /// Tools whose `path` is where they write, not what they read.
 const WRITES_TO_PATH: &[&str] = &["core_evidence_export", "core_report_save", "core_report_write"];
 
-/// The read and write roots of one agent entry point. Write roots may be read too.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The read and write roots of one agent entry point. Write roots may be read too, and so may
+/// the folders this server's own tools made in the temp folder (an archive's extraction).
+#[derive(Debug, Clone)]
 pub struct AutomationRoots {
     read: Vec<PathBuf>,
     write: Vec<PathBuf>,
+    made: Arc<Mutex<Vec<PathBuf>>>,
 }
+
+/// The most temp folders one server remembers.
+const MAX_MADE: usize = 4096;
 
 /// One path in a call and whether the tool writes there.
 #[derive(Debug, PartialEq, Eq)]
@@ -158,7 +166,7 @@ impl AutomationRoots {
                 .map(|root| std::fs::canonicalize(root).map_err(|e| ToolError::invalid(format!("The {flag} {} can't be used: {e}", root.display()))))
                 .collect()
         };
-        Ok(AutomationRoots { read: canonical(read, "--automation-read-root")?, write: canonical(write, "--automation-write-root")? })
+        Ok(AutomationRoots { read: canonical(read, "--automation-read-root")?, write: canonical(write, "--automation-write-root")?, made: Arc::default() })
     }
 
     pub fn read_roots(&self) -> &[PathBuf] {
@@ -171,7 +179,27 @@ impl AutomationRoots {
 
     /// Whether `path` is inside a read or a write root.
     pub fn may_read(&self, path: &Path) -> bool {
-        resolve(path).is_some_and(|p| inside(&p, &self.read) || inside(&p, &self.write))
+        resolve(path)
+            .is_some_and(|p| inside(&p, &self.read) || inside(&p, &self.write) || inside(&p, &self.made.lock().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    /// Remember the temp folders a tool's `result` says it made (`craft-anything-*` folders
+    /// directly in the system temp folder, named under an output, folder or directory key), so
+    /// the agent may read what it just extracted. Only a tool's result is looked at, never the
+    /// params it echoes, and only folders that exist.
+    pub fn note_outputs(&self, result: &Value) {
+        let Ok(temp) = std::fs::canonicalize(std::env::temp_dir()) else { return };
+        let mut found = Vec::new();
+        outputs(None, result, &mut found);
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        for value in found {
+            let Some(path) = resolve(Path::new(&value)) else { continue };
+            let Some(Component::Normal(name)) = path.strip_prefix(&temp).ok().and_then(|rest| rest.components().next()) else { continue };
+            let dir = temp.join(name);
+            if name.to_string_lossy().starts_with("craft-anything-") && dir.is_dir() && !made.contains(&dir) && made.len() < MAX_MADE {
+                made.push(dir);
+            }
+        }
     }
 
     /// Whether `path` is inside a write root.
@@ -218,6 +246,26 @@ impl AutomationRoots {
             }
         }
         Ok(())
+    }
+}
+
+/// Absolute path strings under output-like keys of a tool's result.
+fn outputs(key: Option<&str>, value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                outputs(Some(k), v, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                outputs(key, item, out);
+            }
+        }
+        Value::String(s) if key.is_some_and(|k| ["output", "dir", "folder", "extract"].iter().any(|w| k.contains(w))) && looks_absolute(s) => {
+            out.push(s.clone());
+        }
+        _ => {}
     }
 }
 
@@ -412,6 +460,31 @@ mod tests {
         // The person's choice and a projects folder already inside a write root are kept.
         assert_eq!(r.with_defaults("rebuild_start", json!({"project": "p"}), &d.outside), json!({"project": "p"}));
         assert_eq!(r.with_defaults("rebuild_start", json!({}), &d.write), json!({}));
+    }
+
+    #[test]
+    fn what_a_tool_extracted_to_the_temp_folder_may_be_read_next() {
+        let d = dirs();
+        let r = roots(&d);
+        let made = std::env::temp_dir().join(format!("craft-anything-extract-roots-{}", std::process::id()));
+        let other = std::env::temp_dir().join(format!("someone-else-{}", std::process::id()));
+        for dir in [&made, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("AndroidManifest.xml"), b"x").unwrap();
+        }
+        let file = made.join("AndroidManifest.xml");
+        assert!(r.check_call("core_target_open", &json!({"path": file})).is_err(), "not before the tool made it");
+        // A path the tool only echoes (not an output) and a temp folder that isn't ours are ignored.
+        r.note_outputs(&json!({"path": made, "output_directory": other}));
+        assert!(r.check_call("core_target_open", &json!({"path": file})).is_err());
+        assert!(r.check_call("core_target_open", &json!({"path": other.join("AndroidManifest.xml")})).is_err());
+        r.note_outputs(&json!({"output_directory": made, "files_written": 1}));
+        assert!(r.check_call("core_target_open", &json!({"path": file})).is_ok());
+        // Reading it is all: it is no write root.
+        assert!(r.check_call("game_pak_extract", &json!({"output": made.join("more")})).is_err());
+        for dir in [&made, &other] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub mod assets;
 pub mod cdp;
 pub mod cutter;
 pub mod frida;
+pub mod frida_live;
 pub mod game;
 pub mod gdb;
 pub mod ghidra;

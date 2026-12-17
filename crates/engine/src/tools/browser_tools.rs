@@ -524,6 +524,71 @@ pub(crate) fn collect_network(
     dl: &Deadline,
     dropped: &mut u64,
 ) -> Value {
+    let mut run = RunNetwork::default();
+    let out = collect_network_with(client, events, want_body_outlines, content, secrets, dl, &mut run);
+    *dropped += run.dropped;
+    out
+}
+
+/// What a scripted run learned about its requests while it ran: the response bodies it kept
+/// before a later navigation let the browser drop them, and the step each request started in.
+#[derive(Default)]
+pub(crate) struct RunNetwork {
+    /// requestId → kept body (as [`web_common::kept_body`] makes it, or why it was unavailable).
+    bodies: std::collections::HashMap<String, Value>,
+    /// requestId → index of the step it was sent in.
+    step_of: std::collections::HashMap<String, usize>,
+    /// Requests past the record cap.
+    dropped: u64,
+}
+
+impl RunNetwork {
+    /// Keep the bodies of the requests that finished so far, while their page is still loaded:
+    /// the browser drops a page's response bodies when it navigates away.
+    fn keep_finished_bodies(&mut self, client: &mut CdpClient, events: &[(Option<usize>, cdp::CdpEvent)], secrets: &mut Secrets, dl: &Deadline) {
+        for (_, ev) in events {
+            if ev.method != "Network.loadingFinished" || self.bodies.len() >= RESPONSE_BODY_CAP || dl.expired() {
+                continue;
+            }
+            let Some(id) = ev.params.get("requestId").and_then(Value::as_str) else { continue };
+            if self.bodies.contains_key(id) {
+                continue;
+            }
+            let kept = match client.call("Network.getResponseBody", json!({"requestId": id}), None, dl) {
+                Ok(body) => web_common::kept_body(&response_bytes(&body), secrets),
+                Err(e) => json!({"state": "unavailable", "reason": e.message}),
+            };
+            self.bodies.insert(id.to_string(), kept);
+        }
+    }
+
+    /// Note the step each request was sent in.
+    fn note_steps(&mut self, events: &[(Option<usize>, cdp::CdpEvent)]) {
+        for (step, ev) in events {
+            if let (Some(step), "Network.requestWillBeSent") = (step, ev.method.as_str())
+                && let Some(id) = ev.params.get("requestId").and_then(Value::as_str)
+            {
+                self.step_of.entry(id.to_string()).or_insert(*step);
+            }
+        }
+    }
+}
+
+/// The bytes of a `Network.getResponseBody` answer.
+fn response_bytes(body: &Value) -> Vec<u8> {
+    let text = body.get("body").and_then(Value::as_str).unwrap_or_default();
+    if body.get("base64Encoded").and_then(Value::as_bool) == Some(true) { web_common::b64_decode(text).unwrap_or_default() } else { text.as_bytes().to_vec() }
+}
+
+fn collect_network_with(
+    client: &mut CdpClient,
+    events: &[cdp::CdpEvent],
+    want_body_outlines: bool,
+    content: NetworkContent,
+    secrets: &mut Secrets,
+    dl: &Deadline,
+    run: &mut RunNetwork,
+) -> Value {
     use std::collections::BTreeMap;
     let mut reqs: BTreeMap<String, Value> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -536,7 +601,7 @@ pub(crate) fn collect_network(
                 }
                 if !reqs.contains_key(&id) {
                     if reqs.len() >= NETWORK_RECORD_CAP {
-                        *dropped += 1;
+                        run.dropped += 1;
                         continue;
                     }
                     order.push(id.clone());
@@ -545,7 +610,11 @@ pub(crate) fn collect_network(
                 let url = secrets.text(&web_common::sanitize_url(r.and_then(|r| r.get("url")).and_then(Value::as_str).unwrap_or_default()));
                 let method = r.and_then(|r| r.get("method")).and_then(Value::as_str).unwrap_or_default().to_string();
                 let initiator = ev.params.get("initiator").and_then(|i| i.get("type")).and_then(Value::as_str).unwrap_or_default().to_string();
+                let step = run.step_of.get(&id).copied();
                 let entry = reqs.entry(id).or_insert(json!({"method": method, "url": url, "initiator": initiator, "type": ev.params.get("type")}));
+                if let Some(step) = step {
+                    entry["step_index"] = json!(step);
+                }
                 if content.header_values {
                     entry["request_headers"] = web_common::header_values(r.and_then(|r| r.get("headers")).unwrap_or(&Value::Null), secrets);
                 }
@@ -633,21 +702,17 @@ pub(crate) fn collect_network(
                 break;
             }
             tried += 1;
-            let kept = match client.call("Network.getResponseBody", json!({"requestId": id}), None, dl) {
-                Ok(body) => {
-                    let text = body.get("body").and_then(Value::as_str).unwrap_or_default();
-                    let raw = if body.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
-                        web_common::b64_decode(text).unwrap_or_default()
-                    } else {
-                        text.as_bytes().to_vec()
-                    };
-                    web_common::kept_body(&raw, secrets)
-                }
-                Err(e) => {
-                    unreadable += 1;
-                    json!({"state": "unavailable", "reason": e.message})
-                }
+            // A body kept during the run comes first: the browser may have dropped it since.
+            let kept = match run.bodies.get(&id) {
+                Some(kept) => kept.clone(),
+                None => match client.call("Network.getResponseBody", json!({"requestId": id}), None, dl) {
+                    Ok(body) => web_common::kept_body(&response_bytes(&body), secrets),
+                    Err(e) => json!({"state": "unavailable", "reason": e.message}),
+                },
             };
+            if kept.get("state").and_then(Value::as_str) == Some("unavailable") {
+                unreadable += 1;
+            }
             if let Some(entry) = reqs.get_mut(&id) {
                 entry["response_body"] = kept;
             }
@@ -2355,6 +2420,8 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     };
     keep(&mut client, None, &mut events);
 
+    let mut run_network = RunNetwork::default();
+    let keep_bodies_early = p.capture_network && p.keep_bodies.response_body;
     let mut steps: Vec<Value> = Vec::new();
     let mut aborted: Option<String> = None;
     for (i, WalkthroughStep { step_id, action }) in p.actions.iter().enumerate() {
@@ -2389,6 +2456,9 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
         }
         steps.push(step);
         keep(&mut client, Some(i), &mut events);
+        if keep_bodies_early {
+            run_network.keep_finished_bodies(&mut client, &events, &mut secrets, &step_dl);
+        }
         if outcome.is_err() {
             aborted = Some(format!("step {} failed", i + 1));
             break;
@@ -2403,8 +2473,8 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     web_common::redact_dialogs(&mut dialogs, &mut secrets);
     // Network capture over the whole run.
     let network = if p.capture_network {
-        let mut dropped = 0u64;
-        collect_network(&mut client, &all, false, p.keep_bodies, &mut secrets, &dl, &mut dropped)
+        run_network.note_steps(&events);
+        collect_network_with(&mut client, &all, false, p.keep_bodies, &mut secrets, &dl, &mut run_network)
     } else {
         Value::Null
     };
@@ -2432,8 +2502,10 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     cleanup(&mut client, &dl);
 
     let ok_steps = steps.iter().filter(|s| s["status"] == "ok").count();
+    // The page the run ended on names it better than the blank page a new browser starts on.
+    let end_url = steps.iter().rev().find_map(|s| s["url"].as_str()).unwrap_or(&start_url).to_string();
     let summary = format!(
-        "Ran {} of {} scripted step(s) on {start_url}{}.{}",
+        "Ran {} of {} scripted step(s), ending on {end_url}{}.{}",
         ok_steps,
         p.actions.len(),
         aborted.as_ref().map(|a| format!(" ({a})")).unwrap_or_default(),

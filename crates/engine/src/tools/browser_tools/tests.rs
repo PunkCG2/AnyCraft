@@ -168,6 +168,8 @@ fn ws_write(stream: &mut TcpStream, text: &str) {
 fn serve_ws(stream: &mut TcpStream, dialog_answered: Arc<AtomicBool>, dialog: bool) {
     let bundle = craft_anything_testkit::electron::WEBPACK_BUNDLE;
     let mut dialog_sent = false;
+    // Like a browser, the page's response bodies are gone once it navigates away.
+    let mut navigated = false;
     while let Some(msg) = ws_read(stream) {
         let req: Value = match serde_json::from_str(&msg) {
             Ok(v) => v,
@@ -177,6 +179,11 @@ fn serve_ws(stream: &mut TcpStream, dialog_answered: Arc<AtomicBool>, dialog: bo
         let method = req.get("method").and_then(Value::as_str).unwrap_or("").to_string();
         if method == "Page.handleJavaScriptDialog" {
             dialog_answered.store(true, Ordering::Relaxed);
+        }
+        if method == "Network.getResponseBody" && navigated && req.pointer("/params/requestId").and_then(Value::as_str) == Some("R1") {
+            let error = json!({"code": -32000, "message": "No resource with given identifier found"});
+            ws_write(stream, &json!({"id": id, "error": error}).to_string());
+            continue;
         }
         // Reply to the command.
         let result = match method.as_str() {
@@ -227,6 +234,7 @@ fn serve_ws(stream: &mut TcpStream, dialog_answered: Arc<AtomicBool>, dialog: bo
         }
         // A navigation brings one event of every family the walkthrough can record, and a request.
         if method == "Page.navigate" {
+            navigated = true;
             for ev in [
                 json!({"method": "Runtime.consoleAPICalled", "params": {"type": "log", "args": [{"type": "string", "value": format!("hello {SECRET}")}]}}),
                 json!({"method": "Runtime.exceptionThrown", "params": {"exceptionDetails": {"text": "Uncaught", "exception": {"description": "TypeError: x is undefined"}}}}),
@@ -262,6 +270,7 @@ fn serve_ws(stream: &mut TcpStream, dialog_answered: Arc<AtomicBool>, dialog: bo
                 "requestId": "R1",
                 "response": {"status": 200, "mimeType": "application/json", "headers": {"Set-Cookie": "sid=SUPERSECRET", "Content-Type": "application/json"}}
             }}).to_string());
+            ws_write(stream, &json!({"method": "Network.loadingFinished", "params": {"requestId": "R1"}}).to_string());
         }
     }
 }
@@ -481,6 +490,23 @@ fn walkthrough_keeps_requested_network_content_redacted() {
 
     let err = run(json!({"capture_network": false, "keep_bodies": {"response_body": true}})).unwrap_err();
     assert!(err.message.contains("capture_network"), "{}", err.message);
+}
+
+/// A body is kept while its page is loaded: a later step that navigates lets the browser drop it.
+/// Each request names the step it was sent in.
+#[test]
+fn walkthrough_keeps_a_body_from_before_a_later_navigation() {
+    let (url, _) = fake_cdp();
+    let e = Engine::new(crate::testing::session());
+    let p = json!({"cdp_endpoint": url, "keep_bodies": {"response_body": true},
+        "actions": [{"kind": "wait", "ms": 1}, {"kind": "goto", "url": "https://app.test/next", "wait_ms": 20}]});
+    let v = e.call("web_walkthrough_record", p, CallOptions::new(Caller::Mcp).with_consent(crate::Consent::Granted)).map(|o| o.to_json()).unwrap();
+    let reqs = v["result"]["network"]["requests"].as_array().unwrap();
+    let first = reqs.iter().find(|r| r["url"].as_str().unwrap().contains("/api/items")).unwrap();
+    assert_eq!(first["response_body"]["state"], "captured", "{first}");
+    let after = reqs.iter().find(|r| r["url"].as_str().unwrap().contains("/after-goto")).unwrap();
+    assert_eq!(after["step_index"], 1, "{after}");
+    assert!(first.get("step_index").is_none(), "sent before the first step: {first}");
 }
 
 #[test]
@@ -1092,12 +1118,17 @@ fn coverage_records_the_scripts_it_shows() {
         .map(|o| o.to_json())
         .unwrap()
     };
-    for (offset, limit, shown) in [(0, 0, 1), (0, 1, 1), (1, 1, 1), (2, 5, 1), (0, 500, 3)] {
+    // Three scripts ran code; main.js was parsed but ran nothing in the window, and still counts.
+    for (offset, limit, shown) in [(0, 0, 1), (0, 1, 1), (1, 1, 1), (2, 5, 2), (0, 500, 4)] {
         let v = run(offset, limit);
-        assert_eq!(v["result"]["scripts_total"], 3, "{v}");
+        assert_eq!(v["result"]["scripts_total"], 4, "{v}");
+        assert_eq!(v["result"]["scripts_with_execution"], 3, "{v}");
         assert_eq!(v["result"]["scripts"].as_array().map(Vec::len), Some(shown), "{offset}/{limit}");
         assert_eq!(v["coverage"]["examined"], shown, "{offset}/{limit}");
     }
+    let v = run(0, 500);
+    let idle = v["result"]["scripts"].as_array().unwrap().iter().find(|s| s["url"].as_str().unwrap().ends_with("main.js")).cloned();
+    assert_eq!(idle.map(|s| s["functions_executed"].clone()), Some(json!(0)), "{v}");
 }
 
 /// A loopback server that answers every GET with `body` and records the request paths.

@@ -224,6 +224,13 @@ fn run_coverage(
         }
         scripts.push(json!({"url": url, "functions": functions, "functions_executed": functions_run, "ranges": ranges, "is_block_coverage": block_coverage}));
     }
+    // V8 reports only scripts that ran code since coverage started; the page's other scripts ran
+    // nothing in the window, and are listed so, not left out of the total.
+    let listed: std::collections::BTreeSet<String> = scripts.iter().filter_map(|s| s["url"].as_str().map(str::to_string)).collect();
+    let idle: std::collections::BTreeSet<&String> = urls.values().filter(|u| !listed.contains(*u)).collect();
+    for url in idle {
+        scripts.push(json!({"url": url, "functions": 0, "functions_executed": 0, "ranges": 0, "is_block_coverage": false}));
+    }
     scripts.sort_by(|a, b| a["url"].as_str().unwrap_or("").cmp(b["url"].as_str().unwrap_or("")));
     let total = scripts.len();
     let page: Vec<Value> = scripts.into_iter().skip(offset).take(limit).collect();

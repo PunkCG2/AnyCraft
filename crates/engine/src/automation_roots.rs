@@ -111,9 +111,20 @@ const NOT_LOCAL_KEYS: &[&str] = &[
     "image",
 ];
 
-/// A key that is free text in one tool only (elsewhere it may hold a path).
-const NOT_LOCAL_FOR: &[(&str, &str)] =
-    &[("app_feature_follow", "value"), ("js_function_explain", "value"), ("lab_task_check", "path"), ("lab_task_check", "checks")];
+/// A key that is free text in one tool only (elsewhere it may hold a path). A debugger's
+/// `command` is a command line (`print 1/0`, `x/4xb main`, `/ http`), not a program: the
+/// read-only Rizin tools check it against their own allow-list, and the live debugger sessions
+/// ask for consent because their commands can do anything.
+const NOT_LOCAL_FOR: &[(&str, &str)] = &[
+    ("app_feature_follow", "value"),
+    ("js_function_explain", "value"),
+    ("lab_task_check", "path"),
+    ("lab_task_check", "checks"),
+    ("native_cutter_command_run", "command"),
+    ("native_gdb_command_run", "command"),
+    ("native_rizin_command_run", "command"),
+    ("native_rizin_session_command_run", "command"),
+];
 
 /// Whether `key` of `tool` is sorted into one of the lists above: a path, a program, a write
 /// destination, or never a path. A test keeps every tool's path-like params sorted.
@@ -449,6 +460,19 @@ mod tests {
         assert!(r.check_call("core_evidence_browse", &json!({"matching": {"path": outside}})).is_ok());
         assert!(r.check_call("project_list", &json!({"projects_dir": d.read})).is_ok());
         assert!(r.check_call("rebuild_start", &json!({"projects_dir": d.read})).is_err());
+    }
+
+    #[test]
+    fn a_debugger_command_line_is_not_a_program_path() {
+        let d = dirs();
+        let r = roots(&d);
+        for cmd in ["print 1/0", "x/4xb main", "/ http"] {
+            assert!(r.check_call("native_gdb_command_run", &json!({"session_id": "s", "command": cmd})).is_ok(), "{cmd}");
+            assert!(r.check_call("native_rizin_command_run", &json!({"command": cmd, "path": d.read.join("app.bin")})).is_ok(), "{cmd}");
+        }
+        // The file such a tool opens is still checked, and so is a program path elsewhere.
+        assert!(r.check_call("native_rizin_command_run", &json!({"command": "iI", "path": d.outside.join("secret.txt")})).is_err());
+        assert!(r.check_call("runtime_walkthrough_record", &json!({"command": d.outside.join("x.exe")})).is_err());
     }
 
     #[test]

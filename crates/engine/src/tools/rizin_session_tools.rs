@@ -35,7 +35,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_rizin_session_command_run",
             "Rizin debug command",
-            "Run one Rizin command line in a debug session (for example `dr` registers, `db main` breakpoint, `dc` continue, `ds` step, `dbt` backtrace, `dm` memory maps, `pd 10 @ rip`, `px 64 @ rsp`; chain with `;`) and return its output and any `ERROR:` lines, waiting up to timeout_seconds. A command still running at the deadline (a `dc` that never stops) keeps running and the next command waits for it. Visual mode isn't available. Commands can run the program and change its memory, so this asks for consent.",
+            "Run one Rizin command line in a debug session (for example `dr` registers, `db @ main` breakpoint, `dc` continue (on Windows the first stops can be the loader's), `ds` step, `dbt` backtrace, `dm` memory maps, `pd 10 @ rip`, `px 64 @ rsp`; chain with `;`) and return its output and any `ERROR:` lines, waiting up to timeout_seconds. A command still running at the deadline (a `dc` that never stops) keeps running and the next command waits for it. Visual mode isn't available. Commands can run the program and change its memory, so this asks for consent.",
             "Type a command into the debugger.",
             Toolset::Runtime,
             runs,
@@ -57,7 +57,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_rizin_session_end",
             "Close a Rizin debug session",
-            "End a Rizin debug session: ask Rizin to quit (which ends a program it started; an attached process is detached), then stop it and anything it started.",
+            "End a Rizin debug session: ask Rizin to quit (which ends a program it started; an attached process is detached and left running), then stop it and anything it started. A command still running stops Rizin without detaching; attached_process says what happened to an attached process.",
             "Close a debugger session.",
             Toolset::Runtime,
             Effects::MUTATES_SESSION | Effects::LAUNCHES_PROCESS,
@@ -296,8 +296,15 @@ fn native_rizin_session_end(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let p: SessionIdParams = parse_params(params)?;
     let st = store(ctx);
     let s = st.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&p.session_id).ok_or_else(unknown_session)?;
+    let attached = matches!(s.target, Target::Process { .. });
     let graceful = s.close();
-    Ok(ToolOutput::Value(json!({"session_id": p.session_id, "closed": true, "graceful_exit": graceful})))
+    let mut v = json!({"session_id": p.session_id, "closed": true, "graceful_exit": graceful});
+    if attached {
+        // Rizin was stopped without detaching (a command was still running): on Windows that
+        // ends the process, elsewhere it may be left stopped.
+        v["attached_process"] = json!(if graceful { "detached, left running" } else { "not detached; it may have ended or be left stopped" });
+    }
+    Ok(ToolOutput::Value(v))
 }
 
 #[cfg(test)]

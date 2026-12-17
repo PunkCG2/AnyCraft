@@ -236,7 +236,14 @@ impl RizinSession {
     fn drain(&mut self, c: &mut Collected, until: Option<&str>) -> bool {
         let mut p = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some(line) = p.lines.pop_front() {
-            if until.is_some_and(|m| line.trim() == m) {
+            let line = shown_line(&line);
+            if let Some(m) = until
+                && let Some(before) = line.trim_end().strip_suffix(m)
+            {
+                // Output without a final line break runs into the marker.
+                if !before.trim().is_empty() {
+                    c.push(before);
+                }
                 return true;
             }
             c.push(&line);
@@ -281,12 +288,18 @@ impl RizinSession {
         })
     }
 
-    /// Ask Rizin to quit (killing a program it started), then stop it and anything left. True
-    /// when it exited on its own.
+    /// Ask Rizin to quit (killing a program it started, after detaching from a process it
+    /// attached to), then stop it and anything left. True when it exited on its own.
     pub fn close(mut self) -> bool {
+        // Without the detach, quitting ends an attached process too (Windows ends a debugged
+        // process when its debugger exits).
+        let quit: &[u8] = match self.target {
+            Target::Process { .. } => b"dp-\nq!!\n",
+            Target::Program { .. } => b"q!!\n",
+        };
         let graceful = !self.proc.is_finished() && self.busy.is_none() && {
             if let Some(stdin) = self.stdin.as_mut() {
-                let _ = stdin.write_all(b"q!!\n").and_then(|_| stdin.flush());
+                let _ = stdin.write_all(quit).and_then(|_| stdin.flush());
             }
             self.stdin = None;
             self.proc.wait_timeout(Duration::from_secs(3)).is_some()
@@ -294,6 +307,30 @@ impl RizinSession {
         self.proc.kill_and_wait(Duration::from_secs(3));
         graceful
     }
+}
+
+/// What a terminal would show of `line`: the text after the last carriage return (progress
+/// lines redraw themselves with `\r`), without colour or cursor escape sequences.
+fn shown_line(line: &str) -> String {
+    let line = line.trim_end_matches('\r');
+    let line = line.rsplit('\r').next().unwrap_or(line);
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            out.push(ch);
+            continue;
+        }
+        // CSI: ESC [ parameters, then one final byte in @..~.
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -315,6 +352,13 @@ mod tests {
         assert!(check_command("dc\nq").is_err());
         assert!(check_command("").is_err());
         assert!(check_command("V").is_err() && check_command("Vpp").is_err() && check_command("v").is_err());
+    }
+
+    #[test]
+    fn a_marker_after_a_progress_line_still_ends_the_command() {
+        assert_eq!(shown_line("\u{1b}[2K\r__m__"), "__m__");
+        assert_eq!(shown_line("50%\r100%\r"), "100%");
+        assert_eq!(shown_line("\u{1b}[38;5;37mUsage:\u{1b}[0m dp"), "Usage: dp");
     }
 
     #[test]

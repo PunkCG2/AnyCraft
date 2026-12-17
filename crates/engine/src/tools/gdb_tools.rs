@@ -248,12 +248,19 @@ fn native_gdb_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
             "events": c.events,
             "status": status,
         }))
-        .summary(format!(
-            "gdb `{cmd}`: {} line(s) of output, program {}{}.",
-            c.console.lines().count(),
-            status.get("state").and_then(Value::as_str).unwrap_or("unknown"),
-            if timed_out { " (still waiting)" } else { "" }
-        ))
+        .summary(match &c.error {
+            Some(err) => format!(
+                "gdb `{cmd}` failed: {}. Program {}.",
+                err.trim().trim_end_matches('.'),
+                status.get("state").and_then(Value::as_str).unwrap_or("unknown")
+            ),
+            None => format!(
+                "gdb `{cmd}`: {} line(s) of output, program {}{}.",
+                c.console.lines().count(),
+                status.get("state").and_then(Value::as_str).unwrap_or("unknown"),
+                if timed_out { " (still waiting)" } else { "" }
+            ),
+        })
         .confidence(Confidence::Observed)
         .authority(Authority::OurRun)
         .limitations(lims)

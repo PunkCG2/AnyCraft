@@ -411,7 +411,7 @@ pub fn pick_target<'a>(targets: &'a [Value], target_id: Option<&str>, want_kind:
     if let Some(id) = target_id {
         return targets.iter().find(|t| t.get("id").and_then(Value::as_str) == Some(id)).ok_or_else(|| {
             ToolError::new(ErrorCode::NotFound, format!("no CDP target with id {id:?}"))
-                .with_remediation("Call web_pages_list to see the available target ids.")
+                .with_remediation("List the target ids with web_pages_list (a browser) or js_electron_pages_list (an Electron app).")
         });
     }
     let chosen = match want_kind {

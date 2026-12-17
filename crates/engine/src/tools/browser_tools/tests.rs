@@ -756,6 +756,18 @@ fn no_endpoint_no_launch_is_provider_unavailable() {
 }
 
 #[test]
+fn attach_only_tools_ask_for_the_endpoint_not_an_install() {
+    // They attach to a program the person started: there is nothing to install, and an
+    // engine_missing would send an agent off to install a browser.
+    let e = Engine::new(crate::testing::session());
+    for id in ["js_electron_pages_list", "js_electron_page_show", "js_runtimes_list", "js_runtime_watch"] {
+        let err = call(&e, id, json!({})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadInput, "{id}");
+        assert!(err.remediation.unwrap().contains("cdp_endpoint"), "{id} remediation");
+    }
+}
+
+#[test]
 fn bad_endpoints_are_rejected() {
     let e = Engine::new(crate::testing::session());
     for bad in ["http://localhost:9222", "https://127.0.0.1:9222", "http://10.0.0.1:9222", "http://127.0.0.1"] {

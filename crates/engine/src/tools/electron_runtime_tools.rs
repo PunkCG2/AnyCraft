@@ -80,14 +80,29 @@ fn d_timeout() -> u64 {
 }
 
 fn attach(ctx: &Ctx<'_>, endpoint: &Option<String>, dl: &Deadline) -> Result<Browser, ToolError> {
-    let ep = endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| web_common::engine_missing("no CDP endpoint was given"))?;
+    let ep = endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+        no_endpoint(
+            "Start the Electron app with --remote-debugging-port=<port> and pass cdp_endpoint http://127.0.0.1:<port>, or let js_electron_walkthrough_record start it.",
+        )
+    })?;
     Browser::resolve(ctx, Some(ep), &web_common::LaunchOptions { allow_launch: false, ..web_common::LaunchOptions::default() }, dl)
 }
 
-/// Resolve a loopback endpoint from an optional field, or a clear EngineMissing.
+/// Resolve a loopback endpoint from an optional field, or say how to start the program with one.
 fn require_endpoint(endpoint: &Option<String>) -> Result<cdp::Endpoint, ToolError> {
-    let ep = endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| web_common::engine_missing("no CDP endpoint was given"))?;
+    let ep = endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| no_endpoint("Start Node or the Electron app with --inspect=<port> and pass cdp_endpoint http://127.0.0.1:<port>."))?;
     cdp::parse_endpoint(ep)
+}
+
+/// These tools attach to a program the person started; there is nothing to install or launch,
+/// so a missing endpoint is a missing parameter (an engine_missing would send agents to install
+/// a browser).
+fn no_endpoint(how: &str) -> ToolError {
+    ToolError::invalid("cdp_endpoint is required: this tool attaches to a running app and starts nothing").with_remediation(how)
 }
 
 fn deadline(ctx: &Ctx<'_>, timeout_secs: u64) -> Result<Deadline, ToolError> {
@@ -501,13 +516,13 @@ fn js_runtime_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let targets = cdp::json_list(&endpoint, &dl)?;
     let target = web_common::pick_target(&targets, p.target_id.as_deref(), None)?;
     if target.get("attached").and_then(Value::as_bool) == Some(true) {
-        return Err(ToolError::new(craft_anything_evidence::ErrorCode::EngineMissing, "another debugger is already attached to this target")
+        return Err(ToolError::new(craft_anything_evidence::ErrorCode::FeatureMissing, "another debugger is already attached to this target")
             .with_remediation("Detach the other client, or pick a target with attached:false."));
     }
     let ws_url = target
         .get("webSocketDebuggerUrl")
         .and_then(Value::as_str)
-        .ok_or_else(|| ToolError::new(craft_anything_evidence::ErrorCode::EngineMissing, "the target has no inspector WebSocket URL"))?;
+        .ok_or_else(|| ToolError::new(craft_anything_evidence::ErrorCode::NotSupported, "the target has no inspector WebSocket URL"))?;
     let wt = cdp::ws_target(ws_url, &endpoint)?;
     let conn = WsConn::connect(&wt, INSPECTOR_MAX_MESSAGE, &dl)?;
     let mut client = CdpClient::new(conn);
@@ -550,7 +565,7 @@ fn js_runtime_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     unresolved.sort_by(|a, b| a["reported_url"].as_str().unwrap_or("").cmp(b["reported_url"].as_str().unwrap_or("")));
     let kind = kind_str(p.runtime_kind).to_string();
     let summary = format!(
-        "Observed a {kind} runtime at {}: {} script(s), {} context(s), {parse_failures} parse failure(s).",
+        "Observed a JavaScript runtime ({kind}, as declared) at {}: {} script(s), {} context(s), {parse_failures} parse failure(s).",
         endpoint.origin,
         scripts.len(),
         contexts.len()

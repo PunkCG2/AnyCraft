@@ -2586,10 +2586,7 @@ fn run_action(client: &mut CdpClient, action: &WalkthroughAction, secrets: &mut 
         }
         WalkthroughAction::Fill { at, value } => {
             let node = at.node(client, dl)?;
-            client.call("DOM.focus", json!({"nodeId": node}), None, dl)?;
-            // Clear then insert the text.
-            let _ = client.call("Input.dispatchKeyEvent", json!({"type": "keyDown", "modifiers": 0, "key": "a", "commands": ["selectAll"]}), None, dl);
-            client.call("Input.insertText", json!({"text": value}), None, dl).map(|_| ())
+            fill_node(client, node, value, dl)
         }
         WalkthroughAction::Press { at, key } => {
             let node = at.node(client, dl)?;
@@ -2633,6 +2630,13 @@ pub(crate) fn query_node(client: &mut CdpClient, selector: &str, dl: &Deadline) 
         .filter(|n| *n != 0)
         .ok_or_else(|| ToolError::new(craft_anything_evidence::ErrorCode::NotFound, format!("no element matches {selector:?}")))?;
     Ok(node)
+}
+
+/// Focus `node`, select what it holds and type `value` over it, as a person would.
+pub(crate) fn fill_node(client: &mut CdpClient, node: u64, value: &str, dl: &Deadline) -> Result<(), ToolError> {
+    client.call("DOM.focus", json!({"nodeId": node}), None, dl)?;
+    let _ = client.call("Input.dispatchKeyEvent", json!({"type": "keyDown", "modifiers": 0, "key": "a", "commands": ["selectAll"]}), None, dl);
+    client.call("Input.insertText", json!({"text": value}), None, dl).map(|_| ())
 }
 
 pub(crate) fn element_center(client: &mut CdpClient, selector: &str, dl: &Deadline) -> Result<(f64, f64), ToolError> {

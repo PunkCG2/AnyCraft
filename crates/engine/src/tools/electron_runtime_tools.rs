@@ -42,8 +42,8 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "js_electron_walkthrough_record",
             "Run a scripted Electron session",
-            "Launch an Electron app's own executable with a private profile and a loopback debugging port, run a short script (wait / reload / navigate / click) against its first renderer, capture network request outlines, then terminate the owned process. Executes the app and accesses the network, so it needs your approval.",
-            "Start an Electron app, click through a few steps and record what it does, with your permission.",
+            "Launch an Electron app's own executable with a private profile and a loopback debugging port, run a short script (wait / reload / navigate / click / fill) against its first renderer, capture network request outlines, then terminate the owned process. Executes the app and accesses the network, so it needs your approval.",
+            "Start an Electron app, click and type through a few steps and record what it does, with your permission.",
             Toolset::Javascript,
             Effects::EVIDENCE.union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::ACCESSES_NETWORK).union(Effects::LAUNCHES_PROCESS),
             Requires::Nothing,
@@ -258,10 +258,22 @@ fn js_electron_page_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum ElectronAction {
-    Wait { ms: u64 },
+    Wait {
+        ms: u64,
+    },
     Reload,
-    Navigate { url: String },
-    Click { selector: String },
+    Navigate {
+        url: String,
+    },
+    Click {
+        selector: String,
+    },
+    /// Type `value` into the element `selector` finds, replacing what it held. List a secret
+    /// value in `hidden_values` too, so it is redacted wherever the app sends it.
+    Fill {
+        selector: String,
+        value: String,
+    },
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -276,6 +288,7 @@ pub struct ElectronWalkthroughParams {
     pub actions: Vec<ElectronAction>,
     #[serde(default = "yes")]
     pub capture_network: bool,
+    /// Values to redact wherever they appear, such as a password a fill step types.
     #[serde(default)]
     pub hidden_values: Vec<String>,
     #[serde(default = "d_action_ms")]
@@ -392,6 +405,7 @@ fn electron_action_name(a: &ElectronAction) -> &'static str {
         ElectronAction::Reload => "reload",
         ElectronAction::Navigate { .. } => "navigate",
         ElectronAction::Click { .. } => "click",
+        ElectronAction::Fill { .. } => "fill",
     }
 }
 
@@ -412,6 +426,10 @@ fn run_electron_action(client: &mut CdpClient, action: &ElectronAction, dl: &Dea
         ElectronAction::Click { selector } => {
             let (x, y) = browser_tools::element_center(client, selector, dl)?;
             browser_tools::click_at(client, x, y, dl)
+        }
+        ElectronAction::Fill { selector, value } => {
+            let node = browser_tools::query_node(client, selector, dl)?;
+            browser_tools::fill_node(client, node, value, dl)
         }
     }
 }

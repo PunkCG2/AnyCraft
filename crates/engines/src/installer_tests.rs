@@ -694,16 +694,23 @@ fn the_catalog_has_sizes_for_every_engine_and_profile() {
     let all = c.profiles.iter().find(|p| p.id == "all").unwrap();
     assert!(all.download_bytes >= c.profiles.iter().filter(|p| p.id != "all").map(|p| p.download_bytes).max().unwrap_or(0));
 
-    // A program in the store without this recipe's marker is not this install (unblob.exe ships
-    // with the package while its extractors do not).
+    // A program put in the store without the installer (no marker) is there: it is not offered
+    // for download again, and it is not counted as one Craft Anything installed.
     let apktool = crate::engine("apktool").unwrap();
     std::fs::create_dir_all(store.path().join(apktool.store_folder())).unwrap();
     std::fs::write(store.path().join("apktool").join("apktool.jar"), b"PK").unwrap();
     let c = catalog(store.path());
+    assert!(c.engines.iter().any(|e| e.id == "apktool" && e.installed && !e.managed));
+    let android = c.profiles.iter().find(|p| p.id == "android").unwrap();
+    assert!(android.to_download_bytes < android.download_bytes, "an engine already there is not downloaded again");
+
+    // A marker for another release is an older install of ours: offered again.
+    std::fs::write(store.path().join("apktool").join(MARKER), "apktool 0.0.1 old").unwrap();
+    let c = catalog(store.path());
     assert!(c.engines.iter().any(|e| e.id == "apktool" && !e.installed));
 
-    // With the marker and its files it is counted as installed and drops out of what is left to
-    // download.
+    // With this recipe's marker and its files it is counted as installed and drops out of what is
+    // left to download.
     let recipe = Env::production().recipe("apktool").unwrap();
     let plan = Plan::new(apktool, recipe).unwrap();
     std::fs::write(store.path().join("apktool").join(MARKER), plan.pin_id(recipe)).unwrap();
@@ -719,7 +726,7 @@ fn the_catalog_has_sizes_for_every_engine_and_profile() {
         std::fs::write(path, b"x").unwrap();
     }
     let c = catalog(store.path());
-    assert!(c.engines.iter().any(|e| e.id == "apktool" && e.installed));
+    assert!(c.engines.iter().any(|e| e.id == "apktool" && e.installed && e.managed));
     let android = c.profiles.iter().find(|p| p.id == "android").unwrap();
     assert!(android.to_download_bytes < android.download_bytes);
 }

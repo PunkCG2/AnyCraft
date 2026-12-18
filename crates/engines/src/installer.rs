@@ -242,8 +242,12 @@ pub struct EngineInfo {
     pub needed_for: String,
     /// Craft Anything can install it here.
     pub installable: bool,
-    /// Already in the engine store.
+    /// Already in the engine store: installed here, or put there another way (see `managed`).
     pub installed: bool,
+    /// Craft Anything installed this release here (its marker matches). False for a copy found in
+    /// the store without a marker, such as a portable copy that came with its engines: it is
+    /// used and not downloaded again, but where its files came from wasn't checked.
+    pub managed: bool,
     pub version: Option<String>,
     pub licence: Option<String>,
     /// About how much is downloaded, and how much disk the installed engine takes.
@@ -408,28 +412,45 @@ pub fn catalog(store: &Path) -> Catalog {
     catalog_in(&Env::production(), store)
 }
 
-/// Whether the store holds this recipe's install. For a recipe installed here, the marker must
-/// match too: a program found in the folder is not enough, because some engines ship part of
-/// themselves with the package (unblob.exe comes in the zip; its extractors do not).
-fn installed_in_store(engine: &'static ExternalEngine, recipe: &Recipe, store: &Path) -> bool {
+/// How the store holds an engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InStore {
+    Absent,
+    /// Its program is there and its folder has no marker: put there without the installer (a
+    /// portable copy that came with its engines, a folder copied by hand). It is used as it is.
+    Unmarked,
+    /// This recipe's install: the marker matches and its files are there.
+    Installed,
+}
+
+/// Whether the store holds this recipe's install. A folder with a marker must match it: a marker
+/// for another release is an older install of ours, offered again, and one whose files are gone
+/// is not this install any more (unblob.exe comes in the zip; its extractors do not).
+fn in_store_as(engine: &'static ExternalEngine, recipe: &Recipe, store: &Path) -> InStore {
     if crate::in_store(engine.id, store).is_none() {
-        return false;
+        return InStore::Absent;
     }
     if recipe.kind == Kind::Guided {
-        return true;
+        return InStore::Installed;
     }
-    Plan::new(engine, recipe).is_ok_and(|plan| plan.is_current(recipe, &store.join(engine.store_folder()), &plan.pin_id(recipe)))
+    let folder = store.join(engine.store_folder());
+    if !folder.join(MARKER).exists() {
+        return InStore::Unmarked;
+    }
+    if Plan::new(engine, recipe).is_ok_and(|plan| plan.is_current(recipe, &folder, &plan.pin_id(recipe))) { InStore::Installed } else { InStore::Absent }
 }
 
 fn catalog_in(env: &Env, store: &Path) -> Catalog {
     let info = |engine: &'static ExternalEngine| {
         let recipe = env.recipe(engine.id);
+        let held = recipe.map_or(InStore::Absent, |r| in_store_as(engine, r, store));
         EngineInfo {
             id: engine.id.to_string(),
             name: engine.name.to_string(),
             needed_for: engine.needed_for.to_string(),
             installable: recipe.is_some(),
-            installed: recipe.is_some_and(|r| installed_in_store(engine, r, store)),
+            installed: held != InStore::Absent,
+            managed: held == InStore::Installed,
             version: recipe.map(|r| r.version.to_string()),
             licence: recipe.map(|r| r.licence.to_string()),
             download_bytes: recipe.map_or(0, |r| r.download_bytes(env.os, env.arch)),

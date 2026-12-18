@@ -2189,6 +2189,8 @@ fn clean_room_asks_for_deep_mode_instead_of_opening_a_file() {
     h.run_steps(3);
     assert_eq!(h.state().state.modal, None);
     assert!(!h.state().settings.deep_mode);
+    // Turned down: the file is not opened when Deep mode comes on later.
+    assert!(h.state().open_after_deep.is_none());
     // The Game files screen asks the same before anything is picked.
     h.state_mut().state.screen = Screen::GameFiles;
     h.run_steps(3);
@@ -2199,6 +2201,30 @@ fn clean_room_asks_for_deep_mode_instead_of_opening_a_file() {
     h.state_mut().state.modal = None;
     h.run_steps(2);
     h.get_by_label("Pick a game's folder");
+}
+
+#[test]
+fn turning_on_deep_mode_opens_the_file_clean_room_refused() {
+    use craft_anything_ui_egui::state::Modal;
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("tool.exe");
+    std::fs::write(&file, b"MZ not much of a program").unwrap();
+    let mut h = harness(|| demo::app(demo::engine(Mode::Beginner, true)));
+    h.run_steps(2);
+    h.state_mut().open_path(file.clone());
+    assert!(wait(&mut h, |a| a.state.modal == Some(Modal::DeepMode)));
+    h.run_steps(2);
+    h.get_by_label("Turn on Deep mode").hover();
+    h.run_steps(2);
+    h.get_by_label("Turn on Deep mode").click();
+    assert!(
+        wait(&mut h, |a| a.view.active_target().is_some_and(|t| t.name == "tool.exe")),
+        "the refused file was not opened once Deep mode was on: {:?} {:?} {:?}",
+        h.state().state.toasts,
+        h.state().view.targets.iter().map(|t| &t.name).collect::<Vec<_>>(),
+        h.state().state.modal
+    );
+    assert!(h.state().settings.deep_mode);
 }
 
 #[test]

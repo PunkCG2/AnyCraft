@@ -719,6 +719,11 @@ pub struct CraftApp {
     pub engine_install: engine_install::InstallFlow,
     /// Getting Ghidra for Deep mode.
     pub ghidra: engine_ui::GhidraFlow,
+    /// An open Clean room refused: opened again once the Deep mode dialog turns Deep mode on
+    /// (the path, and whether to detach the build workspace first).
+    pub open_after_deep: Option<(PathBuf, bool)>,
+    /// That open, once the dialog turned Deep mode on: started when the session has Deep mode.
+    open_when_deep: Option<(PathBuf, bool)>,
     /// When each toast appeared, in the same order (confirmations hide after a few seconds).
     toast_at: Vec<Instant>,
     /// Whether a text field had keyboard focus as the last frame ended. egui lets go of focus on
@@ -892,6 +897,8 @@ impl CraftApp {
             engine_flow: Default::default(),
             engine_install: Default::default(),
             ghidra: Default::default(),
+            open_after_deep: None,
+            open_when_deep: None,
             toast_at: Vec::new(),
             text_was_focused: false,
             toast_error_revision: 0,
@@ -1185,6 +1192,12 @@ impl CraftApp {
                 self.state.screen = Screen::Home;
             }
         }
+    }
+
+    /// The Deep mode dialog turned Deep mode on: the open it was asked for goes ahead once the
+    /// session has Deep mode too.
+    pub(crate) fn open_once_deep(&mut self) {
+        self.open_when_deep = self.open_after_deep.take();
     }
 
     pub fn set_deep(&mut self, on: bool) {
@@ -2325,7 +2338,10 @@ impl CraftApp {
                         self.ensure_rail_loaded();
                     }
                 }
-                Err(e) if clean_room::is_refusal(&e) => self.state.modal = Some(state::Modal::DeepMode),
+                Err(e) if clean_room::is_refusal(&e) => {
+                    self.open_after_deep = Some((path, detach_workspace));
+                    self.state.modal = Some(state::Modal::DeepMode);
+                }
                 Err(e) => {
                     self.log(true, format!("Couldn't open {}: {}", path.display(), e.message));
                     self.toast(e.for_people(), true);
@@ -2650,6 +2666,13 @@ impl CraftApp {
         }
         self.read_facts(ctx);
         self.flush_settings(ctx);
+        // Settings reach the session in `flush_settings`, so an open Clean room refused waits for it.
+        if !self.settings_dirty
+            && self.settings.deep_mode
+            && let Some((path, detach_workspace)) = self.open_when_deep.take()
+        {
+            self.open_path_with(path, detach_workspace);
+        }
         // A build asked something while the window is behind others: flash it in the taskbar.
         if std::mem::take(&mut self.attention) && !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));

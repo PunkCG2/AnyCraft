@@ -266,6 +266,10 @@ pub fn modals(app: &mut CraftApp, ctx: &egui::Context) {
     if resp.should_close() {
         dismiss(app);
     } else if close {
+        // "Not now" on the Deep mode dialog: what it refused to open is not opened later.
+        if matches!(app.state.modal, Some(Modal::DeepMode)) {
+            app.open_after_deep = None;
+        }
         app.state.modal = None;
     }
 }
@@ -294,5 +298,6 @@ pub fn dismiss(app: &mut CraftApp) {
     if !app.engine_install.running() {
         app.engine_install.offer = None;
     }
+    app.open_after_deep = None;
     app.state.modal = None;
 }

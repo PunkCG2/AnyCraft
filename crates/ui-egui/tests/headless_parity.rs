@@ -206,6 +206,7 @@ const ACTIONS: &[Action] = &[
 #[rustfmt::skip]
 const PLUMBING: &[(&str, &str)] = &[
     ("engine_catalog_loaded", "shows the engines_profiles_list result for load_engine_catalog"),
+    ("open_once_deep", "runs open_path again once set_deep turned Deep mode on for a refused open"),
     ("engines_installed", "shows the engines_install result for install_engines"),
     ("engine_install_job_failed", "shows a crashed install worker for install_engines"),
     ("finish_install", "settles the screens after install_engines, and refreshes the engine lists"),

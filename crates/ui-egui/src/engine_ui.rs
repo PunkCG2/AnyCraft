@@ -218,6 +218,8 @@ pub fn deep_needed(app: &mut CraftApp, ui: &mut Ui) {
             // Closes the dialog this is in, if it is in one; Deep mode may offer Ghidra next.
             app.state.modal = None;
             app.set_deep(true);
+            // What Clean room refused to open is opened now, as the person asked.
+            app.open_once_deep();
         }
     });
 }

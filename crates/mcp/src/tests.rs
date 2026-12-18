@@ -472,6 +472,42 @@ fn always_for_this_project_on_a_consent_card_is_remembered() {
     assert_eq!(server.ask_consent("browser_other", "why", &cancelled).unwrap(), Some(false));
 }
 
+/// A failed "always" save leaves the one-time consent in place and reports the unsaved choice in
+/// the project's feed instead of dropping it silently.
+#[test]
+fn a_busy_manifest_reports_an_unsaved_always_consent_and_keeps_the_one_time_yes() {
+    use craft_anything_engine::inbox::{Answer, Inbox, InboxDir};
+    use craft_anything_engine::workspace::{MANIFEST_LOCK, TargetRef, Workspace};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "t", "r", TargetRef::None).unwrap();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+    let server = Server::new(engine, ServerOptions::default(), Box::new(Buf::default()));
+    let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(MANIFEST_LOCK), true).unwrap();
+    held.try_lock().unwrap();
+    let root = ws.inbox_dir();
+    let answerer = std::thread::spawn(move || {
+        let inbox = Inbox::new(root);
+        for _ in 0..400 {
+            if let Some(r) = inbox.pending().first() {
+                inbox.answer(&r.id, &Answer { allow: Some(true), always: true, ..Default::default() }).unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()).unwrap(), Some(true), "the one-time consent stands");
+    answerer.join().unwrap();
+    drop(held);
+    assert!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions.is_empty(), "nothing was saved");
+    let feed = craft_anything_engine::feed::load(&ws);
+    assert!(
+        feed.iter().any(|item| matches!(item, craft_anything_engine::feed::FeedItem::Error { message, remediation: Some(r), .. }
+            if message.contains("always for this project") && r.contains("asked again"))),
+        "{feed:?}"
+    );
+}
+
 #[test]
 fn an_inbox_failure_is_reported_instead_of_an_unanswered_consent_question() {
     let dir = tempfile::tempdir().unwrap();

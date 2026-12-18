@@ -14,6 +14,7 @@ pub mod config;
 pub mod context;
 pub mod detect;
 mod failure;
+mod fsio;
 pub use craft_anything_engine::failure_log;
 pub mod http;
 pub mod key_tools;
@@ -489,6 +490,11 @@ pub enum AgentEvent {
         tool: String,
         title: String,
         explanation: String,
+    },
+    /// The agent reported where its plan's usage limits stand (Claude Code sends this when they
+    /// change). Each entry replaces what was known of its window.
+    PlanUsage {
+        windows: Vec<craft_anything_engine::workspace::LimitWindow>,
     },
     /// One assistant turn finished.
     TurnDone {
@@ -1490,7 +1496,8 @@ impl AiHub {
     /// every toolset is enabled, so it can look inside the original with all of them.
     /// `transcript`: where the conversation is kept, and resumed from when it's there in this
     /// mode. `deep` is the run's mode, given by the caller: a tool that starts a build holds the
-    /// session (#1102). `notes`: the build's notes folder, read between tool steps.
+    /// session (#1102). `notes`: the build's notes folder, read between tool steps. `spend_gate`:
+    /// the build's hold on its spending limit, for a builder billed to an API key (R5.3).
     pub fn start_builder(
         &self,
         entry: &BackendEntry,
@@ -1498,16 +1505,24 @@ impl AiHub {
         transcript: Option<PathBuf>,
         deep: bool,
         notes: Option<PathBuf>,
+        spend_gate: Option<Arc<rebuild::ledger::SpendGate>>,
     ) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
         let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
-        self.start_loop(entry, &toolsets, LoopConfig { beginner, transcript, deep, lean_for_local: true, notes, ..LoopConfig::default() })
+        self.start_loop(entry, &toolsets, LoopConfig { beginner, transcript, deep, lean_for_local: true, notes, spend_gate, ..LoopConfig::default() })
     }
 
-    /// Start the asset extractor: our agent loop with the Build tools and the game archive tools.
-    pub fn start_extractor(&self, entry: &BackendEntry, beginner: bool, transcript: Option<PathBuf>) -> Result<ApiConversation, ToolError> {
+    /// Start the asset extractor: our agent loop with the Build tools and the game archive tools,
+    /// held to the build's spending limit by `spend_gate` when it is billed to an API key.
+    pub fn start_extractor(
+        &self,
+        entry: &BackendEntry,
+        beginner: bool,
+        transcript: Option<PathBuf>,
+        spend_gate: Option<Arc<rebuild::ledger::SpendGate>>,
+    ) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
-        let cfg = LoopConfig { beginner, transcript, deep: true, ..LoopConfig::default() };
+        let cfg = LoopConfig { beginner, transcript, deep: true, spend_gate, ..LoopConfig::default() };
         self.start_loop(entry, &[Toolset::Core, Toolset::Build, Toolset::Formats], cfg)
     }
 

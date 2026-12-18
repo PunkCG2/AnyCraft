@@ -17,6 +17,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod delivery;
 
+/// Make sure the project's reserved `inbox` folder exists as a real directory. Creates only that
+/// folder (never the project root) and never follows a link; returns its path.
+pub fn ensure_dir(root: &Path) -> Result<PathBuf, ToolError> {
+    let inbox = root.join("inbox");
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        directory.mode(0o700);
+    }
+    // `inbox` was already reserved in older projects. Create only this record directory: a
+    // missing project root must remain missing, and a linked inbox must not be followed.
+    match directory.create(&inbox) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(ToolError::io(inbox.display(), error)),
+    }
+    let metadata = std::fs::symlink_metadata(&inbox).map_err(|error| ToolError::io(inbox.display(), error))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(ToolError::invalid("This project's inbox isn't a regular directory.")
+            .with_remediation("Move it out of the way and try again; Craft Anything won't write through a link."));
+    }
+    Ok(inbox)
+}
+
 /// The session's inbox folder (kept in `Session::ext`). Set by `mcp --inbox <dir>` or by the
 /// workflow that runs the in-process agent.
 #[derive(Debug, Clone)]
@@ -259,7 +285,13 @@ impl Inbox {
     /// Call only after the request is gone or tombstoned. A contender with the old handle,
     /// or a newly created sidecar, still has to observe that irreversible terminal state.
     fn clear_request_lock(&self, id: &str) {
-        let Ok(path) = self.request_lock_path(id) else { return };
+        let path = match self.request_lock_path(id) {
+            Ok(path) => path,
+            Err(error) => {
+                log::warn!("Couldn't locate a finished question's lock: {}", error.message);
+                return;
+            }
+        };
         if let Err(error) = std::fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound
         {

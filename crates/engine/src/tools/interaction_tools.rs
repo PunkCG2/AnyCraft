@@ -769,15 +769,17 @@ fn names_controls(c: &str) -> bool {
     ["approvals_set", "approvals-set", agent.as_str()].iter().any(|n| joined.contains(n))
 }
 
-/// The records a shell command is judged by name for: the manifest (where the approvals are kept)
-/// and the feed. The inbox is judged by its path ([`reaches_inbox`]).
-const RECORD_NAMES: &[&str] = &[crate::workspace::MANIFEST, crate::feed::FEED_FILE];
+/// The records a shell command is judged by name for: the manifest (where the approvals are kept),
+/// its lock (whose identity every save depends on), the feed, and the spending ledger and its lock
+/// (what holds a build to its spending limit). The inbox is judged by its path ([`reaches_inbox`]).
+const RECORD_NAMES: &[&str] =
+    &[crate::workspace::MANIFEST, crate::workspace::MANIFEST_LOCK, crate::feed::FEED_FILE, crate::workspace::SPENDING_HOLDS, crate::workspace::SPENDING_LOCK];
 
 /// Whether a lower-cased command names what a builder mustn't change from the shell either: the
-/// project's manifest, its feed or its inbox (where answers are written). Read with quotes and
-/// escapes taken out, as the shell joins `craft."json"`. A command that reaches them without naming
-/// them (a script that builds the path) isn't caught: with commands allowed, the builder is trusted
-/// that far.
+/// project's manifest, the lock every save of it holds, its feed or its inbox (where answers are
+/// written). Read with quotes and escapes taken out, as the shell joins `craft."json"`. A command
+/// that reaches them without naming them (a script that builds the path) isn't caught: with
+/// commands allowed, the builder is trusted that far.
 fn names_records(c: &str, ws: Option<&Workspace>) -> bool {
     // Names, with every escape out; a path, with only the quotes out, as its backslashes are
     // separators on Windows (`C:\p\in'box'\x` is `C:\p\inbox\x`).
@@ -1745,6 +1747,9 @@ enum Remember {
     Kind(ActionKind),
 }
 
+/// Ask the person about one action and return their answer. "Always for this project" is
+/// remembered in the project; if saving that fails, the one-time answer still stands and the feed
+/// says it wasn't remembered.
 fn wait_for_approval(
     inbox: &Inbox,
     ws: Option<&mut Workspace>,
@@ -1762,8 +1767,7 @@ fn wait_for_approval(
         Some(a) if a.allow == Some(true) => {
             if a.always
                 && let Some(w) = ws
-            {
-                let _ = w.set_person(|m| match remember {
+                && let Err(error) = w.set_person(|m| match remember {
                     Remember::Action(a) => {
                         if !m.allowed_actions.contains(&a) {
                             m.allowed_actions.push(a);
@@ -1772,7 +1776,9 @@ fn wait_for_approval(
                     Remember::Kind(k) => {
                         m.approvals.insert(k, Approval::Allow);
                     }
-                });
+                })
+            {
+                crate::feed::note_approval_not_saved(w, &error);
             }
             Verdict::Yes
         }
@@ -2100,6 +2106,10 @@ mod tests {
             "craft-anything-cli project-approvals-set --kind publish --mode allow",
             "python -c \"import json; d=json.load(open('craft.json'))\"",
             "echo '{}' > ../craft.json",
+            "rm inbox/craft.lock",
+            "echo x > inbox/craft.lock",
+            "echo '{}' > inbox/spending-holds.json",
+            "rm inbox/spending.lock",
             &format!("echo yes > \"{inbox}/1.answer.json\""),
             // The shell joins quoted pieces, and the marker can be taken away first.
             "env -u CRAFT_ANYTHING_AGENT craft-anything-cli project-approv'als-set' --kind publish --mode allow",
@@ -2108,6 +2118,9 @@ mod tests {
             assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": cmd})), ActionKind::System, "{cmd}");
             assert!(matches!(outcome(Some(&w), true, "Bash", &json!({"command": cmd})), Outcome::Refuse(_) | Outcome::RefuseKind { .. }), "{cmd}");
         }
+        // A root craft.lock is the person's file now, not the save lock: editing it is an app
+        // change like any other, not a change to one of our records.
+        assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": "rm craft.lock"})), ActionKind::Commands);
         assert_eq!(kind_of(Some(&w), "Bash", &json!({"command": "cat package.json"})), ActionKind::Commands);
     }
 
@@ -2120,6 +2133,8 @@ mod tests {
         let allowed = [
             "head -c 100 craft.json".to_string(),
             "cat feed.json".into(),
+            "cat craft.lock".into(),
+            "cat inbox/craft.lock".into(),
             "grep -n \"routes\" craft.json".into(),
             "grep '>' craft.json".into(),
             "cat craft.json | jq '.approvals' | head -n 20".into(),
@@ -2153,6 +2168,7 @@ mod tests {
             "cat x | tee craft.json".into(),
             "cat craft.json && rm feed.json".into(),
             "cat craft.json; truncate -s 0 feed.json".into(),
+            "rm inbox/craft.lock".into(),
             "cat craft.json & rm x".into(),
             "cat craft.json\nrm craft.json".into(),
             "cat $(echo craft.json)".into(),
@@ -2486,6 +2502,56 @@ mod tests {
         e2.session().settings.auto_mode = false;
         let err = e2.call("core_person_ask", json!({"question": "Blue or red?"}), crate::CallOptions::new(crate::Caller::Mcp)).err().unwrap();
         assert!(err.remediation.unwrap_or_default().contains("sensible choice"));
+    }
+
+    /// A failed "always for this project" save keeps the one-time approval but says in the feed
+    /// that the choice wasn't remembered; it is not silently discarded.
+    #[test]
+    fn a_busy_manifest_reports_an_unsaved_always_approval_and_keeps_the_one_time_yes() {
+        let (_d, mut w) = ws();
+        let e = std::sync::Arc::new(crate::Engine::new(crate::testing::session()));
+        w.set_person(|m| {
+            m.approvals.insert(ActionKind::Publish, Approval::Ask);
+        })
+        .unwrap();
+        e.session().ext.insert(std::sync::Arc::new(InboxDir(w.inbox_dir())));
+        // The run's live feed snapshot, taken before the approval.
+        let mut live = crate::feed::load_for_write(&w);
+        let held = craft_anything_platform::fs::open_lock_file(&w.root.join(crate::workspace::MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let inbox = Inbox::new(w.inbox_dir());
+        let answerer = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if let Some(r) = inbox.pending().first() {
+                    inbox.answer(&r.id, &crate::inbox::Answer { allow: Some(true), always: true, ..Default::default() }).unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("no request arrived");
+        });
+        let out =
+            e.call("core_action_approve", json!({"tool_name": "Bash", "input": {"command": "git push"}}), crate::CallOptions::new(crate::Caller::Mcp)).unwrap();
+        answerer.join().unwrap();
+        drop(held);
+        assert_eq!(out.to_json()["result"]["behavior"], "allow", "the one-time approval stands");
+        let reopened = Workspace::open(&w.root).unwrap();
+        assert_eq!(reopened.manifest.approvals.get(&ActionKind::Publish), Some(&Approval::Ask), "nothing was saved");
+        let feed = crate::feed::load(&w);
+        assert!(
+            feed.iter().any(|item| matches!(item, crate::feed::FeedItem::Error { message, remediation: Some(r), .. }
+                if message.contains("always for this project") && r.contains("asked again"))),
+            "{feed:?}"
+        );
+        // The run continues from its older snapshot: its next save keeps the notice and its event.
+        live.push(crate::feed::FeedItem::Paused);
+        crate::feed::save(&w.root, &mut live).unwrap();
+        let after = crate::feed::load(&w);
+        assert!(after.iter().any(|item| matches!(item, crate::feed::FeedItem::Paused)), "{after:?}");
+        assert!(
+            after.iter().any(|item| matches!(item, crate::feed::FeedItem::Error { message, .. } if message.contains("always for this project"))),
+            "{after:?}"
+        );
     }
 
     #[test]

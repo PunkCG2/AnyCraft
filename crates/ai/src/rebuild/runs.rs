@@ -75,6 +75,10 @@ impl RunSet {
                 ToolError::new(ErrorCode::BadInput, "This project is already building.").with_remediation("Add to it while it works, or stop it first.")
             );
         }
+        // A new attempt must not show the previous run's Try again line, even when it is queued or
+        // refused before a builder turn. The same reset is in a direct `RebuildRun::start`, and a
+        // failed reset refuses the attempt instead of leaving the old line saved.
+        clear_last_run(&ws.root)?;
         // Queueing saves its waiting status too. Keep the last run's final session and builder
         // choices, rather than writing them back from the caller's older project snapshot.
         ws.reload()?;
@@ -247,6 +251,7 @@ pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, setting
 mod tests {
     use super::*;
     use crate::rebuild::StandIns;
+    use craft_anything_engine::workspace::RunUsage;
 
     /// A hub whose Builder is an agent app, so queued runs pass the up-front check.
     fn hub() -> AiHub {
@@ -300,11 +305,30 @@ mod tests {
         }
     }
 
+    /// A failed reset of the previous Try again line refuses the start before the starter runs.
+    #[test]
+    fn a_failed_last_run_reset_refuses_the_start() {
+        use craft_anything_engine::workspace::{RunUsage, USAGE_FILE, USAGE_VERSION};
+
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
+        let future = ProjectUsage { version: USAGE_VERSION + 1, last_run: Some(RunUsage::default()), ..ProjectUsage::default() };
+        std::fs::write(ws.root.join(USAGE_FILE), serde_json::to_vec(&future).unwrap()).unwrap();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(Box::new(|_, _, _| panic!("the starter must not run")));
+        let error = set.start(&hub, ws.clone(), RunOptions::default()).unwrap_err();
+        assert!(error.message.contains("newer Craft Anything"), "{error:?}");
+        assert_eq!((set.active(), set.position(&ws.root)), (0, None), "nothing started or queued");
+        let direct = RebuildRun::start(&hub, ws, RunOptions::default());
+        assert!(matches!(direct, Err(e) if e.message.contains("newer Craft Anything")), "a direct start is refused too");
+    }
+
     #[test]
     fn a_queued_request_is_not_accepted_when_it_cannot_be_saved() {
         let d = tempfile::tempdir().unwrap();
         let a = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
         let b = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        std::fs::remove_dir_all(b.inbox_dir()).unwrap();
         std::fs::write(b.inbox_dir(), b"not a folder").unwrap();
         let hub = hub();
         let mut set = RunSet::new(1).with_starter(StandIns::new().starter());
@@ -450,6 +474,43 @@ mod tests {
         assert_eq!(saved.manifest.agent_session.as_deref(), Some("the-last-runs-session"));
         assert_eq!(saved.manifest.builder.as_deref(), Some("Agent"));
         assert_eq!(saved.manifest.status, Status::Stopped);
+    }
+
+    /// A refused start and an accepted one both clear the previous run's Try again line.
+    #[test]
+    fn a_new_attempt_clears_the_previous_runs_usage_line() {
+        let d = tempfile::tempdir().unwrap();
+        let refused = Workspace::create(d.path(), "Refused", "A game", TargetRef::None).unwrap();
+        let accepted = Workspace::create(d.path(), "Accepted", "A game", TargetRef::None).unwrap();
+        let previous = || {
+            let mut run = RunUsage::default();
+            run.add_turn(10, 5, false, Some(0.4), false);
+            run
+        };
+        ProjectUsage::update(&refused.root, |u| u.last_run = Some(previous())).unwrap();
+        ProjectUsage::update(&accepted.root, |u| u.last_run = Some(previous())).unwrap();
+
+        let hub = hub();
+        let mut no_builder = RunSet::new(1).with_starter(Box::new(|_, _, _| Err(ToolError::invalid("no builder"))));
+        assert!(no_builder.start(&hub, refused.clone(), RunOptions::default()).is_err());
+        assert!(ProjectUsage::read(&refused.root).known().unwrap().last_run.is_none(), "a refused attempt doesn't show the last run's line");
+
+        let fake = StandIns::new();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        set.start(&hub, accepted.clone(), RunOptions::default()).unwrap();
+        assert!(ProjectUsage::read(&accepted.root).known().unwrap().last_run.is_none(), "an accepted run starts its own tally");
+        set.stop_all();
+
+        let unreadable = Workspace::create(d.path(), "Unreadable", "A game", TargetRef::None).unwrap();
+        std::fs::write(unreadable.root.join(craft_anything_engine::workspace::USAGE_FILE), b"not json").unwrap();
+        let mut set = RunSet::new(1).with_starter(StandIns::new().starter());
+        set.start(&hub, unreadable.clone(), RunOptions::default()).unwrap();
+        assert_eq!(
+            std::fs::read(unreadable.root.join(craft_anything_engine::workspace::USAGE_FILE)).unwrap(),
+            b"not json",
+            "an unreadable record is left alone"
+        );
+        set.stop_all();
     }
 
     #[test]

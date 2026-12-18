@@ -17,10 +17,11 @@ craft-anything-platform = { workspace = true }
 craft-anything-mcp = { workspace = true }
 craft-anything-ai = { workspace = true }
 craft-anything-setup = { workspace = true }
+thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 ctrlc = { version = "3", features = ["termination"] }
 
 [features]
@@ -28,6 +29,9 @@ wasm-plugins = ["craft-anything-engine/wasm-plugins"]
 
 [dev-dependencies]
 tempfile = "3"
+# The man-and-completions example (RFC-0018 rule 1.9): not part of the binary.
+clap_complete = "4"
+clap_mangen = "0.2"
 
 [build-dependencies]
 # The DPI-aware manifest for craft-anything-cli.exe; build.rs only uses it when targeting Windows.

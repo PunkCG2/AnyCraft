@@ -982,12 +982,13 @@ impl Server {
         if allowed
             && answer.is_some_and(|a| a.always)
             && let Some(p) = project.as_mut()
-        {
-            let _ = p.set_person(|m| {
+            && let Err(error) = p.set_person(|m| {
                 if !m.allowed_actions.contains(&kind) {
                     m.allowed_actions.push(kind);
                 }
-            });
+            })
+        {
+            craft_anything_engine::feed::note_approval_not_saved(p, &error);
         }
         Ok(Some(allowed))
     }

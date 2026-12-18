@@ -436,7 +436,7 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
         });
     } else if website {
         ui.add_space(theme::space::LG);
-        ui.label(RichText::new(tr("Type the website's address:")).size(theme::BODY).color(t.text_dim));
+        let label = ui.label(RichText::new(tr("Type the website's address:")).size(theme::BODY).color(t.text_dim));
         ui.add_space(theme::space::SM);
         let r = ui.add(
             egui::TextEdit::singleline(&mut m.url)
@@ -445,6 +445,8 @@ fn choose_target(app: &mut CraftApp, ui: &mut Ui) {
                 .font(egui::FontId::proportional(theme::LEAD))
                 .frame(widgets::text_field_frame(&t).inner_margin(theme::pad::ROW)),
         );
+        // Named by the line above it; the hint text isn't a name (#2813).
+        let r = r.labelled_by(label.id);
         if pick == Some(0) {
             r.request_focus();
         }

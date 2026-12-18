@@ -71,6 +71,14 @@ fn wait(h: &mut Harness<'static, CraftApp>, done: impl Fn(&CraftApp) -> bool) ->
     false
 }
 
+/// Wait until no background job is running, then draw a frame. What a job brings in (a project's
+/// facts, its pinned builds) moves the page, and a click aims at where a control was in the frame
+/// before: clicked while one is still running, it can land where the button no longer is.
+fn settle(h: &mut Harness<'static, CraftApp>) {
+    assert!(wait(h, |app| !app.busy() && app.jobs.running().next().is_none()), "the background jobs finished");
+    h.run_steps(1);
+}
+
 /// Wait for the conversation read that opening or starting a project dispatches.
 fn wait_for_user(h: &mut Harness<'static, CraftApp>, text: &str) -> bool {
     wait(h, |app| app.state.feed.iter().any(|item| matches!(item, craft_anything_ui_egui::state::FeedItem::User(user) if user.text() == text)))
@@ -3376,7 +3384,7 @@ fn a_check_shows_the_claims_that_dont_hold_and_the_rest_on_request() {
         demo::fill_project(&mut a);
         a
     });
-    h.run_steps(3);
+    settle(&mut h);
     h.get_by_label("2 of 3 requirements met");
     h.get_by_label("/about doesn't scroll sideways at 390 px: it's 412 px wide");
     assert!(h.query_by_label("The start page loads every file it asks for").is_none(), "the ones that hold wait behind a click");
@@ -3892,6 +3900,45 @@ fn a_projects_saved_time_and_ai_use_show_beside_it_and_the_session_total_in_the_
     // The project's row and the title bar's session total.
     h.get_by_label("about $3.21");
     h.get_by_label("about $3.21 (estimate)");
+}
+
+/// #941: the plan's usage limits the builder reported show beside time, tokens and cost, and an
+/// agent that reported none is said to.
+#[test]
+fn a_projects_plan_limits_show_beside_its_usage_or_say_they_were_not_reported() {
+    use craft_anything_engine::workspace::{LimitStatus, LimitWindow, PlanUsage, ProjectUsage};
+    for reported in [true, false] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        let windows = [LimitWindow { window: "five_hour".into(), status: LimitStatus::Warning, used: Some(0.82), resets_at: Some(4_102_444_800) }];
+        let windows: &[LimitWindow] = if reported { &windows } else { &[] };
+        ProjectUsage::update(&root, |u| {
+            u.work_ms = 725_000;
+            u.add_turn(1_000, 100, Some(0.5), true);
+            u.plan = Some(PlanUsage::record(None, "Claude Code", windows, 4_000_000_000));
+        })
+        .unwrap();
+        let mut h = harness(move || {
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            demo::fill_project(&mut a);
+            if let Some(ws) = a.workspace.as_mut() {
+                ws.root = root.clone();
+            }
+            a
+        });
+        h.run_steps(3);
+        h.get_by_label("Time spent");
+        if reported {
+            h.get_by_label("5-hour limit");
+            h.get_by_label_contains("82% used, resets in");
+            // Said under the rows and on each row's hover, which egui also gives the row as its
+            // accessible name, so it is found more than once.
+            assert!(h.query_all_by_label_contains("Reported by Claude Code").next().is_some(), "says who reported the limits and when");
+        } else {
+            assert!(h.query_by_label("5-hour limit").is_none());
+            h.get_by_label("Claude Code hasn't reported its plan's usage limits, so they can't be shown.");
+        }
+    }
 }
 
 #[test]
@@ -4924,6 +4971,49 @@ fn a_search_that_was_left_out_is_named_beside_the_list() {
     assert!(names_the_server_only(show(&mut h, Some(DetectTab::Providers), &[&server, &agent])));
 }
 
+/// #140: in Settings → AI, the providers' tab says why LM Studio isn't listed when it is installed
+/// with its server off, also while another model server is listed, and, while no model server is
+/// listed, that one is found only while it runs.
+#[test]
+fn settings_say_why_no_model_server_is_listed() {
+    use craft_anything_ai::Detected;
+    use craft_anything_ai::detect::DetectHint;
+    use craft_anything_ui_egui::detect_tabs::DetectTab;
+    const HINT: &str = "LM Studio is installed, but its local server isn't running. Start the server in LM Studio, load a model, then press Detect.";
+    const ONLY_WHILE_RUNNING: &str = "Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are found only while they run. One on another port or computer can be added on the Custom endpoint tab.";
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.backends.clear();
+        a
+    });
+    h.run_steps(3);
+    h.state_mut().state.settings_open = true;
+    h.state_mut().state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Ai;
+    h.state_mut().state.detect_tab = Some(DetectTab::Providers);
+    h.run_steps(3);
+    // Opening Settings may look on this computer; let that finish before standing in for it.
+    assert!(wait(&mut h, |a| !a.detecting));
+    let found = |kind: BackendKind, base_url: Option<&str>| Detected {
+        suggestion: BackendConfig { name: "Fixture".into(), kind, model: "m".into(), base_url: base_url.map(Into::into), ssh_host: None, enabled: true },
+        reason: "Fixture".into(),
+        needs_key: true,
+    };
+    h.state_mut().detected = Some(vec![found(BackendKind::Gemini, None)]);
+    h.state_mut().detect_hints = vec![DetectHint::LmStudioServerOff];
+    h.run_steps(3);
+    h.get_by_label(HINT);
+    h.get_by_label(ONLY_WHILE_RUNNING);
+    // Another model server listed (Ollama): the hint about LM Studio stays, the general line goes.
+    h.state_mut().detected = Some(vec![found(BackendKind::OpenaiCompatible, Some("http://127.0.0.1:11434/v1"))]);
+    h.run_steps(3);
+    h.get_by_label(HINT);
+    assert!(h.query_by_label(ONLY_WHILE_RUNNING).is_none());
+    // A scan without the hint: it's gone.
+    h.state_mut().detect_hints.clear();
+    h.run_steps(3);
+    assert!(h.query_by_label(HINT).is_none());
+}
+
 /// The discovery tabs and Detect action stay separate and evenly spaced in Settings → AI.
 #[test]
 fn ai_discovery_controls_have_even_spacing() {
@@ -5303,6 +5393,7 @@ fn opening_the_workbench_from_a_project_opens_its_own_target() {
     h.state_mut().open_workspace(ws);
     h.run_steps(3);
     assert_eq!(h.state().state.screen, Screen::Project);
+    settle(&mut h);
     h.get_by_label("Open in the workbench").click();
     assert!(
         wait(&mut h, |a| a.state.screen == Screen::Workbench && a.view.active_target().is_some_and(|t| t.path == path)),
@@ -5341,7 +5432,7 @@ fn a_project_is_renamed_duplicated_and_deleted_from_its_page() {
         a.open_workspace(ws);
         a
     });
-    h.run_steps(3);
+    settle(&mut h);
     h.get_by_label("Rename").click();
     h.run_steps(2);
     assert_eq!(h.state().state.modal, Some(Modal::Rename(root.clone())));
@@ -5352,9 +5443,11 @@ fn a_project_is_renamed_duplicated_and_deleted_from_its_page() {
 
     assert!(wait(&mut h, |a| a.workspace.as_ref().is_some_and(|w| w.manifest.name == "Snake II")), "renamed through project_rename");
 
+    settle(&mut h);
     h.get_by_label("Duplicate").click();
     assert!(wait(&mut h, |a| a.projects.iter().any(|w| w.manifest.name == "Snake II copy")), "the copy is listed");
 
+    settle(&mut h);
     h.get_by_label("Delete the project").click();
     h.run_steps(2);
     h.get_by_label("Delete Snake II?");

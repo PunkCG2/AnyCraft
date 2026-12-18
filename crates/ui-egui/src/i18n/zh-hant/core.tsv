@@ -411,6 +411,7 @@ Export a report (Markdown)	匯出報告 (Markdown)
 Export captured scripts	匯出擷取的指令碼
 Export evidence	匯出證據
 Export report	匯出報告
+Export the observed API as OpenAPI	將觀察到的 API 匯出為 OpenAPI
 Extended	延伸
 Extract an archive	解壓縮封存檔
 Extract firmware	擷取韌體

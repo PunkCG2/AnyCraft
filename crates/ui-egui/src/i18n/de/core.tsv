@@ -411,6 +411,7 @@ Export a report (Markdown)	Einen Bericht exportieren (Markdown)
 Export captured scripts	Erfasste Skripte exportieren
 Export evidence	Belege exportieren
 Export report	Bericht exportieren
+Export the observed API as OpenAPI	Beobachtete API als OpenAPI exportieren
 Extended	Erweitert
 Extract an archive	Ein Archiv entpacken
 Extract firmware	Firmware extrahieren

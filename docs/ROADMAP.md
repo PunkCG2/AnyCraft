@@ -523,8 +523,12 @@ Every round spends the person's money or quota. One that can't do anything shoul
       the run's tokens, and a cost only where it can be attributed. The app adds up the run's
       `TurnDone` events (`usage::RunTally`) and shows a cost only when every turn reported its
       own; otherwise tokens only, saying why — PR #2236
-- [ ] The Try again line is kept in memory only: after a restart the error card has no line, and
-      the CLI and MCP see each turn's `TurnDone` but no run total
+- [x] The Try again line is kept in memory only: after a restart the error card has no line, and
+      the CLI and MCP see each turn's `TurnDone` but no run total — `usage.json` version 4 keeps
+      `last_run` with the attempt id it belongs to; the build run's agent turns (the builder's and
+      any extractor's) add to it, a question does not, a
+      new attempt clears it and gets a new id, the app reads it after a restart, and `project_show`
+      exposes it — PR #2820
 - [x] **decision** A spending limit on builds (#399): a model that changes code without ever
       running a build isn't caught by the stops above. Decided: each project gets a spending
       limit for builds billed to an API key, on by default at $10. Subscription and local-model
@@ -539,12 +543,56 @@ Every round spends the person's money or quota. One that can't do anything shoul
       a limit set, a key-billed turn with no price or no usage, or an unreadable usage.json,
       stops and asks: it never counts as money left. Only our own loop on a paid service is
       key-billed here; a coding agent's cost is an estimate, held by the next line
-- [ ] Hold the limit in each backend: the built-in API loop reserves each request's worst case
+- [x] Hold the limit in each backend: the built-in API loop reserves each request's worst case
       (estimated input plus `max_tokens`, compaction and retries included) in a per-project
       ledger under a file lock (builds run in their own process, #1972), and settles it against
       the real cost. Claude Code on an API key gets the rest of the budget as
       `--max-budget-usd`. Other agents are checked between turns, and the app says one turn may
-      go over
+      go over. The ledger is `inbox/spending-holds.json` under `inbox/spending.lock`
+      (`rebuild/ledger.rs`; a run's reservations settled at a known cost leave once a saved turn
+      report carrying a cost includes them, a request turned away or never sent settles at
+      nothing, and one whose cost isn't recorded is kept until the run ends in its own process;
+      another process counts a reservation only for two hours after its process last changed the
+      ledger, so a run that changes nothing for that long, one waiting on an unanswered question,
+      can have its reservations missed by another build of the project, and one a dead process
+      left lapses then). Claude Code's cap is held in the same ledger for its turn, so another
+      build isn't given the same money; a held-back request asks on the
+      spending card mid-turn (or stops under Auto mode) and the turn carries on from it. A coding
+      agent counts as on a key when its own sign-in check says so (`claude auth status` for
+      Claude Code); its reported cost then counts as billed, Claude Code is given what is left as
+      `--max-budget-usd` and a turn it ends there asks on the same card, and an agent with no cap
+      of its own is said in the feed, the limits card, the project page and Settings to be checked
+      between turns, one of which may go over
+- [ ] Hold a coding agent run over SSH to the limit: ask the agent on the other computer what it
+      is billed to (its sign-in check, run over ssh) and hold it as a local one. Until then the
+      project page, Settings and the feed say the limit doesn't hold it
+- [x] Send an output bound on OpenAI-compatible services, so an answer can't run past the size
+      its spending hold priced: every request to a remote one (OpenAI, Gemini, OpenRouter and any
+      other service) carries the request's bound as `max_tokens` (`max_completion_tokens` at
+      OpenAI's own address), or less once the service says
+      it takes or affords less; a server on this computer or its network gets none, as nothing is
+      held for it. A service that refuses `max_tokens` or names `max_completion_tokens` is asked
+      again with that field; one that says the bound is too large is asked again at the most it
+      states (once), or with no bound when it states none, as its own limit is then under ours;
+      a request too long for the context with the bound counted in is asked again without one,
+      as the room left is under the bound. Each change is learned once per run. Still not held:
+      a service that refuses both fields runs unbounded (a warning is logged), and one that
+      silently ignores `max_tokens` can't be told apart from one that honours it
+- [x] Show the plan's usage limits beside a project's time, tokens and cost (#941, first half).
+      Claude Code's `rate_limit_event` (shape read from Claude Code 2.1.332's own message schema:
+      `status`, `rateLimitType`, `utilization`, `resetsAt`, `unifiedWindows`) is read into typed
+      `LimitWindow`s and saved with the builder's turn in `usage.json` as `plan`, so `project_show`
+      gives it to the CLI and MCP; no extra network calls. Agents that report none are said to.
+      Unit tests of the parser, the record and the screen's words, a stand-in Claude Code turn
+      through the worker, a UI smoke test. Not seen live: the stand-in prints the event's shape
+      - claimed: ilijachrchev, branch feature/941-agent-usage
+- [ ] #941, second half: an optional limit the person sets (pause when a window passes N%, at the
+      next turn boundary, with the existing Pause), read from the `plan` the builder last
+      reported. The issue's comments ask a maintainer whether it should wait for a decision
+- [ ] Plan limits from other agents and from questions: only Claude Code's stream is read, and
+      only the builder's turns are saved (a question's turn reports limits too but isn't)
+- [ ] Check live that a real Claude Code subscription build shows its 5-hour and weekly rows
+      left
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
       fired on a local Ollama build (the same built-in loop) after two turns that changed nothing
       in `app/` ("The build stopped after two builder turns changed no files in app/…"); an
@@ -668,6 +716,23 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `r5.3-build-spending-limit.md`, and `r5.3-limit-cards.md` for the cards)
 - [ ] Watch a real long build step (a Claude Code subagent's `find /` on Windows, as in #2429) and
       check the note appears once, names the command, and stops after Pause
+- [x] The command limit's note on a builder that has our tools (Codex, OpenCode) says the limit
+      reaches the commands it runs through Craft Anything, as Codex builds do since #2864, and not
+      its own shell commands; it said the limit reached none of them (#2973) — claimed:
+      justinjohn0306, branch bugfix/r5.3-codex-limit-note
+
+- [x] #2186: a later build run with no saved session to carry on gets only the stage of the
+      method the project records (`build_stage` in craft.json, version 8: investigate, map, code,
+      compile, test), with the rules; the first build, resumed sessions and a project with no stage
+      get the whole method - claimed: ilijachrchev, branch feature/2186-loop-stages
+- [ ] **decision** (#2186): how the stage moves on. The app's own signals (files changed, build
+      passed, check passed), a typed field in the builder's handoff (#2185's next step), or only the
+      person; and whether a run that ends in the same stage with nothing changed counts as stalled
+- [ ] #2186: let the person see and set a project's stage (a tool, the project screen and the
+      activity log), and give each plan step its own stage once plan steps are typed
+- [ ] #2186: offer each stage its own tools (no study tools in a Code or Compile run), measured
+      with the real registry
+- [ ] #2186: run a live build in a single stage and compare its context use with a whole-method run
 
 ### R5.4 Local models can build
 Owner: open · Status: todo
@@ -825,6 +890,9 @@ been run live.
 - [x] A per-backend request rate in `[[ai.backends]]`, for services that limit requests per
       second or minute (#668): `requests_per_minute`, shared by every conversation on the backend.
       Not run against a live provider — claimed: justinjohn0306, branch `feature/r5.4-requests-per-minute`
+- [x] Respect Stop before a provider turn or an OpenAI-compatible retry sends a request,
+      including turns leaving a request-rate wait; release known-unsent spending holds while
+      retaining reservations for earlier attempts whose cost is unknown
 - [x] Offer `requests_per_minute` in Settings → AI and `ai request-rate` (#668)
       — PR #1841; claimed: rudycelekli, branch feature/r5.4-request-rate-setting
 - [x] Say in the feed when a build is waiting for its turn (#668)
@@ -848,7 +916,9 @@ been run live.
       load or download one the person isn't using (#1434). Prefer the loaded model: `/api/ps`
       (Ollama, FastFlowLM) or LM Studio's `/api/v0/models` (`state: "loaded"`)
       — claimed: jgt87, branch bugfix/r5.4-detect-loaded-model — PR #1437
-- [ ] See why Bionic or LM Studio can't be picked (#140)
+- [x] See why Bionic or LM Studio can't be picked (#140): with LM Studio installed and its server off,
+      Detect says so and what to do (Settings → AI and `ai detect`), and the providers' tab says a
+      model server is found only while it runs — claimed: tanish2k09, branch bugfix/r5.4-lm-studio-server-off
 - [x] Do not select an embedding, ranking or transcription model as a chat backend when a local server has no chat models — claimed: Afloat16, branch bugfix/r5.4-nonchat-model-detection-20261103
 - [x] Recognize specialised model file paths and numeric task-name versions during local chat setup
       — claimed: Afloat16, branch bugfix/r5.4-model-task-identifiers-20261103
@@ -915,6 +985,8 @@ been run live.
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
+- [x] Keep empty streamed text blocks and turns emptied by context trimming out of Claude API
+      requests, retaining signed thinking, tool calls and empty tool results
 - [x] Show the wait and attempt count during temporary builder failures, then explain how to
       continue the saved project if all three retries fail (#2502)
 - [x] `rebuild --backend <an API backend>` still adds the first agent app it finds to the person's
@@ -1016,6 +1088,10 @@ Owner: open · Status: todo
 - [ ] A live API-key build (needs a key on the test machine)
 - [x] A Google AI Studio (Gemini API) key is its own choice in Settings → AI and first run (#646):
       the `gemini` backend kind uses Gemini's OpenAI-compatible endpoint and `GEMINI_API_KEY`
+- [x] A key Google rejects says to check the key (#872): Gemini answers a bad key with 400
+      (`API_KEY_INVALID`, "API key not valid"), which `http::status_error` now treats like a 401,
+      and the failure counts as authentication. Body shape from Google's documentation, not checked
+      live — claimed: tanish2k09, branch bugfix/r5.5-gemini-rejected-key
 - [ ] Check a Gemini build live with a real Google AI Studio key (tool calls through the
       OpenAI-compatible endpoint)
 - [x] Failure logs for API-backend stops, like the ones agent CLIs write to `logs/` in the config
@@ -1390,6 +1466,9 @@ Owner: maintainers · Status: in progress
       Files (through the Visual Studio Installer's `ProgramData` instance state or developer
       environment variables, #669, [PR #726](https://github.com/storytold/craft-anything/pull/726))
       — claimed: riyaz, branch `bugfix/r1.6-windows-vs-cpp-tools`
+- [x] Find Unreal Engine and the Epic Games Launcher when a newer launcher installed them (#2980):
+      read its per-install records and the rebuilt launcher's list, not only `LauncherInstalled.dat`
+      — claimed: justinjohn0306, branch `bugfix/2980-new-epic-launcher`
 - [x] Turn off web and capture tools by default in restricted MCP mode (#856, #855).
 - [x] Find a Unity Editor that was added to Unity Hub with "Locate" (#1077): read the Hub's own
       list of editors (`editors-v2.json`, `editors.json`), on macOS and Linux too. Unit-tested with
@@ -1584,6 +1663,11 @@ Owner: open · Status: in progress
       person is shown "HTTP 503" instead of OpenCode's reason (#1859). Read the typed answer from
       stdout, retry on it, and name its message in the error
       — claimed: justinjohn0306, branch bugfix/r2.2-opencode-503-stdout
+- [ ] OpenCode 2.4+ fills a new private server's model list in stages: empty, then only its own
+      free models, then the person's providers. Discovery took the first non-empty list, so
+      Settings → AI and `ai model` never showed the person's own models (#2876). Ask until the
+      list has stayed the same for a second
+      — claimed: justinjohn0306, branch bugfix/r2.2-opencode-staged-models
 - [x] `docs/opencode.md` says "OpenCode V2" but not where to get it: OpenCode's install script
       and npm's `opencode-ai` give the 1.x line, whose `run` has no `--standalone` (npm's
       `@opencode/cli` is 2.x), so the check before a build
@@ -1651,6 +1735,10 @@ Owner: open · Status: in progress
       approve that tool in Codex's own `config.toml` instead, and keep the setup hint for the tools
       setup approves (`AGENT_APP_PREAPPROVED_TOOLS`)
       — claimed: FuryNocturn, branch bugfix/r2.2-codex-blocked-tool-hint
+- [ ] Codex (#1867): a Codex build refused `build_command_run`, so it couldn't run `npm install`
+      or any build command and stopped with the build unchecked. Approve it on Codex's side for
+      builds only; Craft Anything's own approval still judges each command, as for other builders
+      — claimed: justinjohn0306, branch bugfix/r2.2-codex-build-commands
 - [x] Codex's approval guidance now adds the tool inside the inline `tools` table setup writes;
       the dotted-table form failed with "cannot extend value of type inline table with a dotted
       key" (#1867). A config-shape regression keeps the hint and the generated table valid.
@@ -2072,6 +2160,13 @@ Owner: open · Status: in progress
       not `target_abi`. Read Cargo's ABI values, including the empty one, and cover the active and
       inactive cases; commit `8a797cd3`
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-rust-target-abi
+- [x] A Cargo target table keyed by a literal triple is matched by rebuilding the triple from the
+      host's parts, so a near miss counts: on `x86_64-unknown-linux-gnu`,
+      `[target.x86_64-unknown-linux-gnueabi.dependencies]` is read as this build's, and a table
+      for a target whose environment spelling the code can't rebuild (an x32 target's `gnux32`,
+      Mac Catalyst's `macabi`) is left out. Match Cargo's exact `TARGET` from a build script
+      instead, and cover the exact and near-miss cases (review of #2604); PR #2715
+      — claimed: AlexJoaquimPereira, branch bugfix/r2.7-exact-target-triple
 - [x] `cfg_value` still treats current Cargo target values it doesn't list as unreadable:
       `target_env` has `sim`, `macabi`, `relibc`, `ohos`, `mlibc`, `p1`–`p3`, `nto*` and `v5`;
       `target_vendor` has `espressif`, `uwp`, `win7`, `kmc`, `nintendo`, `mti`, `vex`, `unikraft`,
@@ -2085,6 +2180,23 @@ Owner: open · Status: in progress
       `src/bin`-only app. Read those binaries, respect `autobins`, and cover the external-target
       and autobins cases; PR #2717
       — claimed: AlexJoaquimPereira, branch bugfix/r2.7-cargo-src-bin-programs
+- [ ] The Rust + macroquad stack doesn't say how to save the `--screenshot` picture, so local
+      models invent capture calls that don't exist and never pass the check (#2888). Give its
+      steps the recipe: `get_screen_data().export_png(path)` after frame 120, its folder made
+      first (`export_png` panics without it), then exit, and say that `root_ui()` widgets aren't in
+      that picture
+      — claimed: justinjohn0306, branch bugfix/r2.7-macroquad-screenshot
+- [x] On Linux a Unity build's check never passed: the steps ask for `Build/Game.x86_64`, but
+      `is_program` only took files with no extension, so the player was never found (#2898).
+      A program with the exec bit may now end in `.x86_64` too
+      — claimed: justinjohn0306, branch bugfix/r2.7-linux-unity-player
+- [x] `--build-with rust` (the Rust game default) built a console request as a macroquad game, and a
+      console request with no `--build-with` got a windowed egui app: only a Deep look at a target
+      could pick "Rust (console)" (#2920). A console or app request now gets that stack of an engine
+      id's toolchain (Unity, Unreal and Godot keep theirs; a request naming no kind keeps the
+      game default), and the app kind takes "console program", "command line", "CLI" and "terminal
+      app" requests as console ones
+      — claimed: justinjohn0306, branch bugfix/r2.7-build-with-rust-console
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
@@ -2113,10 +2225,15 @@ Owner: maintainers · Status: in progress
       room run, with a note on stderr; any other value (an older app's `1`) counts as Clean room.
       An MCP client or agent that starts a new project with `generate_assets` (or an agent's
       `rebuild --generate-assets`) gets it off, and is told so
-- [ ] One lock for every save of `craft.json`. A save of the person's fields re-reads the file
+- [x] One lock for every save of `craft.json`. A save of the person's fields re-reads the file
       and then writes it, and a save from another process between the two is lost: an agent
       lowering the asset budget could replace a still lower one the person saved in that moment.
-      Every writer takes one project file lock for the read and the write (review of #2773)
+      Every writer takes `<project>/inbox/craft.lock` for the read and the write, waiting up to
+      two seconds before it reports a busy project and writes nothing (review of #2773)
+- [x] #2881: a save never writes over a `craft.json` it can't read. `Workspace::save` and
+      `set_person` re-read the file to keep the person's fields, and wrote the run's older copy
+      anyway when that read failed; they now return the read error and write nothing, as
+      `try_set_person` did. A project with no file yet is still written
 - [x] A builder can't save a generated picture or model over Craft Anything's own records or
       outside app/ through another spelling of a name (a trailing dot or space, `:`, a short name
       like `NAME~1`), another letter case or a link, nor over a folder; a picture a 3D model is
@@ -2864,6 +2981,16 @@ Gaps found while using the app for real projects.
 - [ ] The local builder's core tool list (`LOCAL_BUILDER_CORE`, `crates/ai/src/agent.rs`) names
       `rebuild_words`, `assets_spent` and `assets_note`, which are functions, not tools. Drop them,
       and test that every name in the list is a registered tool (found reviewing #503)
+- [ ] One build lock per project across processes: a CLI `rebuild` start must not clear a desktop
+      run's saved `last_run` tally, and two processes must not build one project at once. Needed by
+      R2.11 and by R5.3's Try again line (review of #2820)
+- [ ] A portable copy (`portable.txt`) or one run with `CRAFT_ANYTHING_CONFIG_DIR` saves its
+      window state (last project, unsent Make request and chat text) to the per-user `app.ron`,
+      shared with the installed app and every other copy (#2893). Save it in that config dir
+      — claimed: justinjohn0306, branch bugfix/r2.9-portable-ui-state
+- [x] Esc closes the Check for Updates window, after Settings or a dialog drawn over it; only the
+      mouse could close it (#2957). An update that is installing keeps it open
+      — claimed: justinjohn0306, branch bugfix/r2.9-esc-update-window
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
@@ -3318,6 +3445,9 @@ Owner: open · Status: in progress
 ### R3.12 Format parser correctness
 
 Owner: open · Status: in progress
+- [x] Keep quoted Flutter marker strings as weak hints without identifying an unrelated native
+      program as Flutter or directing the reader to its supposed Dart code (#2738).
+      — claimed: Afloat16, branch bugfix/r3.12-flutter-marker-triage
 - [x] Read Python 3.14 marshal TYPE_SLICE (`:`) as a non-sequence value (`Value::Other`) instead of a 3-element sequence, so slice constants are no longer mistaken for tuples.
       — claimed: Chr0mium24, branch bugfix/r3.12-python-3-14-slices-type-slice-are-exposed-as
 - [ ] Read released Python 3.15 bytecode and its marshal frozen-dictionary constants,
@@ -3585,6 +3715,11 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-sqlite-real-affinity
 - [x] Tokenize tight SQLite `CREATE TABLE` identifiers, declared type spans, adjacent column constraints, signed or leading-dot `DEFAULT` clauses (`DEFAULT-5`, `DEFAULT.5`), and semicolon-terminated table options (`STRICT;`, `WITHOUT ROWID;`) without whitespace (#2108). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-tight-type-and-clause-tokens
 - [x] Read `DEFAULT+X'41'` as the blob, and bare `DEFAULT` words with non-ASCII characters or a later `$` as their text, as SQLite does for rows written before the column was added, and skip a byte order mark where a token starts; the `--` after `e` fixture is DDL SQLite creates (#2108 follow-up). — claimed: Plastic-time, branch bugfix/r3.12-sqlite-default-followups
+- [x] Read a signed hex blob default, bare or in parentheses, as SQLite does: a unary plus keeps the
+      blob, so `DEFAULT (+X'41')` is a one-byte blob `A`, and a unary minus is the number at the start
+      of the blob's bytes, negated and taken with the column's affinity, so `DEFAULT (-X'41')` is 0 and
+      `DEFAULT (-X'3132')` is -12; all of them showed NULL with a note before.
+      — claimed: Chr0mium24, branch bugfix/r3.12-evaluate-parenthesized-signed-blob-default-li
 - [x] Fill an added SQLite column whose DEFAULT wraps its literal in any number of redundant
       parentheses (`DEFAULT ((5))`, `DEFAULT (((('x'))))`) with that literal, as SQLite reads
       rows written before the column existed; they showed NULL with the note until this change. A
@@ -4613,6 +4748,10 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-directory-nodes-marked-unpacked-true-every-as
 - [x] A SquashFS image with extended attributes (mksquashfs keeps SELinux labels by default) lists its complete tree and file contents, with one note, taken from the superblock's xattr table, that the xattrs on any entry aren't read. It is no longer marked incomplete with a warning per extended file inode. It is not a restore that keeps the xattrs.
       — claimed: Agapenordev, branch bugfix/r3.12-squashfs-xattrs-complete
+- [x] XZ diagnostics name a SHA-256 check declared in the stream header or a recognized BCJ or delta filter declared in the first block header when the decoder rejects that feature.
+      — claimed: Agapenordev, branch bugfix/r3.12-xz-unsupported-features
+- [x] A `.bz2` written as concatenated streams (pbzip2, one per chunk) decompresses whole, as `bzip2 -d` does: the decoder stopped after the first stream, and firmware extraction unpacked each stream on its own, so a tar spanning them lost the files across stream boundaries without a word
+      — #2728
 ### R3.13 Web inspection correctness
 Owner: open · Status: in progress
 - [x] Decode character references in HTML page titles before returning their displayed text.

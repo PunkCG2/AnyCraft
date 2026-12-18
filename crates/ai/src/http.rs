@@ -17,6 +17,7 @@ pub fn agent(connect: Duration, first_byte: Duration, body: Duration) -> ureq::A
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .user_agent(USER_AGENT)
+        .tls_config(craft_anything_engines::tls_config())
         .timeout_connect(Some(connect))
         .timeout_recv_response(Some(first_byte))
         .timeout_recv_body(Some(body))
@@ -86,7 +87,31 @@ fn net_error(what: &str, url: &str, e: ureq::Error) -> ToolError {
     } else {
         "Check your internet connection or that the server is running, then try again."
     };
-    ToolError::new(code, format!("Couldn't reach {what}: {e}")).with_remediation(remediation)
+    // No connection was made, so the request never reached the service (R5.3: nothing was billed).
+    let unsent = matches!(
+        e,
+        ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::BadUri(_)
+            | ureq::Error::ConnectProxyFailed(_)
+            | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect)
+    );
+    let error = ToolError::new(code, format!("Couldn't reach {what}: {e}")).with_remediation(remediation);
+    if unsent { error.with_details(serde_json::json!({ UNSENT_KEY: true })) } else { error }
+}
+
+/// The detail on an error from a request that never reached the service: no connection was made.
+pub(crate) const UNSENT_KEY: &str = "unsent";
+
+/// Whether the service turned `e`'s request away before answering it, or it never reached the
+/// service: an HTTP error status in place of an answer, or no connection made. Such a request ran
+/// nothing and is billed nothing. Any other failure (an answer cut off, a wait that ran out after
+/// the request was sent, a stop) leaves what it cost unknown, and so do a 408 or 504: a gateway
+/// that gave up waiting may have left the model working behind it.
+pub(crate) fn never_answered(e: &ToolError) -> bool {
+    let detail = |k: &str| e.details.as_ref().and_then(|d| d.get(k));
+    let refused = detail(HTTP_STATUS_KEY).and_then(Value::as_u64).is_some_and(|s| !(200..300).contains(&s) && s != 408 && s != 504);
+    refused || detail(UNSENT_KEY).and_then(Value::as_bool) == Some(true)
 }
 
 /// Whether `url` points at this computer: `localhost`, a `127.x.x.x` address or `::1`.
@@ -112,6 +137,25 @@ pub(crate) fn host_of(url: &str) -> String {
 /// `status`, which is not an HTTP status.
 pub(crate) const HTTP_STATUS_KEY: &str = "http_status";
 
+/// `text` as a log line may hold it: every address in it is shown without its `user:password@`,
+/// query and fragment, and what looks like a credential is hidden. An error often repeats the
+/// address that was asked.
+pub(crate) fn loggable(text: &str) -> String {
+    let shown: Vec<String> = text
+        .split_inclusive(char::is_whitespace)
+        .map(|word| match word.find("://") {
+            Some(at) => {
+                let start = word[..at].rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).map_or(0, |i| i + 1);
+                let body = &word[start..];
+                let end = body.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`')).unwrap_or(body.len());
+                format!("{}{}{}", &word[..start], crate::detect::shown_address(&body[..end]), &body[end..])
+            }
+            None => word.to_string(),
+        })
+        .collect();
+    crate::raw::scrub(&shown.concat())
+}
+
 /// Turn a non-2xx response into a plain error. Keys are never echoed.
 pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
     // Gemini's OpenAI-compatible endpoint wraps its error in a one-item array.
@@ -124,10 +168,11 @@ pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
     let lower = full.as_deref().unwrap_or(body).to_ascii_lowercase();
     let dropped_request = overflow.is_none() && lower.contains("no user query found in messages");
     let too_large = status == 413 || request_too_large(&lower);
+    let key_rejected = matches!(status, 401 | 403) || (status == 400 && invalid_key(parsed.as_ref(), &lower));
     let detail: String = full.unwrap_or_else(|| body.chars().take(300).collect()).chars().take(1000).collect();
     let (code, remediation) = match status {
         _ if dropped_request => (ErrorCode::BadSettings, ""),
-        401 | 403 => (ErrorCode::NoPermission, "The API key was rejected. Check it in Settings → AI."),
+        _ if key_rejected => (ErrorCode::NoPermission, "The API key was rejected. Check it in Settings → AI."),
         404 => (ErrorCode::BadSettings, "The model or address wasn't found. Check the model name and base URL."),
         408 | 504 => (ErrorCode::TimedOut, "The service took too long. Try again."),
         413 | 429 if too_large => (
@@ -161,6 +206,16 @@ pub fn status_error(what: &str, status: u16, body: &str) -> ToolError {
         "request_too_large": too_large,
         "affordable_tokens": if status == 402 { affordable_tokens(&lower) } else { None },
     }))
+}
+
+/// Whether a 400's body says the API key itself is invalid. Google's Gemini API answers a bad key
+/// with 400, `"reason": "API_KEY_INVALID"` in `error.details` and the message "API key not valid.
+/// Please pass a valid API key.", where other services answer 401 (#872). That shape is taken from
+/// Google's documented error format; it has not been checked live here.
+fn invalid_key(parsed: Option<&Value>, lower_message: &str) -> bool {
+    let details = parsed.and_then(|v| v.pointer("/error/details")).and_then(Value::as_array);
+    let reason = details.is_some_and(|d| d.iter().any(|item| item.get("reason").and_then(Value::as_str) == Some("API_KEY_INVALID")));
+    reason || lower_message.contains("api key not valid")
 }
 
 /// Whether a service says one request is larger than its per-minute token limit. OpenAI answers that
@@ -866,6 +921,27 @@ mod tests {
         assert_eq!(status_error("x", 429, "slow down").code, ErrorCode::OverLimit);
     }
 
+    /// #872: Gemini answers a bad key with 400, not 401. Its body (from Google's documented error
+    /// format, not seen live here) says so, and the person is told to check the key, as for a 401.
+    /// Another 400 still says the request was rejected.
+    #[test]
+    fn a_400_that_says_the_key_is_invalid_is_a_rejected_key() {
+        let gemini = r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com","metadata":{"service":"generativelanguage.googleapis.com"}}]}}]"#;
+        let by_reason = r#"{"error":{"code":400,"message":"Bad key","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#;
+        let key_rejected = status_error("Anthropic", 401, "{}");
+        for body in [gemini, by_reason] {
+            let e = status_error("Gemini", 400, body);
+            assert_eq!(e.code, ErrorCode::NoPermission, "{body}");
+            assert_eq!(e.remediation, key_rejected.remediation);
+            assert_eq!(crate::failure::TurnFailure::from_api(&e).kind, crate::failure::FailureKind::Authentication);
+        }
+        let other =
+            status_error("Gemini", 400, r#"[{"error":{"code":400,"message":"Function call is missing a thought_signature","status":"INVALID_ARGUMENT"}}]"#);
+        assert_eq!(other.code, ErrorCode::BadInput);
+        assert_ne!(other.remediation, key_rejected.remediation);
+        assert_eq!(crate::failure::TurnFailure::from_api(&other).kind, crate::failure::FailureKind::Configuration);
+    }
+
     #[test]
     fn each_try_of_an_interrupted_read_is_counted_as_its_own_request() {
         let _alone = crate::tests::requests::one_at_a_time();
@@ -919,5 +995,158 @@ mod tests {
         };
         assert_eq!(crate::TurnFailure::from_api(&error), crate::TurnFailure { kind: crate::FailureKind::RateLimited, retry_after_secs: Some(7) });
         server.join().unwrap();
+    }
+
+    #[test]
+    fn http_agents_use_the_platform_trust_store() {
+        for client in [agent(Duration::from_secs(5), Duration::from_secs(5), Duration::from_secs(5)), quick_agent(Duration::from_secs(5)), stream_agent(None)] {
+            assert!(
+                matches!(client.config().tls_config().root_certs(), ureq::tls::RootCerts::PlatformVerifier),
+                "expected PlatformVerifier, got {:?}",
+                client.config().tls_config().root_certs()
+            );
+        }
+    }
+
+    #[test]
+    fn untrusted_self_signed_tls_server_is_rejected_while_trusted_ca_succeeds() {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = key.cert.der().clone();
+        let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], private.into())
+                .unwrap(),
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("https://localhost:{port}/v1/models");
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((socket, _)) = listener.accept() else { break };
+                socket.set_nonblocking(false).unwrap();
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+                let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
+                let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(server_cfg.clone()).unwrap(), socket);
+                let mut reader = BufReader::new(&mut tls);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let body = r#"{"data":[{"id":"local-model"}]}"#;
+                let _ = write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
+        });
+
+        // Production agent must still strictly reject an untrusted self-signed certificate.
+        let untrusted = quick_agent(Duration::from_secs(5));
+        let err = get_json(&untrusted, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5), None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::EngineMissing, "{err:?}");
+
+        // A client configured with the self-signed root CA succeeds against the same server.
+        let trusted_tls = ureq::tls::TlsConfig::builder()
+            .root_certs(ureq::tls::RootCerts::new_with_certs(&[ureq::tls::Certificate::from_der(cert.as_ref()).to_owned()]))
+            .build();
+        let trusted =
+            ureq::Agent::config_builder().http_status_as_error(false).tls_config(trusted_tls).timeout_connect(Some(Duration::from_secs(5))).build().new_agent();
+        let ok = get_json(&trusted, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5), None).unwrap();
+        assert_eq!(ok["data"][0]["id"], "local-model");
+        server.join().unwrap();
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[test]
+    fn platform_trust_store_accepts_ca_from_ssl_cert_file_on_linux() {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        if let Ok(url) = std::env::var("CRAFT_ANYTHING_TEST_TLS_URL") {
+            let agent = quick_agent(Duration::from_secs(5));
+            let ok = get_json(&agent, "Local Gateway", &url, &[], Instant::now() + Duration::from_secs(5), None).unwrap();
+            assert_eq!(ok["data"][0]["id"], "local-model");
+            return;
+        }
+
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_der = key.cert.der().clone();
+        let cert_pem = key.cert.pem();
+        let private = rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], private.into())
+                .unwrap(),
+        );
+
+        let pem_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(pem_file.path(), cert_pem.as_bytes()).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("https://localhost:{port}/v1/models");
+        let child_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_finished_srv = Arc::clone(&child_finished);
+        let server = std::thread::spawn(move || -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if child_finished_srv.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= deadline {
+                            return Err("child exited or timed out before connecting to test TLS server".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => return Err(format!("test TLS server accept failed: {err}")),
+                }
+            };
+            socket.set_nonblocking(false).map_err(|err| format!("set_nonblocking failed: {err}"))?;
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = socket.set_write_timeout(Some(Duration::from_secs(3)));
+            let server_conn = rustls::ServerConnection::new(server_cfg).map_err(|err| format!("server TLS init failed: {err}"))?;
+            let mut tls = rustls::StreamOwned::new(server_conn, socket);
+            let mut reader = BufReader::new(&mut tls);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if line == "\r\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let body = r#"{"data":[{"id":"local-model"}]}"#;
+            let _ = write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            Ok(())
+        });
+
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--exact", "http::tests::platform_trust_store_accepts_ca_from_ssl_cert_file_on_linux", "--nocapture"])
+            .env("CRAFT_ANYTHING_TEST_TLS_URL", &url)
+            .env("SSL_CERT_FILE", pem_file.path());
+        for var in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().unwrap();
+        child_finished.store(true, std::sync::atomic::Ordering::Release);
+        let server_res = server.join().unwrap();
+        assert!(out.status.success(), "child failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        server_res.unwrap();
     }
 }

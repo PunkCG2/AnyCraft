@@ -284,7 +284,8 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
 
 /// The builds' limits, stored as the Settings defaults (Settings → Builds has the same two rows).
 /// The spending limit counts only builds billed to an API key, so it is offered only for such a
-/// builder; for another the step says its builds aren't counted, never that a limit holds them.
+/// builder, or a coding agent that may use one (then checked between its turns, as the step says);
+/// for another the step says its builds aren't counted, never that a limit holds them.
 fn limits(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     header(ui, "Limits on builds", "They keep a builder's work in bounds. Change them any time in Settings → Builds.");
@@ -303,17 +304,12 @@ fn limits(app: &mut CraftApp, ui: &mut Ui) {
                     changed |= crate::settings_ui::number(ui, &mut b.command_limit_minutes, craft_anything_engine::settings::COMMAND_LIMIT_MINUTES, "", &minutes);
                 },
             );
-            if let Some(name) = builder.as_ref().filter(|c| !craft_anything_ai::cli_agents::grants::shell_limit(c).by_us()).map(|c| &c.name) {
-                limit_note(
-                    ui,
-                    crate::i18n::trf(
-                        "Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.",
-                        &[("builder", name)],
-                    ),
-                );
+            if let Some(note) = builder.as_ref().and_then(crate::project::command_limit_note) {
+                limit_note(ui, note);
             }
+            let billing = builder.as_ref().map(craft_anything_ai::billing_of);
             match builder.as_ref() {
-                Some(c) if craft_anything_ai::billing_of(c) == craft_anything_ai::Billing::ApiKey => {
+                Some(c) if matches!(billing, Some(craft_anything_ai::Billing::ApiKey | craft_anything_ai::Billing::AgentSignIn)) => {
                     crate::settings_ui::row(
                         ui,
                         "Spending limit for new projects",
@@ -332,6 +328,16 @@ fn limits(app: &mut CraftApp, ui: &mut Ui) {
                             }
                         },
                     );
+                    // A coding agent counts only when it uses a key, and is checked between its turns (R5.3).
+                    if billing == Some(craft_anything_ai::Billing::AgentSignIn) {
+                        limit_note(
+                            ui,
+                            crate::i18n::trf(
+                                "{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.",
+                                &[("builder", &c.name)],
+                            ),
+                        );
+                    }
                 }
                 Some(c) => limit_note(
                     ui,
@@ -607,8 +613,8 @@ mod tests {
     }
 
     /// Only builds billed to an API key count against a spending limit, so Limits offers one only
-    /// for such a builder, says the others' builds aren't counted, and follows a builder changed
-    /// after the step was visited.
+    /// for such a builder or a coding agent that may use one (saying one of its turns may go over),
+    /// says the others' builds aren't counted, and follows a builder changed after the step was visited.
     #[test]
     fn limits_offer_a_spending_limit_only_for_a_builder_billed_to_an_api_key() {
         let mut h = guide(FirstRunStep::Limits, egui::vec2(900.0, 900.0), 1.0);
@@ -622,7 +628,7 @@ mod tests {
         };
         let local = Some("http://127.0.0.1:11434/v1");
         for (config, keyed) in [
-            (builder(BackendKind::AgentCli, None), false),
+            (builder(BackendKind::AgentCli, None), true),
             (builder(BackendKind::Anthropic, None), true),
             (builder(BackendKind::OpenaiCompatible, local), false),
         ] {
@@ -636,6 +642,8 @@ mod tests {
             let not_counted = h.query_by_label_contains("aren't counted against a spending limit").is_some();
             assert_eq!(offered, keyed, "{kind:?}");
             assert_eq!(not_counted, !keyed, "{kind:?}: a builder with no spending limit is told so, never shown one");
+            let may_go_over = h.query_by_label_contains("one turn may go over").is_some();
+            assert_eq!(may_go_over, kind == BackendKind::AgentCli, "{kind:?}: only an agent checked between its turns says so");
         }
     }
 

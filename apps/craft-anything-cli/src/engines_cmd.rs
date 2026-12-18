@@ -5,7 +5,7 @@
 //! terminal (progress, questions, the summary) goes to stderr, so a script can read stdout.
 
 use crate::output::Format;
-use crate::{emit, fail, interrupt_token};
+use crate::{Context, Io, fail, interrupt_token};
 use clap::{Args, Subcommand};
 use craft_anything_engine::Settings;
 use craft_anything_engines::installer::{self, Catalog, Options, Phase, Progress, Selection, Status};
@@ -49,40 +49,46 @@ pub struct InstallArgs {
     pub force: bool,
 }
 
-pub fn run(command: &EnginesCommand, f: Format) -> u8 {
+pub fn run(io: &mut Io<'_>, context: &Context, command: &EnginesCommand, f: Format) -> i32 {
     match command {
-        EnginesCommand::List => list(f),
-        EnginesCommand::Install(a) => install(a, f),
+        EnginesCommand::List => list(io, context, f),
+        EnginesCommand::Install(a) => install(io, context, a, f),
     }
 }
 
-/// The engine store of the settings this run uses.
-fn store_and_settings() -> (PathBuf, Settings) {
-    let settings = Settings::load();
+/// The engine store of the settings this run uses (a test's own settings folder keeps its own store).
+fn store_and_settings(context: &Context) -> (PathBuf, Settings) {
+    let settings = match &context.config_dir {
+        Some(dir) => {
+            let mut settings = Settings::load_from(&dir.join("config.toml"));
+            settings.engines.store_dir.get_or_insert_with(|| dir.join("engines"));
+            settings
+        }
+        None => Settings::load(),
+    };
     (settings.engine_store_dir(), settings)
 }
 
-fn options_for(store: PathBuf, settings: &Settings, accept_terms: bool, force: bool) -> Options {
+fn options_for(store: PathBuf, settings: &Settings, accept_terms: bool, force: bool, cancel: craft_anything_engine::CancelToken) -> Options {
     let mut o = Options::new(store).accept_terms(accept_terms).force(force);
-    let cancel = interrupt_token();
     o.cancel = Some(Arc::new(move || cancel.is_cancelled()));
     o.java_home = settings.engines.ghidra.java_home.clone();
     o.ghidra_install_dir = settings.engines.ghidra.install_dir.clone();
     o
 }
 
-fn list(f: Format) -> u8 {
-    let (store, _) = store_and_settings();
+fn list(io: &mut Io<'_>, context: &Context, f: Format) -> i32 {
+    let (store, _) = store_and_settings(context);
     let catalog = installer::catalog(&store);
     let mut v = serde_json::to_value(&catalog).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
         o.insert("engine_store".into(), json!(store.display().to_string()));
     }
-    emit(&v, f);
+    io.emit(&v, f);
     0
 }
 
-fn install(a: &InstallArgs, f: Format) -> u8 {
+fn install(io: &mut Io<'_>, context: &Context, a: &InstallArgs, f: Format) -> i32 {
     let mut profiles = a.profile.clone();
     if a.all {
         profiles.push("all".into());
@@ -90,9 +96,9 @@ fn install(a: &InstallArgs, f: Format) -> u8 {
     let selection = Selection { engines: a.engine.clone(), profiles, all: false, skip: a.skip.clone() };
     let ids = match installer::expand(&selection) {
         Ok(ids) => ids,
-        Err(e) => return fail(&e, f),
+        Err(e) => return fail(io, &e, f),
     };
-    let (store, settings) = store_and_settings();
+    let (store, settings) = store_and_settings(context);
     let catalog = installer::catalog(&store);
     // Terms are asked about, never assumed: a flag, or a yes typed at a terminal. A coding agent
     // the app started (`AGENT_ENV`) can't accept them for the person with the flag.
@@ -101,14 +107,16 @@ fn install(a: &InstallArgs, f: Format) -> u8 {
         eprintln!("--accept-terms is ignored when an agent runs this: the person accepts the terms themselves.");
     }
     let accepted = (a.accept_terms && !agent) || (terms_pending(&catalog, &ids, a.force) && ask_terms(&catalog, &ids, a.force));
-    let options = options_for(store, &settings, accepted, a.force);
+    // Held for the whole install: Ctrl-C cancels it only while the watcher runs.
+    let watch = interrupt_token(io, context);
+    let options = options_for(store, &settings, accepted, a.force, (*watch).clone());
     let printer = LinePrinter::new();
     eprintln!("Installing into {}", options.store.display());
     let report = match installer::install(&selection, &options, &|p| printer.engine_progress(p)) {
         Ok(r) => r,
         Err(e) => {
             printer.finish();
-            return fail(&e, f);
+            return fail(io, &e, f);
         }
     };
     printer.finish();
@@ -124,11 +132,11 @@ fn install(a: &InstallArgs, f: Format) -> u8 {
         }
     }
     summary(&report);
-    emit(&serde_json::to_value(&report).unwrap_or(Value::Null), f);
-    if crate::INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+    io.emit(&serde_json::to_value(&report).unwrap_or(Value::Null), f);
+    if context.interrupt.is_set() {
         return 130;
     }
-    u8::from(!report.ok)
+    i32::from(!report.ok)
 }
 
 /// The summary a person reads on stderr.
@@ -293,14 +301,14 @@ pub fn missing_engine(e: &ToolError) -> Option<String> {
 /// A tool failed because `id` isn't installed: ask whether to install it (size, licence, and for
 /// adb the terms), and install it when the answer is yes. `true` when it is there now, so the tool
 /// can be run again. Never installs without a terminal to ask at.
-pub fn offer_install(id: &str) -> bool {
+pub fn offer_install(context: &Context, id: &str, cancel: craft_anything_engine::CancelToken) -> bool {
     if !interactive() {
         eprintln!(
             "craft-anything-cli: --install-missing didn't install {id}: there is no terminal to ask at. Run `craft-anything-cli engines install --engine {id}` yourself."
         );
         return false;
     }
-    let (store, settings) = store_and_settings();
+    let (store, settings) = store_and_settings(context);
     let catalog = installer::catalog(&store);
     let Some(info) = catalog.engines.iter().find(|e| e.id == id) else {
         eprintln!("craft-anything-cli: {id} can't be installed for you on this computer. Install it by hand and set its path in Settings → Engines.");
@@ -326,7 +334,7 @@ pub fn offer_install(id: &str) -> bool {
         eprintln!("Not installed.");
         return false;
     }
-    let options = options_for(store, &settings, info.terms.is_some(), false);
+    let options = options_for(store, &settings, info.terms.is_some(), false, cancel);
     let printer = LinePrinter::new();
     let result = installer::install(&Selection::engine(id), &options, &|p| printer.engine_progress(p));
     printer.finish();

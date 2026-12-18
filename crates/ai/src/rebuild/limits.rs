@@ -25,6 +25,9 @@ pub const GOT_IT: &str = "Got it";
 pub(super) struct Facts {
     /// The builder is billed to an API key, so the spending limit holds it.
     pub key_billed: bool,
+    /// It is a coding agent on a key that takes no cap of its own: the limit is checked only between
+    /// its turns, so one turn may go over it (R5.3).
+    pub between_turns: bool,
     /// We run or set the builder's command time limit, so the person's ceiling holds it.
     pub commands_by_us: bool,
     /// The project's spending limit now; none: no limit.
@@ -88,6 +91,10 @@ fn limits_words(f: &Facts) -> Vec<String> {
     let mut out = Vec::new();
     if f.key_billed {
         out.push(match f.spending {
+            Some(limit) if f.between_turns => format!(
+                "a spending limit of {} (what API keys may be billed for its builds before a build stops and asks; it is checked between the builder's turns, so one turn may go over it)",
+                usd(limit)
+            ),
             Some(limit) => format!("a spending limit of {} (what API keys may be billed for its builds before a build stops and asks)", usd(limit)),
             None => "no spending limit (builds billed to an API key go on until you set one)".to_string(),
         });
@@ -277,7 +284,7 @@ mod tests {
     use super::*;
 
     fn facts(key_billed: bool, commands_by_us: bool, spending: Option<f64>) -> Facts {
-        Facts { key_billed, commands_by_us, spending, offer: 10.0, command_minutes: 120, command_from_settings: true }
+        Facts { key_billed, between_turns: false, commands_by_us, spending, offer: 10.0, command_minutes: 120, command_from_settings: true }
     }
 
     /// A builder no limit of ours holds is told so in the feed, never shown a card naming limits
@@ -288,6 +295,17 @@ mod tests {
             let Telling::Line(line) = telling(owed, &facts(false, false, None), false, true) else { panic!("{owed:?} asked") };
             assert!(line.contains("doesn't bill"), "{line}");
         }
+    }
+
+    /// R5.3: a coding agent on a key checked only between its turns is told one turn may go over
+    /// the limit; one held request by request isn't.
+    #[test]
+    fn an_agent_checked_between_turns_is_told_one_turn_may_go_over() {
+        let between = Facts { between_turns: true, ..facts(true, false, Some(10.0)) };
+        let Telling::Card(card) = telling(LimitsToTell::New, &between, false, true) else { panic!() };
+        assert!(card.detail.contains("one turn may go over"), "{}", card.detail);
+        let Telling::Card(held) = telling(LimitsToTell::New, &facts(true, false, Some(10.0)), false, true) else { panic!() };
+        assert!(!held.detail.contains("one turn may go over"), "{}", held.detail);
     }
 
     /// The changed-limits card never offers to raise or remove a limit the project has: only one

@@ -525,6 +525,7 @@ fn a_local_server_is_reachable_only_when_it_lists_models() {
     assert!(of("Real").is_ok(), "{reach:?}");
 }
 
+mod cancellation;
 pub(crate) mod requests;
 
 fn sse(events: &[Value]) -> String {
@@ -593,10 +594,10 @@ fn an_api_transcript_is_resumed_only_in_its_mode() {
     let path = dir.path().join("transcript.json");
     let history = vec![crate::model::Msg::user_text("a Deep conversation")];
     crate::context::save(&path, &history, true).unwrap();
-    assert!(h.start_builder(&entry, false, Some(path.clone()), true, None).unwrap().resumed(), "Deep continues a Deep transcript");
-    assert!(!h.start_builder(&entry, false, Some(path.clone()), false, None).unwrap().resumed(), "Clean room starts fresh");
+    assert!(h.start_builder(&entry, false, Some(path.clone()), true, None, None).unwrap().resumed(), "Deep continues a Deep transcript");
+    assert!(!h.start_builder(&entry, false, Some(path.clone()), false, None, None).unwrap().resumed(), "Clean room starts fresh");
     crate::context::save(&path, &history, false).unwrap();
-    assert!(!h.start_builder(&entry, false, Some(path), true, None).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
+    assert!(!h.start_builder(&entry, false, Some(path), true, None, None).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
 }
 
 /// Compare checks either position; enabled named and automatic chat choices still work.
@@ -2359,13 +2360,14 @@ fn openrouter_with_no_provider_for_tools_falls_back_to_the_text_protocol() {
     assert!(seen[1].body.get("provider").is_none() && seen[1].body.get("tools").is_none(), "the second asks in text: {}", seen[1].body);
 }
 
-/// #1213: with no max_tokens, OpenRouter holds the model's whole output limit against the key's
-/// credit and answers 402 with what it can afford; the request is sent once more capped at that.
+/// #1213: OpenRouter holds the answer bound's worth of output against the key's credit and answers
+/// 402 with what it can afford; the request is sent once more capped at that. Since R5.3 the first
+/// request carries the request's own bound.
 #[test]
 fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
     use crate::model::{Effort, Msg, Stop, TurnRequest};
     let messages = [Msg::user_text("hi")];
-    let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+    let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 64_000, tag: Default::default() };
     let refusal = |n: u64| {
         let message = format!(
             "This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford {n}. To increase, visit https://openrouter.ai/settings/credits and add more credits"
@@ -2380,7 +2382,7 @@ fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
     {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3, "one retry, then the cap is kept");
-        assert!(seen[0].body.get("max_tokens").is_none());
+        assert_eq!(seen[0].body["max_tokens"], 64_000, "the request's own bound");
         assert_eq!(seen[1].body["max_tokens"], 35063);
         assert_eq!(seen[2].body["max_tokens"], 35063, "the next turn doesn't ask for more again");
     }
@@ -2395,9 +2397,200 @@ fn openrouter_asks_again_for_an_answer_the_key_can_afford() {
         assert!(!crate::TurnFailure::from_api(&e).retryable());
         assert_eq!(seen.lock().unwrap().len(), 1, "not asked again");
     }
+    // R5.3: a key that could afford more than the request's own bound is asked for no more than it,
+    // as that is what the request's spending hold priced.
+    let (url, seen) = mock(vec![refusal(100_000), reply()]);
+    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "moonshotai/kimi-k3.1-pro");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert_eq!(seen.lock().unwrap()[1].body["max_tokens"], 64_000);
+    // A short request (the connection check asks for 2048) is asked again at its own bound, though
+    // that is under the minimum a builder's answer needs.
+    let short = TurnRequest { max_tokens: 2048, ..request.clone() };
+    let (url, seen) = mock(vec![refusal(10_000), reply()]);
+    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "moonshotai/kimi-k3.1-pro");
+    assert!(model.turn(&short, &mut |_| {}, &Stop::default()).is_ok());
+    assert_eq!(seen.lock().unwrap()[1].body["max_tokens"], 2048);
     // Only OpenRouter is asked again.
     let (url, seen) = mock(vec![refusal(35063), reply()]);
     let mut other = openai::OpenAi::compatible("Other", &url, Some("k".into()), "m");
     assert!(other.turn(&request, &mut |_| {}, &Stop::default()).is_err());
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// The answer bound a request sent, in whichever field it went.
+fn sent_bound(body: &Value) -> Option<u64> {
+    body.get("max_tokens").or_else(|| body.get("max_completion_tokens")).and_then(Value::as_u64)
+}
+
+fn bound_request(messages: &[crate::model::Msg]) -> crate::model::TurnRequest<'_> {
+    crate::model::TurnRequest { system: "S", messages, tools: &[], effort: crate::model::Effort::Low, max_tokens: 64_000, tag: Default::default() }
+}
+
+fn chat_reply() -> (u16, &'static str, String) {
+    (200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]})]))
+}
+
+fn refused(status: u16, message: &str) -> (u16, &'static str, String) {
+    (status, "application/json", json!({"error": {"message": message, "type": "invalid_request_error"}}).to_string())
+}
+
+/// R5.3: a remote OpenAI-compatible service is sent an answer bound no larger than the request's,
+/// which its spending hold priced; a server on this computer or its network is sent none, as
+/// nothing is held for it and a bound could cut a long local answer short.
+#[test]
+fn a_remote_service_is_held_to_the_requests_answer_bound_and_a_local_one_is_not() {
+    use crate::model::{Msg, Stop};
+    let messages = [Msg::user_text("hi")];
+    let request = bound_request(&messages);
+    for local in [false, true] {
+        let (url, seen) = mock(vec![chat_reply()]);
+        let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+        model.on_this_network = local;
+        assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+        let bound = sent_bound(&seen.lock().unwrap()[0].body);
+        if local {
+            assert_eq!(bound, None, "a local server gets no bound");
+        } else {
+            assert!(bound.is_some_and(|b| b <= u64::from(request.max_tokens)), "{bound:?}");
+        }
+    }
+}
+
+/// R5.3: a service that refuses `max_tokens` and names `max_completion_tokens` (as OpenAI's newer
+/// models do) is asked again with that field, and keeps it. One that refuses that field too is
+/// asked once more with no bound, and isn't asked about either field again.
+#[test]
+fn a_service_that_refuses_max_tokens_is_sent_max_completion_tokens_once() {
+    use crate::model::{Msg, Stop};
+    let messages = [Msg::user_text("hi")];
+    let request = bound_request(&messages);
+    let wants_other = || refused(400, "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.");
+    let (url, seen) = mock(vec![wants_other(), chat_reply(), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "one retry, then the field is kept");
+        for later in &seen[1..] {
+            assert!(later.body.get("max_tokens").is_none(), "{}", later.body);
+            assert!(later.body["max_completion_tokens"].as_u64().is_some_and(|b| b <= u64::from(request.max_tokens)), "{}", later.body);
+        }
+    }
+
+    // Neither field taken: one more ask without a bound, and none after it.
+    let refuses_both = refused(400, "Unrecognized request argument supplied: max_completion_tokens");
+    let (url, seen) = mock(vec![wants_other(), refuses_both, chat_reply(), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(seen[2..].iter().all(|s| sent_bound(&s.body).is_none()), "no bound once both are refused");
+
+    // A refusal that names neither field is returned as it was.
+    let (url, seen) = mock(vec![refused(400, "Invalid value for temperature"), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_err());
+    assert_eq!(seen.lock().unwrap().len(), 1, "not asked again");
+}
+
+/// R5.3: a service that says the bound is larger than it takes is asked again at the most it
+/// states, which is kept; said again, or said without a number, it is asked once more with no
+/// bound (its own limit is under ours), and never lowered twice.
+#[test]
+fn a_bound_the_service_says_is_too_large_is_lowered_to_what_it_states_once() {
+    use crate::model::{Msg, Stop};
+    let messages = [Msg::user_text("hi")];
+    let request = bound_request(&messages);
+    let too_large =
+        |most: u64| refused(400, &format!("max_tokens is too large: 64000. This model supports at most {most} completion tokens, whereas you provided 64000."));
+    let (url, seen) = mock(vec![too_large(16_384), chat_reply(), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "one retry, then the lower bound is kept");
+        let first = sent_bound(&seen[0].body).unwrap_or(0);
+        assert!(seen[1..].iter().all(|s| sent_bound(&s.body) == Some(16_384)), "the stated most");
+        assert!(first > 16_384);
+    }
+
+    // No number to read: asked again without a bound.
+    let (url, seen) = mock(vec![refused(400, "max_tokens is too large for this model"), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert_eq!(sent_bound(&seen.lock().unwrap()[1].body), None);
+
+    // The field still works after that: what OpenRouter then says the key can afford is sent.
+    let affords =
+        (402, "application/json", json!({"error": {"code": 402, "message": "You requested up to 131072 tokens, but can only afford 20000."}}).to_string());
+    let (url, seen) = mock(vec![refused(400, "max_tokens is too large for this model"), affords, chat_reply()]);
+    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert_eq!(sent_bound(&seen.lock().unwrap()[2].body), Some(20_000), "the affordable answer is asked for");
+
+    // Still too large after lowering: no second lowering, but one ask without a bound.
+    let (url, seen) = mock(vec![too_large(16_384), too_large(8_192), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(sent_bound(&seen[2].body), None, "lowered once, then no bound");
+    drop(seen);
+
+    // The same words as an error inside a stream, after text and usage arrived: the answer was
+    // already being written (and counted), so it isn't asked again.
+    let streamed = chat_sse(&[
+        json!({"choices":[{"delta":{"content":"partly"}}]}),
+        json!({"usage":{"prompt_tokens":10,"completion_tokens":5}}),
+        json!({"error":{"code":400,"message":"max_tokens is too large: 64000. This model supports at most 16384 completion tokens."}}),
+    ]);
+    let (url, seen) = mock(vec![(200, "text/event-stream", streamed), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_err());
+    assert_eq!(seen.lock().unwrap().len(), 1, "a streamed error isn't a refusal of the bound");
+}
+
+/// R5.3: a request too long for the model's context with the bound counted in is asked again
+/// without one: the room left is less than the bound, so the answer stays inside what was held.
+/// The next request is bounded again.
+#[test]
+fn a_bound_that_overflows_the_context_is_dropped_for_that_request_only() {
+    use crate::model::{Msg, Stop};
+    let messages = [Msg::user_text("hi")];
+    let request = bound_request(&messages);
+    let overflow = refused(
+        400,
+        "This model's maximum context length is 32768 tokens. However, you requested 70000 tokens (6000 in the messages, 64000 in the completion). Please reduce the length of the messages or completion.",
+    );
+    let (url, seen) = mock(vec![overflow, chat_reply(), chat_reply()]);
+    let mut model = openai::OpenAi::compatible("Service", &url, Some("k".into()), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(sent_bound(&seen[0].body).is_some());
+    assert_eq!(sent_bound(&seen[1].body), None);
+    assert!(sent_bound(&seen[2].body).is_some(), "the next request is bounded again");
+    drop(seen);
+
+    // On OpenRouter the request without a bound is held at the model's whole output limit and can
+    // be refused for credit: the answer it can afford is then what is asked for, bound and all.
+    let affords = |n: u64| {
+        let message = format!("This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only afford {n}.");
+        (402, "application/json", json!({"error": {"code": 402, "message": message}}).to_string())
+    };
+    let overflow = refused(
+        400,
+        "This model's maximum context length is 32768 tokens. However, you requested 70000 tokens (6000 in the messages, 64000 in the completion).",
+    );
+    let (url, seen) = mock(vec![overflow, affords(20_000), chat_reply()]);
+    let mut model = openai::OpenAi::openrouter(Some(&url), "k".into(), "m");
+    assert!(model.turn(&request, &mut |_| {}, &Stop::default()).is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(sent_bound(&seen[1].body), None);
+    assert_eq!(sent_bound(&seen[2].body), Some(20_000), "the affordable cap is sent");
 }

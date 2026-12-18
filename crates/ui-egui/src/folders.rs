@@ -398,8 +398,165 @@ mod tests {
         // Stale `Done::Projects` snapshot arriving after "Stop listing" must not put the unlisted
         // folder's project back into `app.projects`, while still keeping listed projects visible.
         app.remove_project_folder(&ws.root);
-        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects(vec![ws.clone(), listed_ws.clone()])) });
+        app.handle_done(crate::jobs::Finished {
+            job: 99,
+            result: Ok(crate::Done::Projects { projects: vec![ws.clone(), listed_ws.clone()], active: None, read: app.projects_read }),
+        });
         assert!(!app.projects.iter().any(|p| p.root == ws.root), "stale Done::Projects snapshot must not re-add unlisted project");
         assert!(app.projects.iter().any(|p| p.root == listed_ws.root), "still-listed project remains in sidebar");
+    }
+
+    /// Two reads can begin from the same workspace and finish out of order. The older one must
+    /// not put its older list or active entry back after the newer one applied.
+    #[test]
+    fn done_projects_ignores_a_read_that_began_before_the_newest_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        app.workspace = Some(ws.clone());
+        app.projects = vec![ws.clone()];
+        // The newest read has begun; the older one started just before it, from the same workspace.
+        app.projects_read = 2;
+
+        let mut older = ws.clone();
+        older.manifest.note = "older".into();
+        let mut newer = ws.clone();
+        newer.manifest.note = "newer".into();
+        app.handle_done(crate::jobs::Finished {
+            job: 99,
+            result: Ok(crate::Done::Projects { projects: vec![older], active: Some(Box::new(ws.clone())), read: 1 }),
+        });
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.note, ws.manifest.note, "the older read doesn't replace the workspace");
+        assert!(app.projects.iter().all(|w| w.manifest.note != "older"), "nor the project list");
+
+        app.handle_done(crate::jobs::Finished {
+            job: 99,
+            result: Ok(crate::Done::Projects { projects: vec![newer], active: Some(Box::new(ws.clone())), read: 2 }),
+        });
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.note, "newer", "the newest read applies");
+        assert!(app.projects.iter().any(|w| w.manifest.note == "newer"));
+    }
+
+    /// A write to the open project keeps projects reads from seeing the file before it: a read
+    /// already under way is dropped, none starts while the write runs, and one starts after.
+    #[test]
+    fn a_project_write_stops_project_reads_until_it_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        app.workspace = Some(ws.clone());
+        app.refresh_projects();
+        let read = app.projects_read;
+        let jobs = app.jobs.list.len();
+
+        // The app starts a write to the open project.
+        app.workspace_writes.insert(99);
+        app.refresh_projects();
+        assert!(app.projects_read > read, "the read under way is invalidated");
+        assert_eq!(app.jobs.list.len(), jobs, "no read starts while the project is being written");
+
+        // The read that began before the write finishes now; it can't apply its older list.
+        let mut stale = ws.clone();
+        stale.manifest.note = "before the save".into();
+        app.handle_done(crate::jobs::Finished {
+            job: 98,
+            result: Ok(crate::Done::Projects { projects: vec![stale], active: Some(Box::new(ws.clone())), read }),
+        });
+        assert!(app.projects.iter().all(|p| p.manifest.note != "before the save"), "the older read doesn't apply");
+
+        // The write finished: one read starts now, from the project as it is.
+        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Nothing) });
+        assert_eq!(app.jobs.list.len(), jobs + 1, "the read starts after the write");
+        assert!(app.jobs.list.iter().any(|j| j.title == "Read projects"), "the new read is running");
+    }
+
+    /// A project-list write is tracked for any project; a read-only tool, a pin copy, or a call
+    /// naming no project must not hold the projects list back.
+    #[test]
+    fn only_project_list_writes_are_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let other = Workspace::create(&projects, "Other", "Make other", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        app.workspace = Some(ws.clone());
+
+        assert!(app.changes_project_list("project_approvals_set", &serde_json::json!({"project": ws.root})));
+        assert!(app.changes_project_list("project_questions_set", &serde_json::json!({"project": ws.root})));
+        assert!(
+            !app.changes_project_list("project_pin_create", &serde_json::json!({"project": ws.root, "estimate": true})),
+            "a pin-size estimate doesn't change the project list"
+        );
+        assert!(!app.changes_project_list("project_list", &serde_json::json!({"project": ws.root})), "a read-only tool isn't a write");
+        assert!(
+            app.changes_project_list("project_approvals_set", &serde_json::json!({"project": other.root})),
+            "another project's manifest changes the list too"
+        );
+        assert!(!app.changes_project_list("project_approvals_set", &serde_json::json!({})), "no project named");
+    }
+
+    /// The disk listing stays authoritative when the open project was deleted outside the app:
+    /// `Done::Projects` doesn't put the cached workspace back into the sidebar.
+    #[test]
+    fn done_projects_does_not_re_add_an_externally_deleted_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let other = Workspace::create(&projects, "Other", "Make other", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        app.workspace = Some(ws.clone());
+        app.projects = vec![ws.clone(), other.clone()];
+        std::fs::remove_dir_all(&ws.root).unwrap();
+
+        let read = app.projects_read;
+        app.handle_done(crate::jobs::Finished {
+            job: 99,
+            result: Ok(crate::Done::Projects { projects: vec![other.clone()], active: Some(Box::new(ws.clone())), read }),
+        });
+        assert!(app.projects.iter().all(|p| p.root != ws.root), "the externally deleted project isn't re-added");
+        assert!(app.projects.iter().any(|p| p.root == other.root), "the disk list still applies");
+        assert!(app.workspace.is_some(), "the open workspace stays as it is");
+    }
+
+    /// A refreshed active project from Done::Projects becomes the open workspace, so a reopen
+    /// keeps its newer manifest instead of the older in-memory copy.
+    #[test]
+    fn done_projects_refreshes_the_active_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        app.workspace = Some(ws.clone());
+
+        let mut disk = Workspace::open(&ws.root).unwrap();
+        disk.set_person(|m| m.note = "fresh".into()).unwrap();
+        let refreshed = Workspace::open(&ws.root).unwrap();
+
+        app.handle_done(crate::jobs::Finished {
+            job: 99,
+            result: Ok(crate::Done::Projects { projects: vec![refreshed], active: Some(Box::new(ws.clone())), read: app.projects_read }),
+        });
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.note, "fresh", "Done::Projects refreshes the open workspace");
+    }
+
+    /// A refresh that began before the active workspace changed must not replace that change.
+    #[test]
+    fn done_projects_rejects_a_snapshot_taken_before_the_active_workspace_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let ws = Workspace::create(&projects, "Notes", "Make notes", TargetRef::None).unwrap();
+        let mut app = make_app(&projects, Vec::new());
+        let snapshot = ws.clone();
+        let mut changed = ws.clone();
+        changed.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
+        app.workspace = Some(changed);
+        let stale = ws.clone();
+
+        let read = app.projects_read;
+        app.handle_done(crate::jobs::Finished { job: 99, result: Ok(crate::Done::Projects { projects: vec![stale], active: Some(Box::new(snapshot)), read }) });
+        assert_eq!(app.workspace.as_ref().unwrap().manifest.asset_budget_usd, 42.0, "the changed active workspace isn't replaced by the older read");
+        assert!(app.projects_read > read, "a changed workspace is read again so its newer saved entry arrives");
     }
 }

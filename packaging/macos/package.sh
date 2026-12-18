@@ -63,11 +63,25 @@ fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
+case "$ARCH" in
+  universal) want_archs="arm64 x86_64" ;;
+  aarch64)   want_archs="arm64" ;;
+  x86_64)    want_archs="x86_64" ;;
+esac
 for bin in "${BINS[@]}"; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
-  lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  if [[ "${#inputs[@]}" -eq 1 ]]; then
+    cp "${inputs[0]}" "$WORK/bin/$bin"
+  else
+    lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  fi
   lipo -info "$WORK/bin/$bin"
+  have_archs="$(lipo -archs "$WORK/bin/$bin" | tr ' ' '\n' | awk 'NF' | sort | paste -sd ' ' -)"
+  if [[ "$have_archs" != "$want_archs" ]]; then
+    echo "error: $bin architectures mismatch (want: $want_archs, has: $have_archs)" >&2
+    exit 1
+  fi
 done
 
 # ---- signing helpers ---------------------------------------------------------------------------
@@ -179,10 +193,29 @@ if ! codesign --verify --strict --deep --verbose=2 "$MOUNT/Craft Anything.app"; 
   hdiutil_retry detach detach "$MOUNT" >/dev/null || true
   exit 1
 fi
-if [[ "$HAS_CLI" = 1 ]] && ! "$MOUNT/Craft Anything.app/Contents/MacOS/craft-anything-cli" --version; then
-  echo "error: the app in the DMG has no working craft-anything-cli beside its executable" >&2
-  hdiutil_retry detach detach "$MOUNT" >/dev/null || true
-  exit 1
+smoke_version() {
+  local bin="$1" host_arch
+  host_arch="$(uname -m)"
+  if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$host_arch" = arm64 ) || ( "$ARCH" = x86_64 && "$host_arch" = x86_64 ) ]]; then
+    "$bin" --version
+  elif [[ "$ARCH" = x86_64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+    arch -x86_64 "$bin" --version
+  else
+    warn "macOS: skipped $(basename "$bin") --version (cannot execute $ARCH binary on $host_arch host without Rosetta)"
+  fi
+}
+
+if [[ "$HAS_CLI" = 1 ]]; then
+  if [[ ! -x "$MOUNT/Craft Anything.app/Contents/MacOS/craft-anything-cli" ]]; then
+    echo "error: the app in the DMG has no executable craft-anything-cli beside its executable" >&2
+    hdiutil_retry detach detach "$MOUNT" >/dev/null || true
+    exit 1
+  fi
+  if ! smoke_version "$MOUNT/Craft Anything.app/Contents/MacOS/craft-anything-cli"; then
+    echo "error: the app in the DMG has no working craft-anything-cli beside its executable" >&2
+    hdiutil_retry detach detach "$MOUNT" >/dev/null || true
+    exit 1
+  fi
 fi
 hdiutil_retry detach detach "$MOUNT" >/dev/null
 if [[ "$NOTARIZE" = 1 ]]; then
@@ -208,12 +241,12 @@ if [[ "$HAS_CLI" = 1 ]]; then
   # notarytool accepts a zip of the bare binary. A bare Mach-O can't carry a stapled ticket, so
   # Gatekeeper looks the notarization up online when a quarantined copy first runs.
   if [[ "$NOTARIZE" = 1 ]]; then notarize "$CLI_ZIP"; fi
-  "$WORK/bin/craft-anything-cli" --version
+  smoke_version "$WORK/bin/craft-anything-cli"
 else
   warn "apps/craft-anything-cli is not in this workspace: no CLI zip"
   rm -f "$CLI_ZIP"
 fi
 
-"$WORK/bin/craft-anything" --version
+smoke_version "$WORK/bin/craft-anything"
 echo "==> done (check the artifacts as shipped with packaging/macos/verify.sh --arch $ARCH)"
 ls -lh "$DIST"/craft-anything*-"$VERSION"-macos-"$ARCH".*

@@ -17,7 +17,7 @@ const WORKED: &str = concat!(
 
 /// A stand-in Claude Code: every run appends its prompt (stdin) to `prompts` and a line to
 /// `attempts`, then runs `body`, a shell fragment in which `$n` is this run's number from 1.
-fn stand_in(ws: &Workspace, body: &str) -> crate::cli_agents::CliConversation {
+pub(super) fn stand_in(ws: &Workspace, body: &str) -> crate::cli_agents::CliConversation {
     let program = ws.root.join("agent-stand-in.sh");
     let script =
         format!("#!/bin/sh\ncat >> prompts\nprintf '\\n===\\n' >> prompts\nprintf 'attempt\\n' >> attempts\nn=$(wc -l < attempts | tr -d ' ')\n{body}\n");
@@ -40,11 +40,11 @@ fn stand_in(ws: &Workspace, body: &str) -> crate::cli_agents::CliConversation {
 }
 
 /// Print `line` (one JSON line each) from the script.
-fn say(lines: &str) -> String {
+pub(super) fn say(lines: &str) -> String {
     lines.lines().map(|l| format!("printf '%s\\n' '{l}'\n")).collect()
 }
 
-fn project() -> (tempfile::TempDir, Workspace) {
+pub(super) fn project() -> (tempfile::TempDir, Workspace) {
     let dir = tempfile::tempdir().unwrap();
     let ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
     std::fs::create_dir_all(ws.app_dir()).unwrap();
@@ -181,10 +181,11 @@ fn a_paused_turn_is_never_sent_again() {
     let stop = worker.stop.clone();
     // Pause once the stand-in has started, not after a fixed delay: on a busy machine the turn's
     // own setup took longer than the delay, so it was stopped before it was sent (no attempt).
+    // Wait for the whole attempt line: the shell creates the file before it writes the line.
     let started = ws.root.join("attempts");
     let pause = std::thread::spawn(move || {
         let give_up = std::time::Instant::now() + Duration::from_secs(15);
-        while !started.exists() && std::time::Instant::now() < give_up {
+        while !std::fs::read_to_string(&started).is_ok_and(|s| s.ends_with('\n')) && std::time::Instant::now() < give_up {
             std::thread::sleep(Duration::from_millis(20));
         }
         stop.cancel();

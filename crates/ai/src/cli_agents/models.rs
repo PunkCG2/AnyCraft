@@ -172,6 +172,9 @@ const STARTING_PAUSE: Duration = Duration::from_secs(2);
 /// How long a private server gets to say where it listens, and then to load its models (#2372).
 const SERVER_START: Duration = Duration::from_secs(10);
 const CATALOGUE_WAIT: Duration = Duration::from_secs(10);
+/// How long a non-empty list must stay the same before it is the answer: OpenCode 2.4+ fills the
+/// catalogue in stages, and its built-in-only stage was seen lasting about 0.4 s (#2876).
+const CATALOGUE_SETTLE: Duration = Duration::from_secs(1);
 
 /// OpenCode 2.4 answers a new private server's first model list before its models have loaded, so a
 /// one-shot `--standalone` list is always empty (#2372). Locally, with no server the person chose,
@@ -204,9 +207,10 @@ fn from_private_server(config: &BackendConfig, options: &BackendOptions, directo
     found
 }
 
-/// Read where the started server listens and its password, then ask it until its models arrive.
-/// A successful empty list is the answer once [`CATALOGUE_WAIT`] is up; with no successful answer
-/// by then, the last "still starting" or timed-out request's error is.
+/// Read where the started server listens and its password, then ask it until a non-empty model
+/// list has stayed the same for [`CATALOGUE_SETTLE`]. Once [`CATALOGUE_WAIT`] is up, the latest
+/// non-empty list is the answer, else a successful empty one; with no successful answer by then,
+/// the last "still starting" or timed-out request's error is.
 fn ask_private_server(
     server: &mut craft_anything_platform::RunningProcess,
     rx: &std::sync::mpsc::Receiver<String>,
@@ -233,15 +237,36 @@ fn ask_private_server(
     let (Some(url), Some(password)) = (url, password) else { return Ok(None) };
     let at_server = BackendOptions { args: vec!["--server".into(), url], ..options.clone() };
     let until = std::time::Instant::now() + CATALOGUE_WAIT;
+    // OpenCode 2.4+ fills a new server's catalogue in stages (its own models, then the person's
+    // providers), so a list is the answer once it has stopped changing (#2876).
+    let mut last: Option<(Vec<AgentModel>, std::time::Instant)> = None;
     loop {
         let left = until.saturating_duration_since(std::time::Instant::now()).max(Duration::from_secs(1));
         let answer = match query_once(config, &at_server, directory, stop, Some((&password, left))) {
             Ok(out) => Ok(parse_models(&out.stdout)?),
             Err(e) if still_starting(&e) || e.code == ErrorCode::TimedOut => Err(e),
+            // A list already seen while waiting for it to settle beats a later failure, but not a stop
+            // (which can surface as the killed query's own failure).
+            Err(_) if last.is_some() => {
+                stop.check()?;
+                return Ok(last.map(|(models, _)| models));
+            }
             Err(e) => return Err(e),
         };
-        if answer.as_ref().is_ok_and(|m| !m.is_empty()) || std::time::Instant::now() >= until {
-            return answer.map(Some);
+        let out_of_time = std::time::Instant::now() >= until;
+        if let Ok(models) = &answer
+            && !models.is_empty()
+        {
+            let since = match last.take() {
+                Some((seen, at)) if &seen == models => at,
+                _ => std::time::Instant::now(),
+            };
+            if out_of_time || since.elapsed() >= CATALOGUE_SETTLE {
+                return answer.map(Some);
+            }
+            last = answer.ok().map(|models| (models, since));
+        } else if out_of_time {
+            return last.map_or_else(|| answer.map(Some), |(models, _)| Ok(Some(models)));
         }
         pause(stop, Duration::from_millis(250))?;
     }
@@ -556,7 +581,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("tries")).unwrap(), "xx");
     }
 
-    /// #2372: a private server's first list is empty until its models load; it is asked until they arrive.
+    /// #2372, #2876: a private server's list is empty at first, then holds only OpenCode's own
+    /// models before the person's providers load; it is asked until the list stops changing.
     #[cfg(unix)]
     #[test]
     fn a_private_server_is_asked_until_its_models_have_loaded() {
@@ -565,13 +591,16 @@ mod tests {
         let program = dir.path().join("opencode");
         let script = "#!/bin/sh\ncase \"$1\" in\nserve) echo 'server listening on http://127.0.0.1:9'; echo 'server password pw'; exec sleep 30;;\n\
             api) [ \"$3\" = --server ] && [ \"$OPENCODE_SERVER_PASSWORD\" = pw ] || exit 9; printf x >> tries\n\
-            if [ \"$(cat tries)\" = x ]; then echo '{\"data\":[]}'; else cat models.json; fi;;\nesac\n";
+            case \"$(cat tries)\" in x) echo '{\"data\":[]}';; xx) cat built-in.json;; *) cat models.json;; esac;;\nesac\n";
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
-        std::fs::write(dir.path().join("models.json"), json!({"data":[model("m",true,"chat", &[])]}).to_string()).unwrap();
-        assert_eq!(discover(&config(), &options, Some(dir.path()), &Stop::default()).unwrap()[0].id, "test/m");
-        assert_eq!(std::fs::read_to_string(dir.path().join("tries")).unwrap(), "xx", "the empty first answer isn't the list");
+        std::fs::write(dir.path().join("built-in.json"), json!({"data":[model("free",true,"chat", &[])]}).to_string()).unwrap();
+        let all = json!({"data":[model("free",true,"chat", &[]), model("mine",true,"chat", &[])]});
+        std::fs::write(dir.path().join("models.json"), all.to_string()).unwrap();
+        let ids: Vec<String> = discover(&config(), &options, Some(dir.path()), &Stop::default()).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["test/free", "test/mine"], "neither the empty nor the built-in-only list is the answer");
+        assert!(std::fs::read_to_string(dir.path().join("tries")).unwrap().len() >= 4, "asked again after the full list first came");
     }
 
     /// Only OpenCode's typed "still starting" answer is asked again, not any failure.

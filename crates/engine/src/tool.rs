@@ -28,6 +28,9 @@ bitflags! {
         /// Its result carries content taken from the target (decompiled text, strings, bytes,
         /// rows, plist values): clients are told to treat it as untrusted data.
         const CARRIES_TARGET_CONTENT = 1 << 10;
+        /// Changes the project's saved entry or membership: its `craft.json`, or adds/removes its
+        /// folder. A project list must be read again, unlike a write inside the project.
+        const MUTATES_PROJECT = 1 << 11;
     }
 }
 

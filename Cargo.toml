@@ -10,11 +10,11 @@ rust-version = "1.97"
 repository = "https://github.com/storytold/craft-anything"
 
 [workspace.dependencies]
-craft-evm = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-java-class = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-android-res = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-har = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-pcap = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
+craft-evm = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-java-class = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-android-res = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-har = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-pcap = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
 # internal
 craft-anything-evidence = { path = "crates/evidence" }
 craft-anything-formats = { path = "crates/formats" }
@@ -32,30 +32,30 @@ craft-anything-testkit = { path = "crates/testkit" }
 
 # external
 # Shared unwrapped standard Base64 encoding; decoding keeps format-specific validation.
-craft-mime = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
+craft-mime = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
 # Lenient ZIP inspection with all existing compression methods and serialized listings.
-craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b", features = ["lenient", "lenient-bzip2", "lenient-lzma", "lenient-zstd", "serde"] }
+craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678", features = ["lenient", "lenient-bzip2", "lenient-lzma", "lenient-zstd", "serde"] }
 # Shared bounded TAR/CPIO listing, including current compatibility fixes.
-craft-tar = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b", features = ["serde"] }
+craft-tar = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678", features = ["serde"] }
 # XML plist reader; prerequisite craft-libs #1633 (repin after merge).
-craft-elf = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b", features = ["serde"] }
-craft-pe = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b", features = ["serde"] }
-craft-macho = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b", features = ["serde"] }
-craft-jsonc = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-sourcemap = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-wasm = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-plist = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-sniff = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-dex = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-pkcs7 = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-sqlite = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-jsonrpc = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-dds = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b", default-features = false, features = ["webp"] }
-craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-update = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
-craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "32764922248316a8888aa68721cda80c368d505b" }
+craft-elf = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678", features = ["serde"] }
+craft-pe = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678", features = ["serde"] }
+craft-macho = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678", features = ["serde"] }
+craft-jsonc = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-sourcemap = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-wasm = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-plist = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-sniff = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-dex = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-pkcs7 = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-sqlite = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-jsonrpc = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-dds = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678", default-features = false, features = ["webp"] }
+craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-update = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -114,8 +114,17 @@ opt-level = 2
 debug = false
 
 [profile.dev]
-opt-level = 1
+opt-level = 0
 debug = "line-tables-only"
+
+# Keep JS parser crate at opt-level = 1 to preserve its bounded PARSE_STACK thread budget.
+[profile.dev.package.craft-anything-js]
+opt-level = 1
+
+# Keep the evidence crate at opt-level = 1: at opt-level = 0 the larger stack frames make
+# canonical::tests::deep_nesting_is_bounded overflow the stack on the Ubuntu gate.
+[profile.dev.package.craft-anything-evidence]
+opt-level = 1
 
 [profile.release]
 lto = "thin"

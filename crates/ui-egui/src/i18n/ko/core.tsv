@@ -411,6 +411,7 @@ Export a report (Markdown)	보고서 내보내기 (Markdown)
 Export captured scripts	캡처한 스크립트 내보내기
 Export evidence	근거 내보내기
 Export report	보고서 내보내기
+Export the observed API as OpenAPI	관찰된 API를 OpenAPI로 내보내기
 Extended	확장
 Extract an archive	압축 파일 풀기
 Extract firmware	펌웨어 추출

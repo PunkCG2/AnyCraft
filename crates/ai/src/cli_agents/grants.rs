@@ -79,6 +79,15 @@ pub fn shell_limit(config: &BackendConfig) -> ShellLimit {
     }
 }
 
+/// Whether a builder on `config` can call Craft Anything's tools, so its `build_command_run`
+/// commands keep the person's limit even when its own shell doesn't (#2973).
+pub fn has_tool_server(config: &BackendConfig) -> bool {
+    match config.kind {
+        BackendKind::AgentCli => grants(AgentAdapters::built_in().for_agent(&config.model).as_ref()).tool_server.given(),
+        _ => true,
+    }
+}
+
 /// How a run reaches the agent by default: its arguments and environment, or an ACP session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Path {

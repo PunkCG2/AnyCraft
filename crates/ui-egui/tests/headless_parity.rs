@@ -242,6 +242,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("deliver", "continues send_message after its attachments are copied"),
     ("renderer_choice_set_aside", "native startup says the chosen renderer was set aside; the start decides it, not a document action"),
     ("show_update_outcome_on_start","native startup queues the previous helper result for the first window frame; no document action"),
+    ("check_for_updates_on_start", "native startup queues the release check Help ▸ Check for Updates runs, for Home's notice; no document action"),
     ("load_agent_model_catalog", "worker dispatch shared by the model picker and its reload action"),
     ("check_backend_keys", "a worker that fills the saved-key status rows"),
     ("stuck_banner", "draws what the lock watchdog found; `sync::problems` and its log are the headless side"),
@@ -269,7 +270,7 @@ const PLUMBING: &[(&str, &str)] = &[
     ("read_conversation", "requests an existing project's display snapshot without changing its conversation"),
     ("read_conversation_from", "dispatches receipt projection for an existing conversation snapshot"),
     ("remember_queued_user", "keeps the waiting request visible until its run adopts it"),
-    ("poll_run", "polling"), ("launch", "part of start_run: RunSet::start, the queue rebuild_start uses too"),
+    ("poll_run", "polling"), ("launch", "part of start_run: RunSet::start, the queue rebuild_start uses too"), ("clear_last_run", "part of launch: forgets the displayed and saved tally for a new attempt"),
     ("thumb_ready", "a job's result"), ("thumb", "drawing"), ("refresh_side_panel", "a view tally"),
     ("previews", "drawing"), ("preview", "drawing"), ("preview_ready", "a job's result"),
 ];

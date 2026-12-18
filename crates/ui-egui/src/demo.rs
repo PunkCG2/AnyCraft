@@ -1,5 +1,8 @@
 //! Sample data for the offscreen snapshot and UI tests: a tiny fake program, a few evidence records
-//! and a conversation. Nothing here touches the disk or the network.
+//! and a conversation. Nothing here touches the network, nor the disk outside a test temp folder.
+//!
+//! For tests and the `snapshot` example only, never the app: a demo engine's folders live in the
+//! engine's test run folder, and making one starts the sweep of ended test processes' folders.
 
 use crate::state::{CenterTab, ChatItem, Fill, RailKind, RightTab, Screen};
 use crate::{CraftApp, TargetInfo};
@@ -99,11 +102,12 @@ fn strings_evidence() -> Option<Evidence> {
 }
 
 /// A unique folder under the system temp folder so demo and UI test sessions never touch the
-/// person's real config directory or collide across calls or parallel test processes.
+/// person's real config directory or collide across calls or parallel test processes. It is
+/// inside this process's own test run folder, which a later test process removes once this one
+/// has ended (only tests and the snapshot tool make demo engines). The folder itself is made
+/// only when something is written there.
 fn isolated_demo_dir(kind: &str) -> PathBuf {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("craft-anything-demo-{kind}-{}-{now}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+    craft_anything_engine::testing::temp_dir().join(kind)
 }
 
 /// An engine with the sample program open and a few findings in the ledger.
@@ -268,6 +272,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             not_working_checks: 0,
             decompiled: false,
             website_language: None,
+            build_stage: None,
         },
     }
 }

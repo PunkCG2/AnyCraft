@@ -109,7 +109,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Give a project a new name (its folder stays where it is).",
             beginner: "Renames something you're making.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<RenameParams>,
             run: project_rename,
@@ -131,7 +131,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Copy a project beside it under a new name, to try something else from where it is: what was built, the pictures of the original and the study come along; the conversation, questions and usage don't, and neither do dependencies or compiler output (the next build makes them again). An app edited in place is copied into the copy's app/ folder.",
             beginner: "Makes a copy to try something different.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<DuplicateParams>,
             run: project_duplicate,
@@ -142,7 +142,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Delete a project: everything Craft Anything made in its folder (its records, checks, and what was built in app/). The person's own files stay (an app edited in place, the files a project started from). Can't be undone, so `confirm` must be true; stop a build first.",
             beginner: "Deletes something you made. Your own files are kept.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<DeleteParams>,
             run: project_delete,
@@ -153,7 +153,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Choose whether the builder's questions (core_person_ask) in a project are shown to the person to answer (`ask`) or answered with \"decide yourself and say what you chose\" (`decide`); `default` follows the app's setting (`questions` in settings, which follows Auto mode until set). With no mode, says what applies now. Takes effect from the builder's next question, also mid-build.",
             beginner: "Chooses whether the builder asks you or decides by itself.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<QuestionsParams>,
             run: project_questions_set,
@@ -164,7 +164,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Choose, for one kind of builder action in a project, whether it goes ahead (`allow`), waits for the person's OK on a card (`ask`) or is refused (`refuse`); `default` follows Auto mode. Kinds: `web` (reading websites, searching), `commands` (outside the usual build commands), `outside_files` (changing files outside the project), `publish` (git push, npm publish, gh pr create…), `delete_outside`, `system` (system changes and files, Craft Anything's own records), `other_tools`. With no kind, says what every kind gets now. Takes effect from the builder's next action, also mid-build. Only the person changes these: an agent's call may only make a kind stricter.",
             beginner: "Chooses what the builder may do without asking you.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<ApprovalsParams>,
             run: project_approvals_set,
@@ -175,7 +175,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "The person is happy with the build as it is (#210): its status becomes Ready and the conversation says they called it done, so a paused, stopped or failed build no longer offers to carry on. Everything so far is kept, and a new message carries on from here. It doesn't stop a build that is still running: pause it first.",
             beginner: "Keeps the build as it is and stops offering to carry on.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<FinishParams>,
             run: project_build_finish,
@@ -186,7 +186,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Set what a project may spend on generated pictures and 3D models (US dollars), or read it with no amount. Shows what's been spent so far. Only the person raises it: an agent's call may only read or lower it.",
             beginner: "Changes how much a project may spend on generated art.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<BudgetParams>,
             run: project_assets_budget,
@@ -197,7 +197,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Set what a project's builds billed to an API key may spend (US dollars) before the build stops and asks, remove the limit with no_limit, or read it with neither. Shows what API keys have been billed for its builds so far. Subscription and local-model builds don't count against it. Only the person raises or removes it: an agent's call may only read or lower it.",
             beginner: "Changes how much a project's builds may spend on an API key.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<BuildBudgetParams>,
             run: project_build_budget,
@@ -208,7 +208,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Set the most minutes (1 to 480) one of the builder's own shell commands may run in a project, go back to the limit in Settings with from_settings, or read it with neither. A command that names no limit stops after 20 minutes, or at this limit if it is lower. Only the person raises it: an agent's call may only read or lower the limit in effect.",
             beginner: "Changes how long one of a project's build commands may run.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<CommandLimitParams>,
             run: project_command_limit,
@@ -219,7 +219,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Turn on or off whether the builder may generate pictures and 3D models for a project (paid per asset from its asset budget, and only with an asset provider's key), or read it with no value. Off until the person turns it on: an agent's call may only read it or turn it off.",
             beginner: "Chooses whether your game may get generated pictures and 3D models.",
             toolset: Toolset::Projects,
-            effects: Effects::WRITES_FILESYSTEM,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
             requires: Requires::Nothing,
             input_schema: schema_of::<AllowAssetsParams>,
             run: project_assets_allow,
@@ -964,6 +964,27 @@ mod tests {
     use crate::workspace::TargetRef;
     use crate::{CallOptions, Caller, Engine};
 
+    /// The project-list writers declare the effect that makes the app read the list again; tools
+    /// that write inside a project without changing its `craft.json` don't hold the list back.
+    #[test]
+    fn project_list_writers_declare_the_project_effect() {
+        let writers = [
+            "project_rename",
+            "project_duplicate",
+            "project_delete",
+            "project_questions_set",
+            "project_approvals_set",
+            "project_build_finish",
+            "project_assets_budget",
+            BUILD_BUDGET_TOOL,
+            COMMAND_LIMIT_TOOL,
+            "project_assets_allow",
+        ];
+        for spec in specs() {
+            assert_eq!(spec.effects.contains(Effects::MUTATES_PROJECT), writers.contains(&spec.id), "{}", spec.id);
+        }
+    }
+
     /// #210: "enough now". A paused build becomes Ready, says so in its conversation, and keeps
     /// everything it had.
     #[test]
@@ -1045,6 +1066,21 @@ mod tests {
         std::fs::write(ws.root.join(USAGE_FILE), br#"{"version":1,"cost_usd":2.5,"priced":true}"#).unwrap();
         let known = show();
         assert_eq!((known["usage_unreadable"].clone(), known["usage"]["cost_usd"].clone()), (json!(false), json!(2.5)), "{known}");
+    }
+
+    /// CLI and MCP see the latest run's tally through project_show, so the line isn't app-only.
+    #[test]
+    fn a_projects_last_run_is_shown_to_cli_and_mcp() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Snake", "A snake game", TargetRef::None).unwrap();
+        std::fs::write(
+            ws.root.join(USAGE_FILE),
+            br#"{"version":3,"input_tokens":17,"output_tokens":9,"last_run":{"turns":1,"input_tokens":17,"output_tokens":9,"tokens_incomplete":false,"cost_usd":0.25,"api_billed_usd":0.25,"priced":true,"unpriced":false}}"#,
+        )
+        .unwrap();
+        let e = Engine::new(crate::testing::session());
+        let show = e.call("project_show", json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap().to_json()["result"].clone();
+        assert_eq!((show["usage"]["last_run"]["turns"].as_u64(), show["usage"]["last_run"]["input_tokens"].as_u64()), (Some(1), Some(17)), "{show}");
     }
 
     #[test]

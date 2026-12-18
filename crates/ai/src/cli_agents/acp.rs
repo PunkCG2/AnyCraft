@@ -205,7 +205,13 @@ pub struct AcpCore {
     /// The saved session a builder's turn was to continue couldn't be had, so the run starts a
     /// new one from the brief instead ([`crate::Conversation::session_lost`]).
     lost: bool,
+    /// The agent's thought so far, which arrives in pieces: each whole line is said as one status,
+    /// and the rest when anything else comes from the agent ([`AcpCore::think`]).
+    thought: String,
 }
+
+/// A thought this long with no line break is said as it is, so one never waits without end.
+const LONGEST_THOUGHT: usize = 2000;
 
 impl AcpCore {
     pub fn new(backend: &str, agent: &str, agent_name: &str, cwd: PathBuf, mcp: McpCommand, resume: Option<String>) -> Self {
@@ -237,6 +243,7 @@ impl AcpCore {
             auth: None,
             can_load: false,
             lost: false,
+            thought: String::new(),
         }
     }
 
@@ -375,7 +382,10 @@ impl AcpCore {
     pub fn line(&mut self, line: &str) -> Vec<Out> {
         let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { return Vec::new() };
         let method = msg.get("method").and_then(Value::as_str);
-        match (method, msg.get("id")) {
+        // Anything but more of a thought ends the thought, before what it brings.
+        let thinking = method == Some("session/update") && msg.pointer("/params/update/sessionUpdate").and_then(Value::as_str) == Some("agent_thought_chunk");
+        let mut out = if thinking { Vec::new() } else { self.end_thought() };
+        out.extend(match (method, msg.get("id")) {
             (Some(m), Some(id)) => self.agent_request(m, id.clone(), msg.get("params").unwrap_or(&Value::Null)),
             // session/load replays history before its response, not activity in the new turn.
             (Some("session/update"), None) if self.pending.values().any(|p| *p == Pending::LoadSession) => Vec::new(),
@@ -383,7 +393,33 @@ impl AcpCore {
             (Some(_), None) => Vec::new(),
             (None, Some(id)) => self.response(id.as_u64().unwrap_or(0), &msg),
             (None, None) => Vec::new(),
+        });
+        out
+    }
+
+    /// Take in a piece of the agent's thought: one status for each line it completes (a status per
+    /// piece would be a line per word in the activity log and the CLI).
+    fn think(&mut self, text: &str) -> Vec<Out> {
+        self.thought.push_str(text);
+        let mut out = Vec::new();
+        while let Some(end) = self.thought.find('\n') {
+            let rest = self.thought.split_off(end + 1);
+            let line = std::mem::replace(&mut self.thought, rest);
+            if !line.trim().is_empty() {
+                out.push(Out::Event(AgentEvent::Status { text: line.trim().to_string() }));
+            }
         }
+        if self.thought.len() >= LONGEST_THOUGHT {
+            out.extend(self.end_thought());
+        }
+        out
+    }
+
+    /// The thought left unfinished, as one status, or nothing.
+    fn end_thought(&mut self) -> Vec<Out> {
+        let rest = std::mem::take(&mut self.thought);
+        let rest = rest.trim();
+        if rest.is_empty() { Vec::new() } else { vec![Out::Event(AgentEvent::Status { text: rest.to_string() })] }
     }
 
     fn fail(&mut self, message: String, remediation: Option<String>) -> Vec<Out> {
@@ -571,11 +607,10 @@ impl AcpCore {
         // A message still waiting for the session has no prompt to cancel: its turn ends here.
         let waiting = !self.queued.is_empty() && !self.pending.values().any(|p| *p == Pending::Prompt);
         self.queued.clear();
-        let mut out: Vec<Out> = self
-            .asks
-            .drain()
-            .map(|(_, (id, _))| Out::Send(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}).to_string()))
-            .collect();
+        let mut out = self.end_thought();
+        out.extend(
+            self.asks.drain().map(|(_, (id, _))| Out::Send(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}).to_string())),
+        );
         if let Some(sid) = self.session.clone().filter(|_| self.pending.values().any(|p| *p == Pending::Prompt)) {
             out.push(Out::Send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}}).to_string()));
         }
@@ -590,7 +625,7 @@ impl AcpCore {
         let text = || u.pointer("/content/text").and_then(Value::as_str).unwrap_or_default().to_string();
         let ev = match s("sessionUpdate").as_str() {
             "agent_message_chunk" => AgentEvent::TextDelta { text: text() },
-            "agent_thought_chunk" => AgentEvent::Status { text: text() },
+            "agent_thought_chunk" => return self.think(&text()),
             "plan" => {
                 let steps: Vec<String> = u
                     .get("entries")
@@ -1010,6 +1045,9 @@ impl Conversation for AcpConversation {
             self.failure = Some(TurnFailure::new(if ready { FailureKind::Transient } else { FailureKind::Unknown }));
             let tail = self.lock().as_ref().map(|s| s.stderr.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
             events.extend(self.rx.try_iter());
+            // What it was thinking when it stopped, before the error.
+            let thought = self.lock().as_mut().map(|s| s.core.end_thought()).unwrap_or_default();
+            events.extend(thought.into_iter().filter_map(|o| if let Out::Event(e) = o { Some(e) } else { None }));
             let command = craft_anything_platform::process::printable_command(std::ffi::OsStr::new(&self.program), &self.args);
             let check = format!("{} --version", crate::ssh::shell_quote(&self.program));
             let log = self.logs.as_ref().and_then(|dir| {
@@ -1172,6 +1210,29 @@ mod tests {
         assert!(matches!(events(end)[..], [AgentEvent::TurnDone { tokens_unknown: true, cost_usd: None, .. }]));
         // The next message goes straight out on the same session.
         assert_eq!(sent(&c.prompt("And then?"))[0]["params"]["sessionId"], "s-1");
+    }
+
+    #[test]
+    fn a_thought_in_pieces_is_said_a_line_at_a_time() {
+        let mut c = core(None);
+        c.start();
+        c.prompt("Build it.");
+        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        c.line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}"#);
+        let think = |c: &mut AcpCore, text: &str| events(update(c, json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": text}})));
+        let mut said = Vec::new();
+        for piece in ["I'll ", "read it", " first.\nThen ", "", "build"] {
+            said.extend(think(&mut c, piece));
+        }
+        assert_eq!(said, [AgentEvent::Status { text: "I'll read it first.".into() }], "only the finished line is said");
+        // The unfinished line is said when the agent moves on, before what it moves on to.
+        let next = events(update(&mut c, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done."}})));
+        assert_eq!(next, [AgentEvent::Status { text: "Then build".into() }, AgentEvent::TextDelta { text: "Done.".into() }]);
+        // A long thought with no line break isn't held back for good.
+        assert!(!think(&mut c, &"word ".repeat(LONGEST_THOUGHT)).is_empty());
+        // Nor is one left when the message is stopped.
+        think(&mut c, "Half a");
+        assert!(events(c.cancel()).contains(&AgentEvent::Status { text: "Half a".into() }));
     }
 
     /// An agent that advertises auth methods it doesn't need a stored key for (Gemini's OAuth)

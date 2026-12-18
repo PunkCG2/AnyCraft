@@ -125,7 +125,7 @@ program = "cargo"
 program_from = "Install Rust from https://rustup.rs"
 engine = "rust"
 uses = ["macroquad"]
-steps = "Use Rust with macroquad (a small game library). Create a cargo project in app/ itself (app/Cargo.toml and app/src/main.rs, not a folder inside app/), keep assets procedural (shapes, colours) unless the person provides some, and run `cargo build` until it succeeds."
+steps = "Use Rust with macroquad (a small game library). Create a cargo project in app/ itself (app/Cargo.toml and app/src/main.rs, not a folder inside app/), keep assets procedural (shapes, colours) unless the person provides some, and run `cargo build` until it succeeds. For --screenshot, count frames in the main loop and, at the end of the loop body after drawing frame 120 and before its `next_frame().await` (read at the top of the loop, before that frame's drawing, the picture is blank), create the picture's folder (`std::fs::create_dir_all`, as `export_png` panics without it), call `get_screen_data().export_png(path)` and then `std::process::exit(0)` (macroquad has no `screenshot` module or `screen_capture` function). The picture leaves out widgets drawn with `root_ui()`, which are drawn after it, so draw what the picture must show (text, buttons, the score) with `draw_text` and `draw_rectangle`."
 
 [[stack]]
 name = "Rust + egui (eframe)"

@@ -9,7 +9,7 @@
 //!   reference/           pictures of the original the person added (the look to match)
 //!   app/                 the generated project (its own git repository)
 //!   checks/              comparisons of the build against the target, one folder per round
-//!   inbox/               questions and approvals waiting for the person
+//!   inbox/               the save lock, questions and approvals waiting for the person
 //!   build-activity.log   what the runs did, line by line (with .old.log, the one before it)
 //! ```
 //!
@@ -32,6 +32,19 @@ use std::sync::PoisonError;
 pub mod progress;
 
 pub const MANIFEST: &str = "craft.json";
+
+/// The lock every writer of [`MANIFEST`] holds from its read to its write, so a save from another
+/// process can't land between them and be lost. It lives inside the project's reserved inbox, not
+/// at the root, so a file the person already has named `craft.lock` is never opened or changed.
+pub const MANIFEST_LOCK: &str = "inbox/craft.lock";
+/// What requests of builds under way have reserved against the project's spending limit (R5.3,
+/// `ai::rebuild::ledger`), and the lock every change to it holds.
+pub const SPENDING_HOLDS: &str = "inbox/spending-holds.json";
+pub const SPENDING_LOCK: &str = "inbox/spending.lock";
+/// How long a save waits for [`MANIFEST_LOCK`] before saying the project is busy.
+const MANIFEST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How often a waiting save asks for [`MANIFEST_LOCK`] again.
+const MANIFEST_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// Folders a copy of a project leaves out: what a build makes again, which can be gigabytes.
 const REBUILT: &[&str] = &["node_modules", "target", ".godot", "Library", "Temp", ".venv", "__pycache__", ".next", ".turbo"];
@@ -85,7 +98,7 @@ pub const GHIDRA_STOPPED: &str = "ghidra-stopped";
 pub const GHIDRA_STOP_LOCK: &str = "ghidra-stop.lock";
 
 /// The current `craft.json` format version. Bumping it means appending a step to [`MANIFEST_STEPS`].
-pub const MANIFEST_VERSION: u32 = 10;
+pub const MANIFEST_VERSION: u32 = 11;
 
 /// The steps that bring an older `craft.json` forward; step `i` goes from version `i` to `i + 1`.
 const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
@@ -99,6 +112,7 @@ const MANIFEST_STEPS: &[versioned::Step<Value>] = &[
     manifest_v7_to_v8,
     manifest_v8_to_v9,
     manifest_v9_to_v10,
+    manifest_v10_to_v11,
 ];
 const _: () = assert!(MANIFEST_STEPS.len() == MANIFEST_VERSION as usize, "one step per craft.json version");
 
@@ -185,6 +199,13 @@ fn manifest_v9_to_v10(doc: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Version 11 adds the stage of the build method the next run works on (`build_stage`, #2186),
+/// none by default: the whole method, as before. The number is new so an older build, which would
+/// drop the person's stage when it saves, opens such a project read-only instead.
+fn manifest_v10_to_v11(doc: &mut Value) -> Result<(), String> {
+    if doc.is_object() { Ok(()) } else { Err("the manifest isn't a JSON object".into()) }
+}
+
 /// Read a `craft.json` document of any version this build understands. A newer manifest is read
 /// as far as its fields are known and keeps its version, so [`Workspace::save`] refuses to write it.
 pub fn read_manifest(bytes: &[u8]) -> Result<Manifest, ToolError> {
@@ -194,18 +215,26 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Manifest, ToolError> {
         Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| ToolError::invalid(format!("its version ({v}) isn't a whole number")))?,
     };
     if found > MANIFEST_VERSION {
-        return serde_json::from_value(doc).map_err(|e| {
-            ToolError::unsupported(format!(
+        let read: Result<Manifest, _> = serde_json::from_value(doc);
+        return read
+            .map(|mut m| {
+                m.number_checks();
+                m
+            })
+            .map_err(|e| {
+                ToolError::unsupported(format!(
                 "This project was made by a newer Craft Anything (craft.json version {found}; this one reads up to {MANIFEST_VERSION}) and can't be read: {e}"
             ))
             .with_remediation("Update Craft Anything to open it.")
-        });
+            });
     }
     let reached = upgrade(&mut doc, found, 0, MANIFEST_STEPS).map_err(|e| ToolError::invalid(format!("it couldn't be brought up to date: {e}")))?;
     if let Some(obj) = doc.as_object_mut() {
         obj.insert("version".into(), Value::from(reached));
     }
-    serde_json::from_value(doc).map_err(|e| ToolError::invalid(e.to_string()))
+    let mut manifest: Manifest = serde_json::from_value(doc).map_err(|e| ToolError::invalid(e.to_string()))?;
+    manifest.number_checks();
+    Ok(manifest)
 }
 
 /// The JSON Schema of `craft.json` as published in `docs/schemas/craft.schema.json`.
@@ -317,7 +346,14 @@ impl Step {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(from = "CheckRecord")]
 pub struct CheckResult {
+    /// The round of checks it ran in (its screenshots are in `checks/round-N/`). A round runs
+    /// several checks, so this alone doesn't tell one result from another.
     pub round: u32,
+    /// Its place among all of the build's checks, from 1: its position in [`Manifest::checks`],
+    /// which only grows, so the numbers carry on across runs. The feed titles each card by it.
+    /// 0 until it is recorded there (see [`Manifest::number_checks`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub number: u32,
     /// Which check ran: [`CheckResult::BUILD`], [`CheckResult::WEB_VISUAL`], or another check's id.
     pub check: String,
     /// The build works: it built, or it was served and compared.
@@ -386,6 +422,7 @@ impl CheckResult {
     pub fn new(check: &str, round: u32, passed: bool, note: impl Into<String>) -> CheckResult {
         CheckResult {
             round,
+            number: 0,
             check: check.into(),
             passed,
             skipped: false,
@@ -409,6 +446,12 @@ impl CheckResult {
             && self.similarity.is_none_or(|s| s >= self.good_enough.unwrap_or(good_enough))
     }
 
+    /// The number its card is titled by ("Check 3"): its place among the build's checks, or its
+    /// round for a result that was never recorded in a manifest.
+    pub fn shown_number(&self) -> u32 {
+        if self.number == 0 { self.round } else { self.number }
+    }
+
     /// The claims that don't hold yet.
     pub fn failed_claims(&self) -> impl Iterator<Item = &Claim> {
         self.claims.iter().filter(|c| !c.passed)
@@ -420,6 +463,8 @@ impl CheckResult {
 #[derive(Deserialize, JsonSchema)]
 struct CheckRecord {
     round: u32,
+    #[serde(default)]
+    number: u32,
     #[serde(default)]
     check: Option<String>,
     #[serde(default)]
@@ -447,6 +492,7 @@ impl From<CheckRecord> for CheckResult {
         let compared = r.similarity.is_some();
         CheckResult {
             round: r.round,
+            number: r.number,
             check: r.check.unwrap_or_else(|| (if compared { CheckResult::WEB_VISUAL } else { CheckResult::BUILD }).into()),
             passed: r.passed.unwrap_or(compared || r.note.starts_with("Build succeeded")),
             skipped: r.skipped,
@@ -471,6 +517,47 @@ pub enum WebsiteLanguage {
     Requested { tag: String },
 }
 
+/// One stage of the build method (#2186), in the order a build goes through them. A later build
+/// run with no saved session to carry on is told only its stage's part of the method; the first
+/// build, and a project with no stage recorded, get the whole method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildStage {
+    /// Study the evidence and settle the open questions.
+    Investigate,
+    /// Plan the work as a checklist.
+    Map,
+    /// Write the code.
+    Code,
+    /// Make it build.
+    Compile,
+    /// Check it against the original.
+    Test,
+}
+
+impl BuildStage {
+    /// Every stage, in the order a build goes through them.
+    pub const ALL: [BuildStage; 5] = [BuildStage::Investigate, BuildStage::Map, BuildStage::Code, BuildStage::Compile, BuildStage::Test];
+
+    /// The stage's name in plain words.
+    pub fn label(self) -> &'static str {
+        match self {
+            BuildStage::Investigate => "investigate",
+            BuildStage::Map => "map",
+            BuildStage::Code => "code",
+            BuildStage::Compile => "compile",
+            BuildStage::Test => "test",
+        }
+    }
+}
+
+/// A recorded stage, or none when it names one this build doesn't know (a newer build's), so the
+/// project still opens and the run falls back to the whole method.
+fn known_stage<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<BuildStage>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
 /// A workspace's manifest (`craft.json`): what the person asked for, the target, status and history.
 /// Its schema is published in `docs/schemas/craft.schema.json` (`cargo xtask schemas`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -485,6 +572,12 @@ pub struct Manifest {
     /// None predates this record or means no language was explicitly requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub website_language: Option<WebsiteLanguage>,
+    /// The stage of the build method the next build run without a saved session works on (#2186).
+    /// The person sets it; nothing moves it on by itself. None, or a stage this build doesn't
+    /// know: the whole method, as before stages were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "known_stage")]
+    #[schemars(with = "Option<BuildStage>")]
+    pub build_stage: Option<BuildStage>,
     pub target: TargetRef,
     /// The stack chosen for the build ("React + TypeScript (Vite)", "Rust + Bevy"…).
     #[serde(default)]
@@ -588,6 +681,15 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl Manifest {
+    /// Number every check by its place in [`Manifest::checks`], from 1. The list only grows, so
+    /// a check keeps its number, and a later run's checks carry on from the last one; a record
+    /// saved before checks were numbered (or by a build that drops the field) is numbered here.
+    pub fn number_checks(&mut self) {
+        for (i, c) in self.checks.iter_mut().enumerate() {
+            c.number = u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1);
+        }
+    }
+
     /// The person's own project: their files are the app, edited in place, with nothing to recreate.
     pub fn own_project(&self) -> bool {
         self.app_in_root && self.target == TargetRef::None
@@ -601,6 +703,7 @@ impl Manifest {
             name: name.trim().to_string(),
             request: request.trim().to_string(),
             website_language: None,
+            build_stage: None,
             target,
             stack: String::new(),
             status: Status::New,
@@ -663,6 +766,7 @@ impl Manifest {
         self.approvals.clone_from(&other.approvals);
         self.name.clone_from(&other.name);
         self.website_language.clone_from(&other.website_language);
+        self.build_stage = other.build_stage;
     }
 }
 
@@ -693,8 +797,9 @@ pub struct AssetRecord {
 /// The list of generated assets, in the workspace folder.
 const ASSETS: &str = "assets.json";
 
-/// What a project's builds and questions have taken and used, every run together (`usage.json`).
-/// A rebuild turn and a question can add to it; everything else reads it.
+/// What a project's builds and questions have taken and used, every run together (`usage.json`),
+/// plus the latest build run's own tally for the Try again line. A rebuild turn and a question can
+/// add to the totals; everything else reads it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectUsage {
@@ -717,6 +822,149 @@ pub struct ProjectUsage {
     /// Counting started again after an unreadable record was set aside ([`ProjectUsage::reset`]),
     /// so the builds before then aren't in these figures.
     pub restarted: bool,
+    /// What the latest build run's turns used, kept in the project so the Try again line
+    /// survives an app restart. A question's own cost is not part of this run.
+    pub last_run: Option<RunUsage>,
+    /// The highest build attempt id given out. A new run's tally takes the next one, so a live
+    /// tally can be told apart from an older attempt even when their figures happen to match.
+    pub last_attempt: u64,
+    /// The plan's usage limits as the coding agent of the last recorded turn reported them (#941).
+    /// `None` until a turn is recorded. It is a snapshot replaced by later turns, not a count, so
+    /// an older build that drops it when it saves loses nothing the next turn doesn't bring back;
+    /// the format version stays the same for that reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanUsage>,
+}
+
+/// What a coding agent said about its plan's usage limits, read from what it already reports
+/// during a run (Claude Code's `rate_limit_event`); nothing is asked of any service for it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanUsage {
+    /// The backend whose turns these limits are from.
+    pub agent: String,
+    /// One entry per limit window, as last reported. Empty means this agent hasn't reported any
+    /// in this project: either it never does, or its plan has no such limits.
+    pub windows: Vec<LimitWindow>,
+    /// When the agent last reported a window, in Unix seconds.
+    pub reported_at: Option<u64>,
+}
+
+/// One usage-limit window of a plan, such as the 5-hour session limit or the weekly limit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitWindow {
+    /// The agent's own name for the window (`five_hour`, `seven_day`, `seven_day_opus`…).
+    pub window: String,
+    pub status: LimitStatus,
+    /// The fraction of the window used, 0 to 1; it can pass 1 when use runs past the cap. Absent
+    /// when the agent said only the window's status.
+    pub used: Option<f64>,
+    /// When the window starts again, in Unix seconds.
+    pub resets_at: Option<u64>,
+}
+
+/// Where a limit window stands, as the agent said it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitStatus {
+    Allowed,
+    /// Past the agent's warning threshold, still allowed.
+    Warning,
+    /// Used up: turns are refused until it resets.
+    Rejected,
+    /// A status this build doesn't know.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The most windows kept for one agent; real plans have a handful. Readers of an agent's report
+/// return no more than this, so one report always fits.
+pub const MAX_LIMIT_WINDOWS: usize = 8;
+
+impl PlanUsage {
+    /// Take one turn of `agent`: the windows it reported (`reported`, possibly none) at `now`
+    /// (Unix seconds). Agents report a window only when it changes, so a turn of the same agent
+    /// that reports nothing keeps what it said before; a turn of another agent starts over, since
+    /// the earlier figures are another plan's.
+    pub fn record(previous: Option<PlanUsage>, agent: &str, reported: &[LimitWindow], now: u64) -> PlanUsage {
+        let mut plan = previous.filter(|p| p.agent == agent).unwrap_or_else(|| PlanUsage { agent: agent.to_string(), ..PlanUsage::default() });
+        for w in reported {
+            if let Some(known) = plan.windows.iter_mut().find(|k| k.window == w.window) {
+                *known = w.clone();
+            } else if plan.windows.len() < MAX_LIMIT_WINDOWS {
+                plan.windows.push(w.clone());
+            }
+        }
+        if !reported.is_empty() {
+            plan.reported_at = Some(now);
+        }
+        plan
+    }
+}
+
+/// What one build run's agent turns (the builder's and any extractor's) used, for the line beside
+/// Try again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunUsage {
+    /// Which build attempt this tally belongs to (0 for a record from before attempts were
+    /// kept). It stays the same across every save within the run and changes for a new one.
+    pub attempt: u64,
+    /// Agent turns in the build run: the builder's turns and any extractor turns, all of which
+    /// spend the run's money. A question's turn is counted only in the project totals.
+    pub turns: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// At least one turn didn't report tokens. The counts only include reported usage.
+    pub tokens_incomplete: bool,
+    /// Everything reported, in US dollars.
+    pub cost_usd: f64,
+    /// The part of `cost_usd` charged to an API key; the rest is an estimate.
+    pub api_billed_usd: f64,
+    /// Some turn reported a price.
+    pub priced: bool,
+    /// At least one turn didn't report a price, so this isn't the whole run's cost.
+    pub unpriced: bool,
+}
+
+impl RunUsage {
+    /// Add one builder turn's tokens and reported cost (a price that isn't a sensible number is
+    /// treated as unreported).
+    pub fn add_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool) {
+        self.turns = self.turns.saturating_add(1);
+        self.tokens_incomplete |= tokens_unknown;
+        self.input_tokens = self.input_tokens.saturating_add(input);
+        self.output_tokens = self.output_tokens.saturating_add(output);
+        match cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+            Some(c) => {
+                self.cost_usd += c;
+                if !estimate {
+                    self.api_billed_usd += c;
+                }
+                self.priced = true;
+            }
+            None => self.unpriced = true,
+        }
+    }
+
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// The shape the UI's existing total formatters understand.
+    pub fn as_project_usage(&self) -> ProjectUsage {
+        ProjectUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            tokens_incomplete: self.tokens_incomplete,
+            cost_usd: self.cost_usd,
+            api_billed_usd: self.api_billed_usd,
+            priced: self.priced,
+            ..ProjectUsage::default()
+        }
+    }
 }
 
 /// What a project's runs did, line by line; the run is its only writer.
@@ -726,12 +974,15 @@ pub const ACTIVITY_LOG_OLD: &str = "build-activity.old.log";
 
 /// Where [`ProjectUsage`] is kept in the project folder.
 pub const USAGE_FILE: &str = "usage.json";
+/// The lock every read-modify-write of [`USAGE_FILE`] holds, so writers in different processes
+/// can't lose each other's updates.
+pub const USAGE_LOCK: &str = "inbox/usage.lock";
 /// Where [`ProjectUsage::reset`] moves an unreadable [`USAGE_FILE`], kept for the person to look at.
 pub const USAGE_SET_ASIDE: &str = "usage.unreadable.json";
 /// The current `usage.json` format version. Bumping it means appending a step to [`USAGE_STEPS`].
-pub const USAGE_VERSION: u32 = 2;
+pub const USAGE_VERSION: u32 = 4;
 /// The steps that bring an older `usage.json` forward; step `i` goes from version `i` to `i + 1`.
-const USAGE_STEPS: &[versioned::Step<Value>] = &[usage_v0_to_v1, usage_v1_to_v2];
+const USAGE_STEPS: &[versioned::Step<Value>] = &[usage_v0_to_v1, usage_v1_to_v2, usage_v2_to_v3, usage_v3_to_v4];
 const _: () = assert!(USAGE_STEPS.len() == USAGE_VERSION as usize, "one step per usage.json version");
 
 /// Version 0 (no `version` field) has the same shape as version 1; only the number is new.
@@ -745,6 +996,25 @@ fn usage_v0_to_v1(doc: &mut Value) -> Result<(), String> {
 fn usage_v1_to_v2(doc: &mut Value) -> Result<(), String> {
     let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
     obj.entry("restarted").or_insert(Value::Bool(false));
+    Ok(())
+}
+
+/// Version 3 adds `last_run`, the latest build run's tally. A record from before it has no run to
+/// show, so the field starts empty and the Try again line simply has nothing to say.
+fn usage_v2_to_v3(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
+    obj.entry("last_run").or_insert(Value::Null);
+    Ok(())
+}
+
+/// Version 4 adds the build attempt a `last_run` tally belongs to. A tally from before it has no
+/// attempt id (`0`), which no live run matches; saving under this version keeps it from now on.
+fn usage_v3_to_v4(doc: &mut Value) -> Result<(), String> {
+    let obj = doc.as_object_mut().ok_or("usage.json isn't a JSON object")?;
+    obj.entry("last_attempt").or_insert(Value::from(0));
+    if let Some(run) = obj.get_mut("last_run").and_then(Value::as_object_mut) {
+        run.entry("attempt").or_insert(Value::from(0));
+    }
     Ok(())
 }
 
@@ -834,7 +1104,7 @@ impl ProjectUsage {
             // A reset stopped between setting the record aside and starting the new one: counting
             // has started again all the same, so it isn't a record of everything.
             Err(e) if e.code == ErrorCode::NotFound && std::fs::symlink_metadata(root.join(USAGE_SET_ASIDE)).is_ok() => {
-                UsageRead::Known(ProjectUsage::restarted())
+                UsageRead::Known(ProjectUsage::restarted(Self::restarted_attempt(&root.join(USAGE_FILE), &root.join(USAGE_SET_ASIDE))))
             }
             Err(e) if e.code == ErrorCode::NotFound => UsageRead::None,
             Err(_) => UsageRead::Unreadable,
@@ -842,10 +1112,18 @@ impl ProjectUsage {
         }
     }
 
+    /// The attempt the saved latest-run tally belongs to, for matching a live UI tally to it.
+    /// `None` when there is no tally, or one from before attempt ids were kept.
+    pub fn last_run_attempt(&self) -> Option<u64> {
+        self.last_run.as_ref().map(|run| run.attempt).filter(|attempt| *attempt != 0)
+    }
+
     /// Change the saved usage (the run's job). A file from a newer Craft Anything, or one that
-    /// can't be read, is left alone: writing over it would lose what it counted.
-    pub fn update(root: &Path, f: impl FnOnce(&mut ProjectUsage)) -> Result<(), ToolError> {
+    /// can't be read, is left alone: writing over it would lose what it counted. Returns the
+    /// attempt of the saved latest-run tally, if it has one.
+    pub fn update(root: &Path, f: impl FnOnce(&mut ProjectUsage)) -> Result<Option<u64>, ToolError> {
         let _updating = USAGE_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let _saving = lock_usage(root)?;
         let Some(mut u) = ProjectUsage::read(root).known() else {
             return Err(ToolError::invalid(format!("{USAGE_FILE} couldn't be read, so it isn't changed."))
                 .with_remediation(format!("Set it aside and start counting again with {}.", crate::tools::project_tools::USAGE_RESET_TOOL)));
@@ -853,10 +1131,16 @@ impl ProjectUsage {
         if u.version > USAGE_VERSION {
             return Err(ToolError::unsupported(format!("{USAGE_FILE} was written by a newer Craft Anything, so it isn't changed.")));
         }
+        // A closure may clear the tally (a new attempt does), so raise the highest id it had before
+        // it runs: the next attempt must follow it, not reuse an id a cleared tally can't show.
+        let before = u.last_run_attempt().unwrap_or(0);
+        u.last_attempt = u.last_attempt.max(before);
         f(&mut u);
+        u.last_attempt = u.last_attempt.max(u.last_run_attempt().unwrap_or(0));
         u.version = USAGE_VERSION;
         let json = serde_json::to_vec_pretty(&u).map_err(|e| ToolError::internal(e.to_string()))?;
-        write_atomic(&root.join(USAGE_FILE), &json)
+        write_atomic(&root.join(USAGE_FILE), &json)?;
+        Ok(u.last_run_attempt())
     }
 
     /// Set an unreadable usage.json aside as [`USAGE_SET_ASIDE`] and start counting again, so the
@@ -870,6 +1154,7 @@ impl ProjectUsage {
     /// fail without needing a drive that can't link.
     fn reset_linking(root: &Path, link: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<PathBuf, ToolError> {
         let _updating = USAGE_UPDATE.lock().unwrap_or_else(PoisonError::into_inner);
+        let _saving = lock_usage(root)?;
         if !ProjectUsage::read(root).is_unreadable() {
             return Err(ToolError::invalid(format!("{USAGE_FILE} can be read, so it isn't set aside.")));
         }
@@ -898,14 +1183,31 @@ impl ProjectUsage {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(already()),
             Err(e) => return Err(ToolError::io(usage.display(), e)),
         }
-        let json = serde_json::to_vec_pretty(&ProjectUsage::restarted()).map_err(|e| ToolError::internal(e.to_string()))?;
+        let json =
+            serde_json::to_vec_pretty(&ProjectUsage::restarted(Self::restarted_attempt(&usage, &aside))).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&usage, &json)?;
         Ok(aside)
     }
 
     /// A record counted again from now: earlier use isn't in it, so its tokens are a lower bound.
-    fn restarted() -> ProjectUsage {
-        ProjectUsage { version: USAGE_VERSION, tokens_incomplete: true, restarted: true, ..ProjectUsage::default() }
+    fn restarted(last_attempt: u64) -> ProjectUsage {
+        ProjectUsage { version: USAGE_VERSION, tokens_incomplete: true, restarted: true, last_attempt, ..ProjectUsage::default() }
+    }
+
+    /// A fresh attempt floor for a restarted record: the ids the old record and its set-aside
+    /// predecessor showed, and the current time in milliseconds. The time makes a reset in another
+    /// process move the ids forward even when the old record can't be parsed, so a stale live tally
+    /// can't match a new attempt.
+    fn restarted_attempt(usage: &Path, aside: &Path) -> u64 {
+        let id = |path: &Path| {
+            read_file_capped(path, MAX_USAGE_BYTES).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).map_or(0, |doc| {
+                doc.get("last_attempt")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .max(doc.get("last_run").and_then(|run| run.get("attempt")).and_then(Value::as_u64).unwrap_or(0))
+            })
+        };
+        id(usage).max(id(aside)).max(now_ms()).max(1)
     }
 
     /// One agent turn's tokens and reported cost (a price that isn't a sensible number is skipped).
@@ -920,6 +1222,34 @@ impl ProjectUsage {
             }
             self.priced = true;
         }
+    }
+
+    /// One agent turn of the build run (the builder's or the extractor's): add it to the project
+    /// totals and to the latest run, which is what Try again shows. `first_turn` replaces any
+    /// earlier run's tally in this same update, so a failed reset cannot make this run's turns
+    /// append to the previous one. A question's cost goes through [`ProjectUsage::add_turn`]
+    /// instead, so it never changes the build run's line.
+    pub fn add_run_turn(&mut self, input: u64, output: u64, tokens_unknown: bool, cost_usd: Option<f64>, estimate: bool, first_turn: bool) {
+        self.tokens_incomplete |= tokens_unknown;
+        self.add_turn(input, output, cost_usd, estimate);
+        if first_turn {
+            self.last_run = None;
+        }
+        self.run_tally().add_turn(input, output, tokens_unknown, cost_usd, estimate);
+    }
+
+    /// The latest run's tally, starting it with the next attempt id when it doesn't have one yet.
+    /// Every save in one attempt finds the same id; a new attempt's first turn gets a new one.
+    pub fn run_tally(&mut self) -> &mut RunUsage {
+        let run = self.last_run.get_or_insert_with(RunUsage::default);
+        if run.attempt == 0 {
+            self.last_attempt = self.last_attempt.saturating_add(1);
+            run.attempt = self.last_attempt;
+        } else {
+            // A tally installed directly (a hand edit or a test) mustn't push the next id back.
+            self.last_attempt = self.last_attempt.max(run.attempt);
+        }
+        run
     }
 
     /// The part of the cost that is a coding agent's estimate rather than a key's charge.
@@ -940,6 +1270,53 @@ impl ProjectUsage {
 pub struct Workspace {
     pub root: PathBuf,
     pub manifest: Manifest,
+}
+
+/// Take [`MANIFEST_LOCK`], waiting a moment for another save. The returned file holds the lock;
+/// dropping it releases it. Every caller keeps it from reading the manifest to writing it.
+fn lock_manifest(root: &Path) -> Result<std::fs::File, ToolError> {
+    crate::inbox::ensure_dir(root)?;
+    let path = root.join(MANIFEST_LOCK);
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < MANIFEST_LOCK_WAIT => std::thread::sleep(MANIFEST_LOCK_POLL),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Another writer is saving this project.")
+                    .with_remediation("Try again in a moment. Your change wasn't saved."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+}
+
+/// Take [`USAGE_LOCK`], waiting a moment for another writer. The returned file holds the lock;
+/// dropping it releases it. Every caller keeps it across reading, changing and replacing
+/// [`USAGE_FILE`], so a writer in another process can't lose the change.
+fn lock_usage(root: &Path) -> Result<std::fs::File, ToolError> {
+    crate::inbox::ensure_dir(root)?;
+    let path = root.join(USAGE_LOCK);
+    let file = craft_anything_platform::fs::open_lock_file(&path, true)?;
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < MANIFEST_LOCK_WAIT => std::thread::sleep(MANIFEST_LOCK_POLL),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(ToolError::new(ErrorCode::TimedOut, "Another writer is saving this project's usage.")
+                    .with_remediation("Try again in a moment. The run keeps those figures for its next save."));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(ToolError::io(path.display(), error)),
+        }
+    }
+}
+
+/// The refusal for a `craft.json` this build must not change.
+fn newer_manifest_error(newer: u32, name: &str) -> ToolError {
+    ToolError::unsupported(format!("{name} was made by a newer Craft Anything (craft.json version {newer}), so this one doesn't change it."))
+        .with_remediation("Update Craft Anything to keep working on this project. Nothing was written.")
 }
 
 /// The absolute form of a project path, for a child that changes into the project folder. An
@@ -1121,7 +1498,8 @@ impl Workspace {
             m.questions,
             m.approvals.clone(),
         );
-        let language = Workspace::open(&self.root)?.manifest.website_language;
+        let disk = Workspace::open(&self.root)?.manifest;
+        let (language, stage) = (disk.website_language, disk.build_stage);
         copy.set_person(|c| {
             c.asset_budget_usd = budget;
             c.build_budget_usd = build_budget;
@@ -1132,6 +1510,7 @@ impl Workspace {
             c.questions = questions;
             c.approvals = approvals;
             c.website_language = language;
+            c.build_stage = stage;
         })?;
         Ok(copy)
     }
@@ -1236,24 +1615,31 @@ impl Workspace {
 
     /// Save the manifest. The fields the person owns (see [`Workspace::set_person`]) are kept as
     /// they are on disk, so a writer holding an older copy (a run that started before the person
-    /// raised the budget) can't undo their change.
+    /// raised the budget) can't undo their change. The read and the write happen under
+    /// [`MANIFEST_LOCK`], so no save from another process can land between them and be lost.
     pub fn save(&self) -> Result<(), ToolError> {
+        self.refuse_read_only()?;
+        let _lock = lock_manifest(&self.root)?;
         let mut m = self.manifest.clone();
-        if let Ok(disk) = Workspace::open(&self.root) {
-            m.take_person_fields(&disk.manifest);
+        if let Some(disk) = self.saved_now()? {
+            m.take_person_fields(&disk);
         }
-        self.write_manifest(&m)
+        self.write_manifest_locked(&m)
     }
 
     /// Change the fields the person owns (the asset budget, whether assets are generated, the
     /// actions always allowed): start from what's on disk, apply `f` and save. This is the only
-    /// way they change.
+    /// way they change. The read, `f` and the write happen under [`MANIFEST_LOCK`], so what `f`
+    /// decides on is still what's saved when another process is saving too. `f` must not save the
+    /// manifest itself: the lock is already held.
     pub fn set_person(&mut self, f: impl FnOnce(&mut Manifest)) -> Result<(), ToolError> {
-        if let Ok(disk) = Workspace::open(&self.root) {
-            self.manifest.take_person_fields(&disk.manifest);
+        self.refuse_read_only()?;
+        let _lock = lock_manifest(&self.root)?;
+        if let Some(disk) = self.saved_now()? {
+            self.manifest.take_person_fields(&disk);
         }
         f(&mut self.manifest);
-        self.write_manifest(&self.manifest)
+        self.write_manifest_locked(&self.manifest)
     }
 
     /// As [`Workspace::set_person`], but `f` sees the person's fields as saved now and may refuse
@@ -1261,20 +1647,43 @@ impl Workspace {
     /// earlier read: the person may have saved since. A project file that can't be read now is an
     /// error here, so `f` never decides on this copy's older values.
     pub fn try_set_person(&mut self, f: impl FnOnce(&mut Manifest) -> Result<(), ToolError>) -> Result<(), ToolError> {
+        self.refuse_read_only()?;
+        let _lock = lock_manifest(&self.root)?;
         let disk = Workspace::open(&self.root)?;
         self.manifest.take_person_fields(&disk.manifest);
         f(&mut self.manifest)?;
-        self.write_manifest(&self.manifest)
+        self.write_manifest_locked(&self.manifest)
     }
 
-    fn write_manifest(&self, m: &Manifest) -> Result<(), ToolError> {
+    /// The project file as saved now, the caller holding [`MANIFEST_LOCK`]; none when there is no
+    /// file yet (a project being made). One that is there but can't be read is an error: the
+    /// person's fields in it aren't known, so this copy's older ones are never written over it
+    /// (#2881).
+    fn saved_now(&self) -> Result<Option<Manifest>, ToolError> {
+        match Workspace::open(&self.root) {
+            Ok(disk) => Ok(Some(disk.manifest)),
+            Err(e) if e.code == ErrorCode::NotFound => Ok(None),
+            Err(e) => Err(e.with_remediation("Nothing was written. Put the project file right, or restore it from a copy, then try again.")),
+        }
+    }
+
+    /// The version of the copy read here and the one on disk: saving is refused when either is
+    /// newer than this build understands. This is checked again under [`MANIFEST_LOCK`]; checking
+    /// first keeps a project already known to be read-only from gaining a lock file.
+    fn refuse_read_only(&self) -> Result<(), ToolError> {
         let newer = self.manifest.version.max(self.version_on_disk());
         if newer > MANIFEST_VERSION {
-            return Err(ToolError::unsupported(format!(
-                "{} was made by a newer Craft Anything (craft.json version {newer}), so this one doesn't change it.",
-                self.manifest.name
-            ))
-            .with_remediation("Update Craft Anything to keep working on this project. Nothing was written."));
+            return Err(newer_manifest_error(newer, &self.manifest.name));
+        }
+        Ok(())
+    }
+
+    /// Write `m`, the caller holding [`MANIFEST_LOCK`], so the version read here is still the one
+    /// on disk when the write lands.
+    fn write_manifest_locked(&self, m: &Manifest) -> Result<(), ToolError> {
+        let newer = m.version.max(self.version_on_disk());
+        if newer > MANIFEST_VERSION {
+            return Err(newer_manifest_error(newer, &self.manifest.name));
         }
         let bytes = serde_json::to_vec_pretty(m).map_err(|e| ToolError::internal(e.to_string()))?;
         write_atomic(&self.root.join(MANIFEST), &bytes)
@@ -2320,6 +2729,103 @@ mod tests {
         assert_eq!(ProjectUsage::read(dir.path()).known().unwrap().work_ms, 5, "read as far as it's known, never written over");
     }
 
+    /// The latest run's tally is kept in usage.json, so the Try again line survives a restart; a
+    /// version 2 record has no run to show and comes forward with an empty one.
+    #[test]
+    fn a_usage_record_keeps_the_last_runs_tally() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join(USAGE_FILE),
+            br#"{"version":3,"input_tokens":17,"output_tokens":9,"last_run":{"turns":1,"input_tokens":17,"output_tokens":9,"tokens_incomplete":false,"cost_usd":0.25,"api_billed_usd":0.25,"priced":true,"unpriced":false}}"#,
+        )
+        .unwrap();
+        let v = serde_json::to_value(ProjectUsage::read(root).known().unwrap()).unwrap();
+        assert_eq!((v["last_run"]["turns"].as_u64(), v["last_run"]["attempt"].as_u64()), (Some(1), Some(0)), "a tally from before attempts keeps no id: {v}");
+
+        std::fs::write(root.join(USAGE_FILE), br#"{"version":2,"work_ms":8,"restarted":true}"#).unwrap();
+        let upgraded = ProjectUsage::read(root).known().unwrap();
+        assert_eq!(upgraded.version, USAGE_VERSION);
+        assert!(upgraded.last_run.is_none(), "an older record has no run to show");
+        assert!(upgraded.restarted, "the version 2 field is kept");
+    }
+
+    /// One run keeps its attempt id across every save, and a new attempt gets a new one, so the
+    /// UI can match a live tally to the saved record it belongs to.
+    #[test]
+    fn a_run_keeps_its_attempt_id_across_saves_and_a_new_attempt_gets_a_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let first =
+            ProjectUsage::update(dir.path(), |u| u.add_run_turn(10, 5, false, Some(0.25), false, true)).unwrap().expect("the first turn starts an attempt");
+        assert_eq!(ProjectUsage::read(dir.path()).known().unwrap().last_run_attempt(), Some(first));
+
+        let same = ProjectUsage::update(dir.path(), |u| u.add_run_turn(7, 2, true, None, false, false)).unwrap();
+        assert_eq!(same, Some(first), "a later turn in the same run keeps its attempt");
+        let question = ProjectUsage::update(dir.path(), |u| u.add_turn(100, 50, Some(0.1), false)).unwrap();
+        assert_eq!(question, Some(first), "a question doesn't start a new attempt");
+
+        let next = ProjectUsage::update(dir.path(), |u| u.add_run_turn(1, 1, false, None, false, true)).unwrap().expect("a new attempt gets an id");
+        assert!(next > first, "a new attempt is distinct: {next} after {first}");
+        let saved = ProjectUsage::read(dir.path()).known().unwrap();
+        assert_eq!(saved.last_attempt, next);
+        assert_eq!(saved.last_run.as_ref().map(|run| (run.attempt, run.turns)), Some((next, 1)));
+    }
+
+    /// A tally installed directly with an id can't make the next attempt go backwards.
+    #[test]
+    fn a_directly_installed_attempt_raises_the_next_id() {
+        let mut u = ProjectUsage { last_run: Some(RunUsage { attempt: 7, ..RunUsage::default() }), ..ProjectUsage::default() };
+        assert_eq!(u.run_tally().attempt, 7);
+        assert_eq!(u.last_attempt, 7);
+        u.last_run = None;
+        assert_eq!(u.run_tally().attempt, 8, "the next attempt follows the installed one");
+    }
+
+    /// Clearing a tally that was installed through `update` keeps the highest id it carried, so a
+    /// later attempt can't reuse one an earlier record showed.
+    #[test]
+    fn clearing_a_tally_installed_through_update_keeps_its_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed =
+            ProjectUsage::update(dir.path(), |u| u.last_run = Some(RunUsage { attempt: 7, ..RunUsage::default() })).unwrap().expect("the installed attempt");
+        assert_eq!(installed, 7);
+
+        ProjectUsage::update(dir.path(), |u| u.last_run = None).unwrap();
+        let cleared = ProjectUsage::read(dir.path()).known().unwrap();
+        assert!(cleared.last_run.is_none(), "the tally is cleared");
+        assert_eq!(cleared.last_attempt, 7, "the id it carried is kept");
+
+        let next = ProjectUsage::update(dir.path(), |u| u.add_run_turn(1, 1, false, None, false, true)).unwrap().expect("the next attempt gets an id");
+        assert_eq!(next, 8, "the next attempt follows the cleared one");
+    }
+
+    /// A build turn is part of the latest run; a question's turn is only a project total.
+    #[test]
+    fn a_build_turn_updates_the_last_run_but_a_question_does_not() {
+        let mut u = ProjectUsage::default();
+        u.add_run_turn(10, 5, false, Some(0.4), false, true);
+        let run = u.last_run.as_ref().expect("the build turn starts a run");
+        assert_eq!((run.turns, run.tokens(), run.cost_usd), (1, 15, 0.4));
+
+        u.add_turn(100, 50, Some(1.0), false);
+        assert_eq!(u.last_run.as_ref().map(RunUsage::tokens), Some(15), "a question is not part of the build's line");
+        assert_eq!(u.tokens(), 165, "the project totals include both");
+
+        u.add_run_turn(2, 3, true, None, false, false);
+        let run = u.last_run.as_ref().unwrap();
+        assert_eq!((run.turns, run.tokens()), (2, 20));
+        assert!(run.tokens_incomplete && run.unpriced, "the second turn's unknown use is said: {run:?}");
+        assert_eq!(run.as_project_usage().tokens(), 20);
+
+        let mut stale = ProjectUsage::default();
+        stale.add_turn(100, 50, Some(1.0), false);
+        stale.last_run = Some(RunUsage { turns: 3, input_tokens: 90, output_tokens: 30, ..RunUsage::default() });
+        stale.add_run_turn(7, 2, false, Some(0.1), false, true);
+        let run = stale.last_run.as_ref().unwrap();
+        assert_eq!((run.turns, run.tokens()), (1, 9), "the first turn replaces the previous run's tally, not appends to it");
+        assert_eq!(stale.tokens(), 159, "project totals stay cumulative");
+    }
+
     /// An unreadable usage.json is unknown, never zeros, and a run doesn't write over it.
     #[test]
     fn an_unreadable_usage_file_is_unknown_and_left_alone() {
@@ -2386,6 +2892,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join(USAGE_SET_ASIDE)).unwrap(), b"{ not json", "kept as it was");
         let fresh = ProjectUsage::read(root).known().unwrap();
         assert!(fresh.restarted && fresh.tokens_incomplete && !fresh.priced && fresh.work_ms == 0, "{fresh:?}");
+        assert!(fresh.last_attempt > 0, "a restarted record starts with a fresh attempt floor: {fresh:?}");
         ProjectUsage::update(root, |u| {
             u.work_ms += 1_000;
             u.add_turn(100, 10, Some(0.4), false);
@@ -2393,6 +2900,9 @@ mod tests {
         .unwrap();
         let u = ProjectUsage::read(root).known().unwrap();
         assert_eq!((u.work_ms, u.tokens(), u.cost_usd, u.restarted), (1_000, 110, 0.4, true), "counted again, still marked");
+        let floor = fresh.last_attempt;
+        let attempt = ProjectUsage::update(root, |u| u.add_run_turn(1, 1, false, None, false, true)).unwrap().expect("the next attempt gets an id");
+        assert_eq!(attempt, floor.saturating_add(1), "a new run follows the reset's floor, not an old id");
 
         // A readable record is never set aside, and an earlier set-aside one is never replaced.
         let before = std::fs::read(root.join(USAGE_FILE)).unwrap();
@@ -2416,6 +2926,7 @@ mod tests {
         std::fs::write(dir.path().join(USAGE_SET_ASIDE), b"{ not json").unwrap();
         let u = ProjectUsage::read(dir.path()).known().unwrap();
         assert!(u.restarted && u.tokens_incomplete, "{u:?}");
+        assert!(u.last_attempt > 0, "an interrupted reset still has a fresh attempt floor: {u:?}");
         ProjectUsage::update(dir.path(), |u| u.work_ms = 5).unwrap();
         let u = ProjectUsage::read(dir.path()).known().unwrap();
         assert!(u.restarted && u.tokens_incomplete && u.work_ms == 5, "{u:?}");
@@ -2499,6 +3010,39 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join(USAGE_FILE)).unwrap(), newer, "left as it was");
     }
 
+    /// #941: agents report a limit window only when it changes, so a quiet turn of the same agent
+    /// keeps what was known; another agent's turn starts over, since those figures were another
+    /// plan's; a window reported again replaces its old figures.
+    #[test]
+    fn plan_limits_carry_over_quiet_turns_of_the_same_agent_only() {
+        let w = |window: &str, used: f64| LimitWindow { window: window.into(), status: LimitStatus::Allowed, used: Some(used), resets_at: None };
+        let first = PlanUsage::record(None, "Claude Code", &[w("five_hour", 0.2), w("seven_day", 0.1)], 100);
+        let quiet = PlanUsage::record(Some(first.clone()), "Claude Code", &[], 200);
+        assert_eq!(quiet, first, "a turn that reports nothing keeps the figures and when they were said");
+        let moved = PlanUsage::record(Some(quiet), "Claude Code", &[w("five_hour", 0.6)], 300);
+        assert_eq!(moved.windows, [w("five_hour", 0.6), w("seven_day", 0.1)]);
+        assert_eq!(moved.reported_at, Some(300));
+        let other = PlanUsage::record(Some(moved), "Codex", &[], 400);
+        assert_eq!((other.agent.as_str(), other.windows.len(), other.reported_at), ("Codex", 0, None));
+    }
+
+    /// A usage.json from before #941 has no `plan`, and one with it survives being saved again.
+    #[test]
+    fn a_usage_record_keeps_its_plan_limits_and_reads_without_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(USAGE_FILE), br#"{"version":2,"work_ms":7}"#).unwrap();
+        assert_eq!(ProjectUsage::read(dir.path()).known().unwrap().plan, None);
+        let window = LimitWindow { window: "seven_day".into(), status: LimitStatus::Rejected, used: Some(1.0), resets_at: Some(9) };
+        ProjectUsage::update(dir.path(), |u| u.plan = Some(PlanUsage::record(None, "Claude Code", std::slice::from_ref(&window), 5))).unwrap();
+        ProjectUsage::update(dir.path(), |u| u.work_ms += 1).unwrap();
+        let plan = ProjectUsage::read(dir.path()).known().unwrap().plan.unwrap();
+        assert_eq!(plan.windows, [window]);
+        // A status a later agent adds is unknown here, not a failure to read the record.
+        std::fs::write(dir.path().join(USAGE_FILE), br#"{"version":2,"plan":{"agent":"a","windows":[{"window":"x","status":"paused"}]}}"#).unwrap();
+        let plan = ProjectUsage::read(dir.path()).known().unwrap().plan.unwrap();
+        assert_eq!(plan.windows[0].status, LimitStatus::Unknown);
+    }
+
     /// A build turn and a question can save their cost together: neither may overwrite the other.
     #[test]
     fn concurrent_usage_updates_all_count() {
@@ -2519,6 +3063,124 @@ mod tests {
         let u = ProjectUsage::read(root).known().unwrap();
         assert!((u.cost_usd - 2.0).abs() < 1e-6, "{u:?}");
         assert!(u.priced);
+    }
+
+    /// A usage save waits for the project's usage lock, so a writer in another process can't land
+    /// between its read and its replacement.
+    #[test]
+    fn a_usage_save_waits_for_the_projects_usage_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let held = lock_usage(root).unwrap();
+        assert!(root.join(USAGE_LOCK).is_file(), "the lock lives in the project's inbox");
+        let (done, finished) = mpsc::channel();
+        let saving_root = root.to_path_buf();
+        let saving = std::thread::spawn(move || {
+            let outcome = ProjectUsage::update(&saving_root, |u| u.work_ms = 5);
+            let _ = done.send(outcome);
+        });
+        assert!(finished.recv_timeout(Duration::from_millis(150)).is_err(), "the save must wait for the lock");
+        drop(held);
+        let outcome = finished.recv_timeout(Duration::from_secs(10)).expect("the save starts after the lock is free");
+        assert!(outcome.is_ok(), "{outcome:?}");
+        saving.join().unwrap();
+        assert_eq!(ProjectUsage::read(root).known().unwrap().work_ms, 5);
+    }
+
+    /// A run's save holds the project lock from its reread to its write: a person's save can't
+    /// land between them, and the person's newer value survives. A save that can't get the lock
+    /// reports busy instead of waiting forever (see the test below).
+    #[test]
+    fn a_save_waits_for_the_project_lock_and_keeps_the_persons_newer_value() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
+        let root = run.root.clone();
+        run.manifest.status = Status::Building;
+        run.manifest.note = "Building".into();
+        // Another process is saving the person's change and holds the lock. Its write below stands
+        // in for a real `set_person`, which does the same read and write inside this lock.
+        let held = craft_anything_platform::fs::open_lock_file(&root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let (started_tx, started) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let thread_root = root.clone();
+        let saving = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let outcome = run.save();
+            let _ = done.send(outcome.map(|()| Workspace::open(&thread_root).unwrap().manifest));
+        });
+        started.recv().unwrap();
+        assert!(finished.recv_timeout(Duration::from_millis(150)).is_err(), "the save must wait for the lock");
+        // The person's save writes a lower budget before it lets the lock go.
+        let mut person = Workspace::open(&root).unwrap().manifest;
+        person.asset_budget_usd = 3.0;
+        write_atomic(&root.join(MANIFEST), &serde_json::to_vec_pretty(&person).unwrap()).unwrap();
+        drop(held);
+        let saved = finished.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        saving.join().unwrap();
+        assert_eq!(saved.asset_budget_usd, 3.0, "the person's newer budget is kept");
+        assert_eq!((saved.status, saved.note.as_str()), (Status::Building, "Building"), "the run's own fields are saved");
+    }
+
+    /// The check an agent's asset-budget change makes runs in the same lock as the save: a
+    /// person's lower budget written while the agent saves can't be raised by the agent's older
+    /// read. This is the interleaving review of #2773 found.
+    #[test]
+    fn an_agent_budget_change_waits_and_checks_the_persons_newest_value() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
+        let root = agent.root.clone();
+        // The person's save is the bare write below, inside the held lock; a real `set_person`
+        // takes the same lock across its read and write.
+        let held = craft_anything_platform::fs::open_lock_file(&root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let (read_tx, read) = mpsc::channel();
+        let (go, proceed) = mpsc::channel();
+        let lowering = std::thread::spawn(move || {
+            agent.try_set_person(|m| {
+                let _ = read_tx.send(m.asset_budget_usd);
+                let _ = proceed.recv_timeout(Duration::from_secs(5));
+                // The rule `project_assets_budget` applies to an agent.
+                if 5.0 > m.asset_budget_usd {
+                    return Err(ToolError::new(ErrorCode::NoPermission, "an agent can't raise it"));
+                }
+                m.asset_budget_usd = 5.0;
+                Ok(())
+            })
+        });
+        let saw = read.recv_timeout(Duration::from_millis(150));
+        // The person saves a lower budget while the agent waits to check.
+        let mut person = Workspace::open(&root).unwrap().manifest;
+        person.asset_budget_usd = 3.0;
+        write_atomic(&root.join(MANIFEST), &serde_json::to_vec_pretty(&person).unwrap()).unwrap();
+        drop(held);
+        let _ = go.send(());
+        let outcome = lowering.join().unwrap();
+        assert!(saw.is_err(), "the manifest must not be read before the lock is taken: {saw:?}");
+        assert_eq!(outcome.unwrap_err().code, ErrorCode::NoPermission);
+        assert_eq!(Workspace::open(&root).unwrap().manifest.asset_budget_usd, 3.0, "the raise is refused, not saved");
+    }
+
+    /// A save that can't take the lock in time says the project is busy and writes nothing.
+    #[test]
+    fn a_save_that_cannot_get_the_project_lock_reports_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path(), "game", "A snake game", TargetRef::None).unwrap();
+        let before = std::fs::read(ws.root.join(MANIFEST)).unwrap();
+        let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(MANIFEST_LOCK), true).unwrap();
+        held.try_lock().unwrap();
+        let refused = ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::TimedOut);
+        assert_eq!(std::fs::read(ws.root.join(MANIFEST)).unwrap(), before, "nothing is written");
+        drop(held);
+        ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.asset_budget_usd, 42.0);
     }
 
     #[test]
@@ -2566,6 +3228,31 @@ mod tests {
         });
         assert!(outcome.is_err() && !asked.get());
         assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), unreadable);
+    }
+
+    /// #2881: a run holding an older copy doesn't write it over a project file it can't read (the
+    /// person's fields in it aren't known), by `save` or by `set_person`; once the file reads
+    /// again the save goes through. A project with no file yet is still written.
+    #[test]
+    fn a_save_never_writes_over_a_project_file_it_cannot_read() {
+        let d = tempfile::tempdir().unwrap();
+        let mut run = Workspace::create(d.path(), "Kept", "x", TargetRef::None).unwrap();
+        let good = std::fs::read(run.root.join(MANIFEST)).unwrap();
+        let damaged = b"{ not a project file";
+        std::fs::write(run.root.join(MANIFEST), damaged).unwrap();
+        run.manifest.note = "Building".into();
+        assert!(run.save().is_err());
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), damaged, "save wrote over it");
+        let called = std::cell::Cell::new(false);
+        assert!(run.set_person(|_| called.set(true)).is_err());
+        assert!(!called.get(), "the change was decided on the older copy");
+        assert_eq!(std::fs::read(run.root.join(MANIFEST)).unwrap(), damaged, "set_person wrote over it");
+        std::fs::write(run.root.join(MANIFEST), &good).unwrap();
+        run.save().unwrap();
+        assert_eq!(Workspace::open(&run.root).unwrap().manifest.note, "Building");
+        std::fs::remove_file(run.root.join(MANIFEST)).unwrap();
+        run.save().unwrap();
+        assert!(Workspace::open(&run.root).is_ok(), "a missing file is written");
     }
 
     #[test]
@@ -2987,6 +3674,22 @@ mod tests {
         assert_eq!(Workspace::open(&made.root).unwrap().manifest.limits_to_tell, None);
     }
 
+    /// A new project's first save keeps what `create_with` filled in and takes the lock, which
+    /// creates the inbox inside the new project.
+    #[test]
+    fn a_new_projects_first_save_keeps_its_fields_under_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create_with(d.path(), "New", "x", TargetRef::None, |m| {
+            m.stack = "Godot".into();
+            m.asset_budget_usd = 7.5;
+        })
+        .unwrap();
+        assert_eq!((ws.manifest.stack.as_str(), ws.manifest.asset_budget_usd), ("Godot", 7.5));
+        assert!(ws.root.join(MANIFEST_LOCK).is_file(), "the first save leaves its lock in the inbox");
+        let disk = Workspace::open(&ws.root).unwrap().manifest;
+        assert_eq!((disk.stack.as_str(), disk.asset_budget_usd, disk.version), ("Godot", 7.5, MANIFEST_VERSION));
+    }
+
     #[test]
     fn a_version_1_manifest_reads_as_a_usual_project_and_new_fields_are_saved_only_when_set() {
         let v1 = br#"{"version":1,"name":"Old","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1}"#;
@@ -3005,10 +3708,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("index.html"), "<p>hi</p>").unwrap();
         let ws = Workspace::create_at(d.path(), "Site", "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
-        for own in ["craft.json", "feed.json", crate::feed::FEED_LOCK, "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
+        for own in ["craft.json", MANIFEST_LOCK, "feed.json", crate::feed::FEED_LOCK, "inbox/a.json", "reference/picture-1.png", "investigation.cany/x"] {
             assert!(ws.is_own_record(&ws.root.join(own)), "{own}");
         }
-        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak", "feed.lock"] {
+        for theirs in ["index.html", "src/main.rs", "checks/round-1/notes.md", "craft.json.bak", "feed.lock", "craft.lock"] {
             assert!(!ws.is_own_record(&ws.root.join(theirs)), "{theirs}");
         }
         if cfg!(windows) {
@@ -3088,7 +3791,8 @@ mod tests {
     fn a_copy_read_before_a_newer_build_saved_doesnt_overwrite_it() {
         let d = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(d.path(), "Game", "a game", TargetRef::None).unwrap();
-        let mut newer: Value = serde_json::from_slice(&std::fs::read(ws.root.join(MANIFEST)).unwrap()).unwrap();
+        let current = std::fs::read(ws.root.join(MANIFEST)).unwrap();
+        let mut newer: Value = serde_json::from_slice(&current).unwrap();
         newer["version"] = (MANIFEST_VERSION + 1).into();
         newer["a_field_from_the_future"] = "kept".into();
         let newer = serde_json::to_string_pretty(&newer).unwrap();
@@ -3100,8 +3804,8 @@ mod tests {
         assert_eq!(ws.save().unwrap_err().code, ErrorCode::NotSupported);
         assert_eq!(ws.set_person(|m| m.note = "x".into()).unwrap_err().code, ErrorCode::NotSupported);
         assert_eq!(std::fs::read_to_string(ws.root.join(MANIFEST)).unwrap(), newer, "the file is untouched");
-        // Its own version on disk still saves.
-        std::fs::write(ws.root.join(MANIFEST), b"not json").unwrap();
+        // Its own version on disk still saves (a file it can't read is never written over, #2881).
+        std::fs::write(ws.root.join(MANIFEST), &current).unwrap();
         ws.save().unwrap();
     }
 
@@ -3210,6 +3914,64 @@ mod tests {
         assert!(!mine.join(crate::feed::FEED_LOCK).exists(), "an ordinary delete removes the owned lock record");
     }
 
+    /// A `craft.lock` a person already had at the project root is their app file, not our lock:
+    /// saving uses the inbox lock, and duplicating and deleting a project leave their file or
+    /// folder (and its permissions) alone.
+    #[test]
+    fn a_legacy_root_craft_lock_is_the_persons_file() {
+        fn file(root: &Path) {
+            std::fs::write(root.join("craft.lock"), b"the person's file").unwrap();
+        }
+        fn directory(root: &Path) {
+            std::fs::create_dir(root.join("craft.lock")).unwrap();
+            std::fs::write(root.join("craft.lock/keep.txt"), b"keep").unwrap();
+        }
+        fn check_file(root: &Path) {
+            assert_eq!(std::fs::read(root.join("craft.lock")).unwrap(), b"the person's file");
+        }
+        fn check_directory(root: &Path) {
+            assert_eq!(std::fs::read(root.join("craft.lock/keep.txt")).unwrap(), b"keep");
+        }
+        let d = tempfile::tempdir().unwrap();
+        type Shape = (&'static str, fn(&Path), fn(&Path));
+        let shapes: [Shape; 2] = [("file", file, check_file), ("folder", directory, check_directory)];
+        for (name, make, check) in shapes {
+            let root = d.path().join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("index.html"), "<p>hi</p>").unwrap();
+            make(&root);
+            let mut ws = Workspace::create_at(&root, name, "x", TargetRef::None, Some(ExistingFiles::Edit)).unwrap();
+            #[cfg(unix)]
+            let before = std::fs::metadata(root.join("craft.lock")).unwrap();
+            ws.set_person(|m| m.asset_budget_usd = 42.0).unwrap();
+            ws.save().unwrap();
+            #[cfg(unix)]
+            let after = std::fs::metadata(root.join("craft.lock")).unwrap();
+            check(&root);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(before.permissions().mode() & 0o777, after.permissions().mode() & 0o777, "{name}: permissions unchanged");
+                assert_eq!(
+                    std::fs::metadata(ws.root.join(MANIFEST_LOCK)).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{name}: the lock is owner-only on Unix"
+                );
+            }
+            assert!(ws.root.join(MANIFEST_LOCK).is_file(), "{name}: the save lock is in the inbox");
+            assert!(!ws.is_own_record(&root.join("craft.lock")), "{name}: the root file is the person's");
+
+            let copy = ws.duplicate(&format!("{name} copy")).unwrap();
+            check(&copy.app_dir());
+            assert!(copy.root.join(MANIFEST_LOCK).is_file(), "{name}: the copy has its own lock");
+            check(&root);
+
+            ws.delete().unwrap();
+            check(&root);
+            assert!(!root.join(MANIFEST).exists() && !root.join("inbox").exists(), "{name}: the records are gone");
+        }
+    }
+
     #[test]
     fn duplicating_a_website_keeps_its_latest_language_choice() {
         for language in [None, Some(WebsiteLanguage::Requested { tag: "de".into() }), Some(WebsiteLanguage::Original)] {
@@ -3224,6 +3986,24 @@ mod tests {
             assert_eq!(copy.manifest.website_language, language);
             assert_eq!(Workspace::open(&copy.root).unwrap().manifest.website_language, language, "the copy persists the current choice");
         }
+    }
+
+    #[test]
+    fn a_runs_save_keeps_the_build_stage_the_person_set_meanwhile() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Site", "x", TargetRef::None).unwrap();
+        let mut person = Workspace::open(&ws.root).unwrap();
+        person.set_person(|m| m.build_stage = Some(BuildStage::Compile)).unwrap();
+        ws.save().unwrap();
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.build_stage, Some(BuildStage::Compile));
+    }
+
+    #[test]
+    fn a_build_stage_this_build_does_not_know_reads_as_none() {
+        let doc = br#"{"version":11,"name":"x","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1,"build_stage":"deploy"}"#;
+        assert_eq!(read_manifest(doc).unwrap().build_stage, None);
+        let doc = br#"{"version":11,"name":"x","request":"x","target":{"kind":"none"},"created_ms":1,"updated_ms":1,"build_stage":"code"}"#;
+        assert_eq!(read_manifest(doc).unwrap().build_stage, Some(BuildStage::Code));
     }
 
     #[test]

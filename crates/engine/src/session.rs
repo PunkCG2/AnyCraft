@@ -250,7 +250,18 @@ impl Session {
 
     pub fn add_target(&mut self, target: Target) -> TargetId {
         let id = target.id.clone();
-        let annotations = self.project.as_ref().and_then(|p| p.load_annotations(&target.sha256).ok()).unwrap_or_default();
+        let annotations = self
+            .project
+            .as_ref()
+            .and_then(|p| match p.load_annotations(&target.sha256) {
+                Ok(annotations) => Some(annotations),
+                Err(error) if error.code == ErrorCode::NotFound => None,
+                Err(error) => {
+                    log::warn!("couldn't load the saved annotations for {}: {}", target.path.display(), error.message);
+                    None
+                }
+            })
+            .unwrap_or_default();
         self.targets.insert(id.clone(), OpenTarget { target, annotations, cursor: Cursor::default(), ext: Extensions::default() });
         self.active = Some(id.clone());
         id

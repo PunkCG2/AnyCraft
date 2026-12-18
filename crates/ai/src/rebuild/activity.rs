@@ -186,6 +186,12 @@ impl Activity {
 
     /// Take in one event. Returns the lines it added, for the log.
     pub(super) fn record(&self, e: &RunEvent) -> Vec<ActivityLine> {
+        // A usage save is bookkeeping beside the run, not something the run did: it doesn't end
+        // what the builder was saying, add a line, or make the run look busy. A turn's save
+        // result is the same bookkeeping.
+        if matches!(e, RunEvent::UsageSaved { .. } | RunEvent::TurnUsage { .. }) {
+            return Vec::new();
+        }
         self.touch();
         let at = self.began.elapsed();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -202,8 +208,7 @@ impl Activity {
             }
         }
         self.lines_for(e, &mut state, &mut new);
-        let lines: Vec<ActivityLine> =
-            new.into_iter().map(|(kind, text)| ActivityLine { at, kind, text: cut(&journal::scrubbed_line(&one_line(&text)), LONGEST_LINE) }).collect();
+        let lines: Vec<ActivityLine> = new.into_iter().map(|(kind, text)| ActivityLine { at, kind, text: logged(&text) }).collect();
         for l in &lines {
             if state.lines.len() >= KEPT_LINES {
                 state.lines.pop_front();
@@ -219,8 +224,9 @@ impl Activity {
             RunEvent::Agent(a) => match a {
                 // The raw stream's own text (#547): not a line of the activity log.
                 AgentEvent::TextDelta { .. } | AgentEvent::Raw { .. } => {}
-                AgentEvent::Status { text } => new.push((LineKind::Note, text.clone())),
-                AgentEvent::Output { text } => new.push((LineKind::Output, text.clone())),
+                // Shown with the project's usage (#941), not as a line of the log.
+                AgentEvent::PlanUsage { .. } => {}
+                AgentEvent::Status { .. } | AgentEvent::Output { .. } => new.extend(agent_line(a)),
                 AgentEvent::PlanUpdated { .. } => new.push((LineKind::Note, "Updated its checklist".into())),
                 AgentEvent::ToolStarted { tool, .. } if tool == "TodoWrite" => new.push((LineKind::Note, "Updated its checklist".into())),
                 AgentEvent::ToolStarted { tool, .. } if tool == "build_checklist" => {}
@@ -248,11 +254,9 @@ impl Activity {
                     state.last = Some(action);
                 }
                 AgentEvent::ConsentNeeded { title, .. } => new.push((LineKind::Note, format!("Asking permission: {title}"))),
-                // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
-                AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. } => {
+                AgentEvent::TurnDone { .. } => {
                     state.going.clear();
-                    let usage = if *tokens_unknown { "token count unknown".into() } else { format!("{input_tokens} tokens in, {output_tokens} out") };
-                    new.push((LineKind::Note, format!("The builder's turn ended ({usage})")));
+                    new.extend(agent_line(a));
                 }
                 AgentEvent::Error { message, remediation, log } => {
                     new.push((LineKind::Problem, message.clone()));
@@ -271,6 +275,7 @@ impl Activity {
                 new.push((result, format!("Check {}: {}", c.check, c.note)));
             }
             RunEvent::Preview(url) => new.push((LineKind::Note, format!("Preview at {url}"))),
+            RunEvent::UsageSaved { .. } | RunEvent::TurnUsage { .. } => {}
             RunEvent::Finished { ok, message, paused } => {
                 state.going.clear();
                 new.push((if *ok || *paused { LineKind::Stage } else { LineKind::Problem }, message.clone()));
@@ -302,6 +307,28 @@ impl Activity {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.lines.iter().skip(range.start).take(range.len()).cloned().collect()
     }
+}
+
+/// The log's words for a builder event that is neither what it said nor a tool it used: a status,
+/// a line a program printed on its own (its stderr), or the end of a turn. `None` for the rest. The
+/// CLI prints these too, through [`logged`], so a run reads the same in a terminal as in the log.
+pub fn agent_line(e: &AgentEvent) -> Option<(LineKind, String)> {
+    match e {
+        AgentEvent::Status { text } => Some((LineKind::Note, text.clone())),
+        AgentEvent::Output { text } => Some((LineKind::Output, text.clone())),
+        // A cost isn't said here: a resumed agent's figure can't be tied to one turn.
+        AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, .. } => {
+            let usage = if *tokens_unknown { "token count unknown".into() } else { format!("{input_tokens} tokens in, {output_tokens} out") };
+            Some((LineKind::Note, format!("The builder's turn ended ({usage})")))
+        }
+        _ => None,
+    }
+}
+
+/// A line as the log writes it: one line however many it came as, keys taken out, and cut to the
+/// longest line kept.
+pub fn logged(text: &str) -> String {
+    cut(&journal::scrubbed_line(&one_line(text)), LONGEST_LINE)
 }
 
 pub(super) fn is_checklist(tool: &str) -> bool {
@@ -560,6 +587,21 @@ mod tests {
         a.record(&RunEvent::Step { step: Step::Check, text: "Checking".into() });
         let texts: Vec<String> = a.lines_in(0..9).into_iter().map(|l| l.text).collect();
         assert_eq!(texts, ["Looking at it.", "warning: x", "Next", "Checking"]);
+    }
+
+    /// A usage save beside the run doesn't break up what the builder is saying or look like work.
+    #[test]
+    fn a_usage_save_is_not_activity() {
+        let a = Activity::new(Vec::new());
+        a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "Looking at ".into() }));
+        std::thread::sleep(Duration::from_millis(20));
+        a.record(&RunEvent::UsageSaved { attempt: Some(7) });
+        a.record(&RunEvent::TurnUsage { attempt: Some(7) });
+        a.record(&RunEvent::TurnUsage { attempt: None });
+        assert_eq!(a.len(), 0, "no line is added");
+        assert!(a.quiet_for() >= Duration::from_millis(10), "the quiet clock isn't touched");
+        a.record(&RunEvent::Agent(AgentEvent::TextDelta { text: "it.\n".into() }));
+        assert_eq!(a.lines_in(0..9)[0].text, "Looking at it.", "the half-said line isn't ended early");
     }
 
     #[test]

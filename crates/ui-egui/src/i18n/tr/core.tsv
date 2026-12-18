@@ -411,6 +411,7 @@ Export a report (Markdown)	Rapor dışa aktar (Markdown)
 Export captured scripts	Yakalanan betikleri dışa aktar
 Export evidence	Kanıtı dışa aktar
 Export report	Raporu dışa aktar
+Export the observed API as OpenAPI	Gözlemlenen API'yi OpenAPI olarak dışa aktar
 Extended	Genişletilmiş
 Extract an archive	Bir arşivi çıkar
 Extract firmware	Yazılımı (firmware) çıkar

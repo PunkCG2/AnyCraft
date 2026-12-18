@@ -66,7 +66,7 @@ pub const LOCAL_SERVERS: &[(&str, &str)] = &[
     ("Lemonade", "http://127.0.0.1:13305/api/v1"),
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OpenAi {
     /// For messages ("OpenAI", "OpenRouter", "Ollama"…).
     pub label: String,
@@ -86,8 +86,17 @@ pub struct OpenAi {
     /// Asked for its context window (see [`crate::window`]): OpenRouter and OpenAI-compatible
     /// services are; OpenAI's and Gemini's own model lists don't say one, so they aren't.
     pub asks_window: bool,
-    /// The longest answer to ask for, once OpenRouter has said the key can't afford more (#1213).
+    /// The longest answer to ask for, once OpenRouter has said the key can't afford more (#1213)
+    /// or the service has said the most it takes (R5.3).
     pub answer_cap: Option<u64>,
+    /// The field a remote service is sent the answer's length bound in, learned from its refusals;
+    /// `None` once it has refused both (R5.3). A server on this computer or its network gets none.
+    pub(crate) bound_field: Option<BoundField>,
+    /// The bound has been lowered once to the most the service said it takes.
+    pub(crate) bound_lowered: bool,
+    /// The service refused the bound's value as too large and stated none it takes: none is sent
+    /// until it says what the key can afford. The field itself still works (R5.3).
+    pub(crate) bound_too_large: bool,
     /// Send the request's effort as the reasoning level: only once the person chose one, since
     /// a model that doesn't reason may refuse the field (#1813).
     pub sends_effort: bool,
@@ -99,6 +108,23 @@ pub struct OpenAi {
 
 /// An answer cap smaller than this would cut a builder's file writes short: such a refusal stays one.
 const MIN_AFFORDABLE_ANSWER: u64 = 4096;
+
+/// Where an OpenAI-compatible request says how long its answer may be. Servers differ: most take
+/// `max_tokens`; OpenAI's newer models take only `max_completion_tokens` (R5.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundField {
+    MaxTokens,
+    MaxCompletionTokens,
+}
+
+impl BoundField {
+    fn key(self) -> &'static str {
+        match self {
+            BoundField::MaxTokens => "max_tokens",
+            BoundField::MaxCompletionTokens => "max_completion_tokens",
+        }
+    }
+}
 
 /// OpenRouter answers a key that isn't its own (one from the model's maker, such as Kimi's) with
 /// 401 "Missing Authentication header", so say which key it takes (#1506).
@@ -153,9 +179,36 @@ impl ListedModel {
     }
 }
 
+impl std::fmt::Debug for OpenAi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAi")
+            .field("label", &self.label)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("model", &self.model)
+            .field("extra_headers", &self.extra_headers.iter().map(|(name, _)| *name).collect::<Vec<_>>())
+            .field("react", &self.react)
+            .field("auto_react", &self.auto_react)
+            .field("openrouter", &self.openrouter)
+            .field("stream_limit", &self.stream_limit)
+            .field("asks_window", &self.asks_window)
+            .field("answer_cap", &self.answer_cap)
+            .field("sends_effort", &self.sends_effort)
+            .field("on_this_network", &self.on_this_network)
+            .finish()
+    }
+}
+
 impl OpenAi {
     pub fn official(base: Option<&str>, key: String, model: &str) -> Self {
-        Self::compatible("OpenAI", base.unwrap_or(OPENAI_BASE), Some(key), if model.is_empty() { OPENAI_DEFAULT_MODEL } else { model })
+        let mut o = Self::compatible("OpenAI", base.unwrap_or(OPENAI_BASE), Some(key), if model.is_empty() { OPENAI_DEFAULT_MODEL } else { model });
+        // OpenAI's own API takes `max_completion_tokens` on every chat model and refuses `max_tokens`
+        // on its newer ones, so starting there saves each run a refused request. Another address
+        // behind this kind starts as any compatible service does.
+        if base.is_none() {
+            o.bound_field = Some(BoundField::MaxCompletionTokens);
+        }
+        o
     }
 
     pub fn openrouter(base: Option<&str>, key: String, model: &str) -> Self {
@@ -189,6 +242,9 @@ impl OpenAi {
             openrouter: false,
             stream_limit: None,
             answer_cap: None,
+            bound_field: Some(BoundField::MaxTokens),
+            bound_lowered: false,
+            bound_too_large: false,
             sends_effort: false,
             asks_window: false,
             on_this_network: false,
@@ -214,7 +270,23 @@ impl OpenAi {
         h
     }
 
+    /// The answer bound a request is sent, and its field: the request's own `max_tokens` (what its
+    /// spending hold priced), or less once the service has said it takes or affords less. A server
+    /// on this computer or its network gets none: nothing is held for it, and a bound could cut a
+    /// long local answer short.
+    pub(crate) fn bound(&self, req: &TurnRequest<'_>) -> Option<(BoundField, u64)> {
+        if self.on_this_network || self.bound_too_large {
+            return None;
+        }
+        let asked = u64::from(req.max_tokens);
+        Some((self.bound_field?, self.answer_cap.map_or(asked, |cap| cap.min(asked))))
+    }
+
     pub fn body(&self, req: &TurnRequest<'_>) -> Value {
+        self.body_with(req, self.bound(req))
+    }
+
+    fn body_with(&self, req: &TurnRequest<'_>, bound: Option<(BoundField, u64)>) -> Value {
         let mut system = req.system.to_string();
         if self.react && !req.tools.is_empty() {
             system.push_str(&react_instructions(req.tools));
@@ -252,8 +324,8 @@ impl OpenAi {
             "stream_options": {"include_usage": true},
             "messages": messages,
         });
-        if let (Some(cap), Some(o)) = (self.answer_cap, body.as_object_mut()) {
-            o.insert("max_tokens".into(), json!(cap));
+        if let (Some((field, n)), Some(o)) = (bound, body.as_object_mut()) {
+            o.insert(field.key().into(), json!(n));
         }
         if let (true, Some(o)) = (self.sends_effort, body.as_object_mut()) {
             // OpenRouter's own field, which it maps to each provider's.
@@ -386,11 +458,19 @@ impl OpenAi {
         Ok(catalog)
     }
 
-    fn stream_once(&self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+    fn stream_once(
+        &self,
+        req: &TurnRequest<'_>,
+        bound: Option<(BoundField, u64)>,
+        on_delta: &mut dyn FnMut(Delta),
+        stop: &Stop,
+    ) -> Result<TurnResult, ToolError> {
+        // Every compatibility retry enters here too, after the previous request may have stopped.
+        stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
         let agent = http::stream_agent(self.stream_limit);
         let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
-        let (body, call) =
-            http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body(req), count).map_err(|e| self.explain_key(e))?;
+        let (body, call) = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body_with(req, bound), count)
+            .map_err(|e| self.explain_key(e))?;
         let mut r = http::read_reply(body, call, ChatStream::default(), &self.model, on_delta, stop)?;
         if self.react || self.auto_react {
             react_postprocess(&mut r, req.tools, self.react);
@@ -410,22 +490,183 @@ fn rejects_tools(e: &ToolError) -> bool {
     (status == 400 || status == 422 || status == 500 || status == 404) && (m.contains("tool") || m.contains("function"))
 }
 
+/// What a refusal says about the answer bound it was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundRefusal {
+    /// The value is larger than the service takes.
+    TooLarge,
+    /// The field sent isn't one the service takes, or it names `max_completion_tokens` instead.
+    Field,
+}
+
+/// Read a 400/422 refusal of a request sent `field`: `None` when it names neither bound field, so
+/// it isn't about the bound.
+fn bound_refusal(e: &ToolError, field: BoundField) -> Option<BoundRefusal> {
+    // Only an HTTP status counts: an error inside a stream may come after text and usage already
+    // arrived, and asking again would lose that answer's count.
+    let status = e.details.as_ref().and_then(|d| d.get(http::HTTP_STATUS_KEY)).and_then(Value::as_u64);
+    if !matches!(status, Some(400 | 422)) {
+        return None;
+    }
+    let m = e.message.to_ascii_lowercase();
+    let names_max = m.contains("max_tokens");
+    let names_completion = m.contains("max_completion_tokens");
+    if !names_max && !names_completion {
+        return None;
+    }
+    let any = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    let unsupported =
+        any(&["unsupported", "not supported", "unrecogni", "unknown", "deprecated", "not allowed", "not permitted", "extra inputs", "unexpected", "no longer"]);
+    let too_large = any(&["too large", "too big", "too high", "exceed", "at most", "less than or equal", "maximum", "valid range", "greater than"]);
+    match field {
+        _ if too_large && !unsupported => Some(BoundRefusal::TooLarge),
+        BoundField::MaxTokens if names_completion || unsupported => Some(BoundRefusal::Field),
+        BoundField::MaxCompletionTokens if names_completion && unsupported => Some(BoundRefusal::Field),
+        _ => None,
+    }
+}
+
+/// The largest number a refusal states that is below `sent`: the most the service says it takes.
+/// A number inside a word or a model's name ("gpt-4o-2024-08-06", "32k") isn't one; a thousands
+/// comma ("16,384") is read through.
+fn stated_maximum(message: &str, sent: u64) -> Option<u64> {
+    let chars: Vec<char> = message.chars().collect();
+    let at = |i: usize| chars.get(i).copied();
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '/'));
+    let mut best: Option<u64> = None;
+    let mut i = 0;
+    while let Some(c) = at(i) {
+        if !c.is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let before = i.checked_sub(1).and_then(at);
+        let joined_before = word(before) || (matches!(before, Some('-' | '.')) && word(i.checked_sub(2).and_then(at)));
+        // "[1,512]" lists two numbers: a comma there separates them. A parenthesis doesn't count:
+        // "(16,384)" read as 384 would be taken and cut every answer short, while a misread range
+        // is only refused again, and the bound dropped.
+        let listed = chars.get(..i).and_then(|c| c.iter().rev().find(|c| !c.is_whitespace())) == Some(&'[');
+        let mut digits = String::new();
+        while let Some(d) = at(i) {
+            if d.is_ascii_digit() {
+                digits.push(d);
+                i += 1;
+            } else if d == ',' && !listed && (1..=3).all(|k| at(i + k).is_some_and(|c| c.is_ascii_digit())) && !at(i + 4).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let joined_after = word(at(i)) || (matches!(at(i), Some('-' | '.')) && word(at(i + 1)));
+        if joined_before || joined_after {
+            continue;
+        }
+        if let Ok(n) = digits.parse::<u64>()
+            && n > 0
+            && n < sent
+        {
+            best = best.max(Some(n));
+        }
+    }
+    best
+}
+
+impl OpenAi {
+    /// Change what the next request is sent after `e` refused this one, which was sent `bound`;
+    /// false when nothing would make asking again different. Every change here happens at most
+    /// once per client (`unbounded` and `afforded` once per turn), so a turn asks again only a
+    /// few times however the service answers.
+    fn recover(&mut self, e: &ToolError, req: &TurnRequest<'_>, bound: Option<(BoundField, u64)>, unbounded: &mut bool, afforded: &mut bool) -> bool {
+        let said = |key: &str| e.details.as_ref().and_then(|d| d.get(key)).and_then(Value::as_bool) == Some(true);
+        if let Some((field, sent)) = bound {
+            // Too long for the model's context with the bound counted in: whatever room is left is
+            // less than the bound, so this request is asked again without one and stays inside
+            // what its hold priced.
+            if said("context_overflow") && !*unbounded {
+                log::info!("{} has less room left than the answer bound; asking without one", self.label);
+                *unbounded = true;
+                return true;
+            }
+            match bound_refusal(e, field) {
+                Some(BoundRefusal::TooLarge) => {
+                    // The service's own words, after "<label> answered <status>: ", so the status isn't read.
+                    let words = e.message.split_once(" answered ").and_then(|(_, rest)| rest.split_once(": ")).map_or(e.message.as_str(), |(_, words)| words);
+                    match stated_maximum(words, sent).filter(|_| !self.bound_lowered) {
+                        Some(most) => {
+                            log::info!("{} takes an answer of at most {most} tokens; asking for that", self.label);
+                            self.answer_cap = Some(most);
+                            self.bound_lowered = true;
+                        }
+                        // Its own limit is lower than ours, so an answer can't run past ours.
+                        None => {
+                            log::warn!("{} refused the answer bound and didn't say one it takes; asking without one", self.label);
+                            self.bound_too_large = true;
+                        }
+                    }
+                    return true;
+                }
+                Some(BoundRefusal::Field) if field == BoundField::MaxTokens => {
+                    log::info!("{} doesn't take max_tokens; sending max_completion_tokens", self.label);
+                    self.bound_field = Some(BoundField::MaxCompletionTokens);
+                    return true;
+                }
+                Some(BoundRefusal::Field) => {
+                    log::warn!("{} takes no output bound; its answers aren't held to what their spending hold priced", self.label);
+                    self.bound_field = None;
+                    return true;
+                }
+                None => {}
+            }
+        }
+        if !self.react && self.auto_react && !req.tools.is_empty() && (rejects_tools(e) || self.no_provider_for_tools(e)) {
+            log::info!("{} rejected tool calling; switching to the text protocol", self.label);
+            self.react = true;
+            return true;
+        }
+        // OpenRouter holds the answer bound's worth of output against the key's credit (the model's
+        // whole output limit when none is sent); it says what it can afford, so ask once more for an
+        // answer that long (#1213), never longer than the request's own bound, which its spending
+        // hold priced (R5.3). A request that asks for less than the usual minimum (a connection
+        // check) needs only that.
+        let asked = u64::from(req.max_tokens);
+        let affords = affordable(e).map(|n| n.min(asked));
+        if self.openrouter && !*afforded && affords.is_some_and(|n| n >= MIN_AFFORDABLE_ANSWER.min(asked) && self.answer_cap.is_none_or(|c| n < c)) {
+            self.answer_cap = affords;
+            *afforded = true;
+            // The cap is what is asked for next, even after a context overflow or a value the
+            // service called too large dropped the bound.
+            *unbounded = false;
+            self.bound_too_large = false;
+            log::info!("{} can afford an answer of {:?} tokens; asking for that", self.label, self.answer_cap);
+            return true;
+        }
+        false
+    }
+}
+
 impl ChatModel for OpenAi {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
-        match self.stream_once(req, on_delta, stop) {
-            Err(e) if !self.react && self.auto_react && !req.tools.is_empty() && (rejects_tools(&e) || self.no_provider_for_tools(&e)) => {
-                log::info!("{} rejected tool calling; switching to the text protocol", self.label);
-                self.react = true;
-                self.stream_once(&TurnRequest { tag: req.tag.again(), ..req.clone() }, on_delta, stop)
+        let (mut unbounded, mut afforded) = (false, false);
+        let mut prior_unknown = false;
+        let mut attempt = req.clone();
+        loop {
+            let bound = if unbounded { None } else { self.bound(req) };
+            let mut e = match self.stream_once(&attempt, bound, on_delta, stop) {
+                Err(e) => e,
+                done => return done,
+            };
+            // An unsent retry cannot erase the possible cost of an earlier attempt.
+            if prior_unknown
+                && e.code == ErrorCode::Cancelled
+                && let Some(Value::Object(details)) = e.details.as_mut()
+            {
+                details.remove(http::UNSENT_KEY);
             }
-            // With no max_tokens, OpenRouter holds the model's whole output limit against the key's
-            // credit; it says what it can afford, so ask once more for an answer that long (#1213).
-            Err(e) if self.openrouter && affordable(&e).is_some_and(|n| n >= MIN_AFFORDABLE_ANSWER && self.answer_cap.is_none_or(|c| n < c)) => {
-                self.answer_cap = affordable(&e);
-                log::info!("{} can afford an answer of {:?} tokens; asking for that", self.label, self.answer_cap);
-                self.stream_once(&TurnRequest { tag: req.tag.again(), ..req.clone() }, on_delta, stop)
+            prior_unknown |= !http::never_answered(&e);
+            if !self.recover(&e, req, bound, &mut unbounded, &mut afforded) {
+                return Err(e);
             }
-            other => other,
+            attempt = TurnRequest { tag: req.tag.again(), ..req.clone() };
         }
     }
 
@@ -1527,6 +1768,18 @@ mod tests {
         assert_eq!(calls[0]["extra_content"], extra, "kept with the call whose arguments were cut off");
         assert_eq!(calls[0]["function"]["name"], "look");
         assert!(calls[1].get("extra_content").is_none(), "only on the call it came with");
+    }
+
+    /// R5.3: the most a refusal states is a standalone number below what was sent; digits inside a
+    /// model's name or a size like "32k" aren't one, and a thousands comma is read through.
+    #[test]
+    fn a_stated_maximum_is_a_standalone_number_below_what_was_sent() {
+        assert_eq!(stated_maximum("the valid range of max_tokens is [1, 8192]", 64_000), Some(8192));
+        assert_eq!(stated_maximum("the valid range of max_tokens is [1,512]", 64_000), Some(512), "a range's comma separates");
+        assert_eq!(stated_maximum("the valid range of max_tokens is [ 1,512 ]", 64_000), Some(512), "with a space after the bracket too");
+        assert_eq!(stated_maximum("max_tokens: 64000 > 16,384, the most gpt-4o-2024-08-06 takes", 64_000), Some(16_384));
+        assert_eq!(stated_maximum("max_tokens is too large for llama3.1:8b or a 32k model", 64_000), None);
+        assert_eq!(stated_maximum("max_tokens must be at most 128000.", 64_000), None, "not below what was sent");
     }
 
     #[test]

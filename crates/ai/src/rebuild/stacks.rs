@@ -78,7 +78,12 @@ struct Table {
 /// stack gets the generic instruction instead of the app failing; a test keeps it parsing.
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(|| parse(include_str!("stacks.toml")).unwrap_or_default())
+    TABLE.get_or_init(|| {
+        parse(include_str!("stacks.toml")).unwrap_or_else(|e| {
+            log::error!("The built-in stack table does not parse: {:?}", e.span());
+            Table::default()
+        })
+    })
 }
 
 pub fn catalogue() -> &'static [Stack] {
@@ -116,6 +121,12 @@ pub fn words(request: &str) -> String {
         .collect();
     let read = read.join(" ");
     format!(" {} ", read.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
+}
+
+/// Whether a stack makes a console program ("Rust (console)"): an app on it opens no window, so
+/// it's never pictured and never asked for a picture option.
+pub fn is_console(stack: &str) -> bool {
+    words(stack).contains(" console ")
 }
 
 pub fn get(name: &str) -> Option<&'static Stack> {
@@ -219,7 +230,7 @@ pub type LanguageFiles = Vec<(&'static str, Option<Vec<(std::path::PathBuf, u64,
 
 pub fn language_files(app: &std::path::Path) -> LanguageFiles {
     let stat = |p: std::path::PathBuf| {
-        let meta = std::fs::metadata(&p).ok();
+        let meta = crate::fsio::present(std::fs::metadata(&p), "Reading the size of a project file");
         let (len, time) = (meta.as_ref().map_or(0, std::fs::Metadata::len), meta.and_then(|m| m.modified().ok()));
         (p, len, time)
     };
@@ -303,6 +314,16 @@ pub fn steps(stack: &str, editor: Option<&std::path::Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_stacks_are_told_from_windowed_ones() {
+        for console in ["Rust (console)", "C# Console App", "Go (console)"] {
+            assert!(is_console(console), "{console}");
+        }
+        for windowed in ["Rust + egui (eframe)", "Unity", "Tauri client", "", "Rust (consoles game)", "Python CLI"] {
+            assert!(!is_console(windowed), "{windowed}");
+        }
+    }
 
     #[test]
     fn recording_bevy_keeps_the_kind_of_a_rust_game() {

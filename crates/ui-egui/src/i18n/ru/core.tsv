@@ -399,6 +399,7 @@ Export a report (Markdown)	Экспортировать отчёт (Markdown)
 Export captured scripts	Экспортировать записанные скрипты
 Export evidence	Экспортировать доказательства
 Export report	Экспортировать отчёт
+Export the observed API as OpenAPI	Экспортировать наблюдаемый API как OpenAPI
 Extended	Расширенный
 Extract an archive	Распаковать архив
 Extract firmware	Извлечь прошивку

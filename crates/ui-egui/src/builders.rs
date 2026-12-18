@@ -480,15 +480,16 @@ pub fn need_builder_modal(app: &mut CraftApp, ui: &mut Ui, start: bool, close: &
         // Agents on other computers (from `~/.ssh/config`) are offered without checking them, so
         // they don't make the hints about this one any less true.
         let hints = if found.iter().all(|b| b.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty())) { &app.detect_hints[..] } else { &[] };
+        // Only the hints about coding agents: Settings › AI explains a model server that wasn't found.
         for hint in hints {
-            match hint {
-                craft_anything_ai::detect::DetectHint::ClaudeDesktopWithoutCli { .. } => ui.add(
+            if let craft_anything_ai::detect::DetectHint::ClaudeDesktopWithoutCli { .. } = hint {
+                ui.add(
                     egui::Label::new(
                         RichText::new(tr("The Claude desktop app is installed, but building needs Claude Code, its separate command-line tool. Install Claude Code, sign in to it once in a terminal, then look again.")).color(t.text_dim),
                     )
                     .wrap(),
-                ),
-            };
+                );
+            }
         }
     }
     for b in found {

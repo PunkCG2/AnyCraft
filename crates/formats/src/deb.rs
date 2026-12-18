@@ -269,6 +269,9 @@ fn unpack<'a>(raw: &'a [u8], codec: &'static str, cap: u64) -> Result<Cow<'a, [u
         decompress::DecompressError::TooLarge => ("member_too_large", format!("the {codec} stream expands past the {cap}-byte limit")),
         decompress::DecompressError::Truncated => ("member_damaged", format!("the {codec} stream ends early")),
         decompress::DecompressError::Corrupt => ("member_damaged", format!("the {codec} stream is damaged")),
+        decompress::DecompressError::Unsupported(feature) => {
+            ("member_unsupported", format!("the {codec} stream declares {feature}, which this reader can't decode"))
+        }
     };
     match codec {
         "none" => Ok(Cow::Borrowed(raw)),

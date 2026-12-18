@@ -548,17 +548,28 @@ mod tests {
         assert!(!app.state.game.looking);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_non_text_folder_is_refused_before_a_look_starts() {
-        use std::os::unix::ffi::OsStringExt;
-        let d = tempfile::tempdir().unwrap();
-        let mut name = b"game-".to_vec();
-        name.push(0xFF);
-        let folder = d.path().join(std::ffi::OsString::from_vec(name));
-        std::fs::create_dir(&folder).unwrap();
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = b"game-".to_vec();
+            bytes.push(0xFF);
+            std::ffi::OsString::from_vec(bytes)
+        };
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = "game-".encode_utf16().collect();
+            wide.push(0xD800);
+            std::ffi::OsString::from_wide(&wide)
+        };
+        let (_d, a, _b) = two_folders();
+        // `folder_picked` rejects non-UTF-8 paths before touching disk, so construct the path
+        // without creating it (APFS on macOS refuses invalid UTF-8 directory names with EILSEQ).
+        let folder = a.join(name);
         assert!(folder.to_str().is_none(), "the folder's name isn't text");
-        let (_d2, a, _b) = two_folders();
         let mut app = app();
         app.state.game.folder = Some(a.clone());
         folder_picked(&mut app, folder);

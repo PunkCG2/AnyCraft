@@ -146,6 +146,20 @@ the engine store
 a standard install folder
 an unpacked copy
 Ghidra {version}: {path}, from {source}.
+{agent} hasn't reported its plan's usage limits, so they can't be shown.
+Reported by {agent} {ago} ago.
+5-hour limit
+Weekly limit
+Weekly limit (Opus)
+Weekly limit (Sonnet)
+Extra usage
+Limit ({id})
+Used up
+{n}% used
+Near the limit
+Within the limit
+{used}, resets in {when}
+{used} before it reset
 Some searches didn't finish, so something may be missing: {searches}.
 coding agents other than OpenCode
 the server at {address}
@@ -180,7 +194,9 @@ no reply {n} s
 {backend}: HTTP 429. Craft Anything will send the request again.
 {backend}: Craft Anything will send the request again.
 {backend}: new HTTP 429 refusal of the request sent at {time}
-Export the observed API as OpenAPI
+Resize the list
+Resize the side panel
+Resize the console
 Waiting for your answer: {what}
 All
 Already installed
@@ -248,7 +264,8 @@ What API keys were billed isn't known: the usage record can't be read.
 {n} min
 {time}, from Settings
 Billed to API keys so far: {amount}
-Craft Anything doesn't count {builder}'s charges against this limit: it can't see what the agent's own account is billed.
+If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; Claude Code also stops itself at what is left. Builds on a plan don't count.
+{builder} runs on another computer over SSH, where Craft Anything doesn't check whether it uses an API key, so this limit doesn't hold its builds.
 Saving the last change…
 {builder} isn't billed to an API key, so its builds don't count against this limit.
 {builder} runs on a server of your own, so its builds aren't billed and don't count against this limit.
@@ -257,3 +274,13 @@ Show the card
 Craft Anything counts only builds it bills to an API key itself, so {builder}'s builds aren't counted against a spending limit.
 Choose more engines
 {engine} ({n}/{count}): {phase}
+{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.
+This answer's cost isn't in the project's usage:
+Craft Anything {new} is available (you have {now}).
+Get it
+Later
+Check quietly
+When the app opens, check quietly for a newer Craft Anything and say so on Home. The check uses the ArtCraft release catalog or GitHub. These servers can see your public IP address and other connection metadata. No answer is fine.
+Craft Anything doesn't set the time limit of {builder}'s own commands, so this limit reaches only the ones it runs through Craft Anything. A command that runs long is named in the build's feed.
+LM Studio is installed, but its local server isn't running. Start the server in LM Studio, load a model, then press Detect.
+Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are found only while they run. One on another port or computer can be added on the Custom endpoint tab.

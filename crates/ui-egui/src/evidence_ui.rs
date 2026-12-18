@@ -227,6 +227,8 @@ pub fn ledger_row(ui: &mut Ui, e: &Evidence, selected: bool) -> bool {
         })
         .response;
     let resp = resp.interact(egui::Sense::click());
+    // A row you can pick, named by the operation it starts with (#2813).
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, nice_operation(&e.operation)));
     if resp.hovered() && !selected {
         ui.painter().rect_stroke(resp.rect, t.radius_sm, egui::Stroke::new(1.0, t.field_border), egui::StrokeKind::Inside);
     }

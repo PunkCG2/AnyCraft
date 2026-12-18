@@ -411,6 +411,7 @@ Export a report (Markdown)	Ekspordi aruanne (Markdown)
 Export captured scripts	Ekspordi salvestatud skriptid
 Export evidence	Ekspordi tõendid
 Export report	Ekspordi aruanne
+Export the observed API as OpenAPI	Ekspordi jälgitud API OpenAPI-na
 Extended	Laiendatud
 Extract an archive	Paki arhiiv lahti
 Extract firmware	Paki püsivara lahti

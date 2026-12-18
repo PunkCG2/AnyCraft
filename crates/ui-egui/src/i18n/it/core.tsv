@@ -412,6 +412,7 @@ Export a report (Markdown)	Esporta un report (Markdown)
 Export captured scripts	Esporta gli script catturati
 Export evidence	Esporta le prove
 Export report	Esporta il report
+Export the observed API as OpenAPI	Esporta l'API osservata come OpenAPI
 Extended	Estesa
 Extract an archive	Estrai un archivio
 Extract firmware	Estrai il firmware

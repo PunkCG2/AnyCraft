@@ -68,6 +68,8 @@ impl TurnFailure {
         let kind = match (status, provider) {
             _ if never_fits => FailureKind::Configuration,
             (Some(401 | 403), _) | (_, Some("authentication_error" | "permission_error" | "invalid_api_key")) => FailureKind::Authentication,
+            // Gemini answers a bad key with 400, which `http::status_error` reads as a rejected key (#872).
+            (Some(400), _) if error.code == ErrorCode::NoPermission => FailureKind::Authentication,
             (Some(402), _) | (_, Some("billing_error" | "insufficient_quota")) => FailureKind::Billing,
             (Some(429), _) | (_, Some("rate_limit_error" | "rate_limit_exceeded")) => FailureKind::RateLimited,
             (Some(408 | 500..=599), _) | (_, Some("overloaded_error" | "api_error")) => FailureKind::Transient,

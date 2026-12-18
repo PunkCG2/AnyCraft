@@ -74,6 +74,7 @@ fn settings_fits_and_remains_usable_in_each_viewport_and_language() {
         focused_tabs_survive_resizing(mode, &mut failures);
         server_model_choices_fit(mode, &mut failures);
         translated_key_rows_fit(mode, &mut failures);
+        columns_keep_their_width_in_every_language(mode, &mut failures);
         repeated_errors_return_into_view(mode, &mut failures);
         settings_errors_have_one_visible_copy(mode, &mut failures);
         // The harness receives window points at native scale 1; egui's real zoom then halves
@@ -334,6 +335,39 @@ fn server_model_choices_fit(mode: Mode, failures: &mut Vec<String>) {
     }
 }
 
+/// The dialog and the column the General page's controls start in are sized by the layout, not
+/// by translated text (#2857): a long row title wraps, and a drop-down keeps the row's control
+/// width. Every drop-down on the page (Language among them) keeps English's place and width.
+fn columns_keep_their_width_in_every_language(mode: Mode, failures: &mut Vec<String>) {
+    let layout = |h: &Harness<'_, CraftApp>| {
+        let combos: Vec<egui::Rect> = h.query_all_by_role(egui::accesskit::Role::ComboBox).map(|n| n.rect()).collect();
+        (modal(h), combos)
+    };
+    let moved = |a: egui::Rect, b: egui::Rect| (a.left() - b.left()).abs() > 0.5 || (a.width() - b.width()).abs() > 0.5;
+    // The languages the report names first, then every other catalog.
+    let named = ["en", "de", "ru", "ja", "th"];
+    let langs = named.into_iter().chain(i18n::LANGUAGES.iter().map(|l| l.code).filter(|c| !named.contains(c)));
+    let sizes = [("desktop", egui::vec2(1440.0, 900.0)), ("normal", egui::vec2(900.0, 600.0))];
+    let english: Vec<_> = sizes.iter().map(|(_, size)| layout(&harness(mode, *size, 1.0, "en"))).collect();
+    for lang in langs {
+        for ((name, size), (modal_en, combos_en)) in sizes.iter().zip(&english) {
+            let (dialog, combos) = layout(&harness(mode, *size, 1.0, lang));
+            if moved(dialog, *modal_en) {
+                failures.push(format!("columns/{lang}/{name}: dialog {dialog:?}, English {modal_en:?}"));
+            }
+            if combos.len() != combos_en.len() || combos.is_empty() {
+                failures.push(format!("columns/{lang}/{name}: {} drop-downs, English {}", combos.len(), combos_en.len()));
+            }
+            for (i, (rect, en)) in combos.iter().zip(combos_en).enumerate() {
+                if moved(*rect, *en) {
+                    failures.push(format!("columns/{lang}/{name}: drop-down {i} at {rect:?}, English {en:?}"));
+                }
+            }
+        }
+    }
+    i18n::set_language("en");
+}
+
 fn translated_key_rows_fit(mode: Mode, failures: &mut Vec<String>) {
     for lang in ["en", "tr", "de"] {
         for width in [360.0, 399.0, 400.0, 410.0, 430.0, 500.0] {
@@ -577,7 +611,7 @@ fn navigation_and_editing(mode: Mode) {
     // value's persisted representation under a temporary path; exit_settings covers the worker.
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
-    h.state().settings.save_to(&config).unwrap();
+    h.state().settings.clone().save_to(&config).unwrap();
     assert_eq!(craft_anything_engine::Settings::load_from(&config).theme, "studio-light");
     assert_eq!(h.get_by_label("Close").rect(), close, "content scrolling leaves Close in place");
     screenshot(&mut h, "en-small-2x-scrolled-theme");

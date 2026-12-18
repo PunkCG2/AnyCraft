@@ -411,6 +411,7 @@ Export a report (Markdown)	Xuất báo cáo (Markdown)
 Export captured scripts	Xuất các script đã thu được
 Export evidence	Xuất bằng chứng
 Export report	Xuất báo cáo
+Export the observed API as OpenAPI	Xuất API đã quan sát dưới dạng OpenAPI
 Extended	Mở rộng
 Extract an archive	Giải nén một kho lưu trữ
 Extract firmware	Trích xuất firmware

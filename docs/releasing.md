@@ -5,9 +5,9 @@ A release is whatever is on the `release` branch. Pushing to it makes
 draft GitHub Release, which a maintainer publishes once every job is green. Signing needs the
 maintainers' certificates (secrets of the `release` environment, which only the `release` branch can read), so a fork's run produces unsigned packages.
 
-`ci.yml` checks every pull request and every push to `main` once the repository is public; while
-it's private its jobs are skipped (they would cost Actions minutes), so run it by hand before a
-release: `gh workflow run ci.yml --ref main`. The other workflows (`freebsd.yml`,
+`ci.yml` checks every pull request and every push to `main` through the shared gate workflow,
+without a repository-visibility condition: private-repository runs can also consume Actions minutes.
+It can also be dispatched manually: `gh workflow run ci.yml --ref main`. The other workflows (`freebsd.yml`,
 `windows-arm64.yml`, `packaging-lint.yml`) run by hand (`gh workflow run <file>`).
 
 ## Cutting a release
@@ -116,3 +116,15 @@ Plus `SHA256SUMS.txt`.
   when `CRAFT_FONTS_DIR` is missing or bad, so set both. Every package ships all their licences
   (`OFL-*.txt`, craft-fonts' as `OFL-<font>.txt`).
 - **The WiX UpgradeCode** `8F69A8B5-4384-479B-B3FF-93C5374BCA51` belongs to Craft Anything for good.
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/craft-anything` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.

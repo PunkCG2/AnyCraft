@@ -133,7 +133,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     let bar = ui.max_rect();
     // Empty parts of the bar move the window and double-click maximises. This is registered
     // before the controls, so they get their own clicks.
-    let drag = ui.interact(bar, ui.scope_id().with("titlebar-drag"), egui::Sense::click_and_drag());
+    // Not focusable: it's the window's own frame, with nothing a key could do, so tabbing
+    // stopped on a nameless strip (#2813). Moving the window from the keyboard is the system's.
+    let drag = ui.interact(bar, ui.scope_id().with("titlebar-drag"), egui::Sense::click_and_drag() - egui::Sense::FOCUSABLE);
     if edge_at(&ctx).is_none() && drag.drag_started_by(egui::PointerButton::Primary) {
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
@@ -152,7 +154,10 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         // Room for macOS's buttons, kept in full screen too: they slide back in when the pointer
         // reaches the top of the screen, and land there instead of over the app mark.
         ui.add_space(if NATIVE_FRAME { NATIVE_BUTTONS_WIDTH } else { 12.0 } * s);
-        if ui.add(crate::app_icon(22.0 * s).sense(egui::Sense::click())).on_hover_text(tr("Home")).clicked() {
+        let home = ui.add(crate::app_icon(22.0 * s).sense(egui::Sense::click()));
+        // A button to Home, named as its tooltip says; egui gave the picture no name (#2813).
+        home.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr("Home")));
+        if home.on_hover_text(tr("Home")).clicked() {
             app.state.screen = Screen::Home;
         }
         ui.label(theme::label_text("Craft Anything", theme::LABEL * s).color(t.text).strong());
@@ -343,7 +348,7 @@ fn backend_picker(app: &mut CraftApp, ui: &mut Ui) {
         spacing.button_padding *= s;
         spacing.icon_width *= s;
         spacing.icon_spacing *= s;
-        widgets::dropdown("backend-picker")
+        let picker = widgets::dropdown("backend-picker")
             .selected_text(theme::label_text(&current, theme::LABEL * s).color(if app.state.backend.is_some() { t.text } else { t.text_dim }))
             .icon(move |ui, rect, _, _| icons::paint(ui, rect.expand(2.0 * s), "chevron-down", 14.0 * s, Tokens::get(ui.ctx()).icon))
             .width(190.0 * s)
@@ -362,8 +367,9 @@ fn backend_picker(app: &mut CraftApp, ui: &mut Ui) {
                     setup = true;
                 }
             })
-            .response
-            .on_hover_text(tr("Which AI answers your questions"));
+            .response;
+        // Named for the "AI" its text starts with; the choice is its value (#2813).
+        widgets::named(picker, "AI").on_hover_text(tr("Which AI answers your questions"));
     });
     if let Some(c) = choice {
         app.choose_backend(c);

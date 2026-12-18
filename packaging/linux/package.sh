@@ -63,8 +63,17 @@ echo "==> Craft Anything $VERSION for Linux $ARCH ($FORMATS; ${BINS[*]}; channel
 
 if [[ "$SKIP_BUILD" = 0 ]]; then
   (cd "$ROOT" && cargo build --release --locked "${CARGO_PKGS[@]}" ${CROSS_TARGET:+--target "$CROSS_TARGET"})
+  # The man-and-completions example writes craft-anything-cli's man pages and shell completions below.
+  # It is built in its own cargo run: built with the binaries, its dev-dependencies' features would be
+  # unified into them. A cross build cannot run it, so it is built for the host (env -u keeps a
+  # CARGO_BUILD_TARGET from the environment out of it, as the FreeBSD script does).
+  if [[ "$HAS_CLI" = 1 ]]; then
+    (cd "$ROOT" && env -u CARGO_BUILD_TARGET cargo build --release --locked -p craft-anything-cli --example man-and-completions)
+  fi
 fi
 BIN="$CARGO_TARGET_DIR/${CROSS_TARGET:+$CROSS_TARGET/}release"
+# Host-built: the example is run here, so a cross build finds it in the host's release directory.
+HOST_BIN="$CARGO_TARGET_DIR/release"
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
@@ -74,6 +83,21 @@ for bin in "${BINS[@]}"; do
   install -Dm755 "$BIN/$bin" "$STAGE/usr/bin/$bin"
   "${CROSS_COMPILE:-}strip" "$STAGE/usr/bin/$bin" 2>/dev/null || true
 done
+# craft-anything-cli's man pages and shell completions (RFC-0018 rule 1.9), from its clap definition, written
+# by the example built above (a --skip-build run needs it built too). zsh reads site-functions on Fedora
+# and openSUSE; the deb also links the completion into Debian's vendor-completions (nfpm.yaml).
+if [[ "$HAS_CLI" = 1 ]]; then
+  CLI_DOCS="$HOST_BIN/examples/man-and-completions"
+  if [[ ! -x "$CLI_DOCS" ]]; then
+    echo "error: $CLI_DOCS is not built (cargo build --release -p craft-anything-cli --example man-and-completions)" >&2
+    exit 1
+  fi
+  "$CLI_DOCS" "$WORK/cli-docs"
+  install -Dm644 -t "$STAGE/usr/share/man/man1" "$WORK"/cli-docs/*.1
+  install -Dm644 "$WORK/cli-docs/craft-anything-cli.bash" "$STAGE/usr/share/bash-completion/completions/craft-anything-cli"
+  install -Dm644 "$WORK/cli-docs/_craft-anything-cli" "$STAGE/usr/share/zsh/site-functions/_craft-anything-cli"
+  install -Dm644 "$WORK/cli-docs/craft-anything-cli.fish" "$STAGE/usr/share/fish/vendor_completions.d/craft-anything-cli.fish"
+fi
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 if [[ "$IS_NIGHTLY" = 1 ]]; then
   sed -e 's|^StartupWMClass=.*|StartupWMClass=ai.storyteller.craft-anything.nightly-v1|' \
@@ -163,6 +187,13 @@ exec /usr/lib/craft-anything-nightly/craft-anything-cli "$@"
 CLI_WRAPPER
       chmod 755 "$NFPM_STAGE/usr/bin/$NFPM_CLI"
       rm -f "$NFPM_STAGE/usr/bin/craft-anything-cli"
+      # The CLI's man pages and completions name craft-anything-cli, which this package doesn't ship, and
+      # stable's packages own the same paths, so installing both would fail. Nightly leaves them out; the
+      # Debian zsh symlink to the completion goes too (nfpm.yaml, #cli-ref).
+      rm -f "$NFPM_STAGE"/usr/share/man/man1/craft-anything-cli*.1 \
+        "$NFPM_STAGE/usr/share/bash-completion/completions/craft-anything-cli" \
+        "$NFPM_STAGE/usr/share/zsh/site-functions/_craft-anything-cli" \
+        "$NFPM_STAGE/usr/share/fish/vendor_completions.d/craft-anything-cli.fish"
     fi
     mv "$NFPM_STAGE/usr/share/doc/craft-anything" "$NFPM_STAGE/usr/share/doc/$NFPM_NAME"
     sed -e "s#^Exec=craft-anything\([[:space:]]\|$\)#Exec=$NFPM_BIN\1#" \
@@ -190,11 +221,14 @@ CLI_WRAPPER
   # Without the CLI, drop its `#cli` lines.
   cli_filter='/#cli$/d'
   [[ "$HAS_CLI" = 1 ]] && cli_filter='s/ #cli$//'
+  # The zsh symlink (#cli-ref) follows the CLI's completions: Nightly, which ships none of them, drops it.
+  ref_filter='/#cli-ref$/d'
+  [[ "$HAS_CLI" = 1 && "$IS_NIGHTLY" = 0 ]] && ref_filter='s/ #cli-ref$//'
   DROP_LIB_TREE=
   # shellcheck disable=SC2016
   [[ -d "$NFPM_STAGE/usr/lib" ]] || DROP_LIB_TREE='\|^  - src: \${STAGE}/usr/lib/|,+2d;'
   # shellcheck disable=SC2016
-  sed -e "${DROP_LIB_TREE}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g" -e "$cli_filter" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
+  sed -e "${DROP_LIB_TREE}s|\${STAGE}|$NFPM_STAGE|g;s|\${NFPM_BIN}|$NFPM_BIN|g;s|\${NFPM_CLI}|$NFPM_CLI|g" -e "$cli_filter" -e "$ref_filter" "$HERE/nfpm.yaml" >"$WORK/nfpm.yaml"
   for fmt in deb rpm; do
     if has "$fmt"; then (cd "$ROOT" && nfpm package -f "$WORK/nfpm.yaml" -p "$fmt" -t "$DIST/$BASENAME.$fmt"); fi
   done

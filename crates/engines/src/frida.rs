@@ -308,6 +308,39 @@ impl Frida {
             .remediation(INSTALL)
             .spawn()
     }
+
+    /// Load `script_file` into the running process `pid` in a quiet Frida of its own, and keep
+    /// it loaded until the returned process ends: a script that can be unloaded without touching
+    /// the other scripts on the same process. Its stdin is a pipe the caller keeps open; every line
+    /// it prints goes to `on_line`. An exception in the script ends it (`--exit-on-error`), so a
+    /// broken script reads as unloaded, not running. A spawned program that waits before its
+    /// first instruction can take a script this way too. The wall deadline set with
+    /// [`Frida::timeout`] bounds it.
+    pub fn script_host(
+        &self,
+        selector: &Selector,
+        pid: u32,
+        script_file: &Path,
+        on_line: impl Fn(&str) + Send + Sync + Clone + 'static,
+    ) -> Result<RunningProcess, ToolError> {
+        let mut args = selector.args()?;
+        args.push(OsStr::new("-p").into());
+        args.push(OsString::from(pid.to_string()));
+        args.extend(["-q", "-t", "inf", "--no-auto-reload", "--exit-on-error", "-l"].map(OsString::from));
+        args.push(script_file.as_os_str().to_owned());
+        refuse_options_files(&args)?;
+        Process::new(&self.path)
+            .args(args)
+            .stdin(StdinMode::Piped)
+            .timeout(self.wall)
+            .stdout_cap(64 * 1024)
+            .stderr_cap(64 * 1024)
+            .on_stdout_line(on_line.clone())
+            .on_stderr_line(on_line)
+            .label("frida")
+            .remediation(INSTALL)
+            .spawn()
+    }
 }
 
 /// Whether `arg` makes Frida read a file of its own options: it looks for these anywhere in its

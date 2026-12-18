@@ -3107,8 +3107,11 @@ Owner: open · Status: in progress
       feature/r3.3-frida-sessions
 - [ ] Try a live session on a phone over USB and on a remote frida-server, and attach to a running
       process where ptrace is allowed (the Linux container used had no ptrace permission)
-- [ ] Unload one script without running the session's other scripts again (Frida's console loads
-      them as one; a runner of our own on Frida's API would keep them apart)
+- [x] Unload one script without running the session's other scripts again: each script runs in a
+      quiet `frida -q -t inf --exit-on-error` of its own attached to the session's process, so
+      forgetting one ends only it and each script's later output comes back apart
+      (`new_messages`); ending a session checks a spawned program is gone. Verified live on
+      Windows x64 with Frida 17 (spawn of ping.exe)
 - [x] The Frida and adb output parsers cut a 64 KiB line at a byte index, so a multibyte character
       at the boundary keeps the whole line; cut at a character boundary and test both (#1095
       follow-up) — a shared `capped_line` helper walks back to a character boundary; regression

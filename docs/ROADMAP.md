@@ -3110,8 +3110,11 @@ Owner: open · Status: in progress
 - [x] Unload one script without running the session's other scripts again: each script runs in a
       quiet `frida -q -t inf --exit-on-error` of its own attached to the session's process, so
       forgetting one ends only it and each script's later output comes back apart
-      (`new_messages`); ending a session checks a spawned program is gone. Verified live on
-      Windows x64 with Frida 17 (spawn of ping.exe)
+      (`new_messages`); where a second attach is refused (Linux ptrace limits) the console runs
+      it with `%exec` and a prelude that tags its lines and undoes its Interceptor hooks and
+      timers on forget; ending a session checks a spawned program is gone. Verified live with
+      Frida 17 on Windows x64 (spawn of ping.exe, own Frida per script) and in WSL Ubuntu with
+      ptrace_scope=1 (spawn of /bin/sleep, console fallback)
 - [x] The Frida and adb output parsers cut a 64 KiB line at a byte index, so a multibyte character
       at the boundary keeps the whole line; cut at a character boundary and test both (#1095
       follow-up) — a shared `capped_line` helper walks back to a character boundary; regression

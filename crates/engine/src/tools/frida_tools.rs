@@ -70,7 +70,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "frida_session_begin",
             "Start a Frida session",
-            "Start a live Frida session: Frida's console attaches to a running process (mode=attach, pid) or spawns a program paused before its first instruction (mode=spawn, program absolute, optional argv), and stays open. Returns a session_id for the other Frida tools, the target's pid and what the console printed; fails with Frida's reason when it can't attach or spawn. Sessions live for this run; at most 4 at a time. Attaching puts Frida's agent inside the process, so this is consent-gated.",
+            "Start a live Frida session: Frida's console attaches to a running process (mode=attach, pid) or spawns a program paused before its first instruction (mode=spawn: program, an absolute path on this computer, or identifier, an app on a USB or remote device; optional argv), and stays open. Returns a session_id for the other Frida tools, the target's pid and what the console printed; fails with Frida's reason when it can't attach or spawn. Sessions live for this run; at most 4 at a time. Attaching puts Frida's agent inside the process, so this is consent-gated.",
             "Pick a running app (or launch one) to study with instrumentation.",
             Frida,
             foreign,
@@ -710,7 +710,11 @@ fn ended(last: &[String]) -> ToolError {
         ErrorCode::ProgramFailed,
         if why.is_empty() { "Frida's console for this session has ended.".to_string() } else { format!("Frida's console for this session has ended: {why}") },
     )
-    .with_remediation("Check the target is still running and Frida may attach to it (on Linux, ptrace permission), then start a new session.")
+    .with_remediation(if why.contains("need Gadget") {
+        "The device isn't rooted, so Frida can only work inside an app that loads its Gadget: spawn a debuggable app (mode=spawn with its identifier), or an app rebuilt with Frida Gadget; on a rooted device, start frida-server as root instead."
+    } else {
+        "Check the target is still running and Frida may attach to it (on Linux, ptrace permission), then start a new session."
+    })
     .with_details(json!({"last_lines": last}))
 }
 
@@ -809,9 +813,13 @@ struct StartParams {
     /// Process id (mode=attach).
     #[serde(default)]
     pid: Option<u32>,
-    /// Absolute program path (mode=spawn).
+    /// Absolute program path on this computer (mode=spawn).
     #[serde(default)]
     program: Option<String>,
+    /// The app's identifier on a USB or remote device, such as `com.example.app` (mode=spawn),
+    /// instead of program.
+    #[serde(default)]
+    identifier: Option<String>,
     /// Extra arguments for a spawned program.
     #[serde(default)]
     argv: Vec<String>,
@@ -870,6 +878,9 @@ struct InstrumentParams {
     pid: Option<u32>,
     #[serde(default)]
     program: Option<String>,
+    /// The app's identifier on a USB or remote device (mode=spawn), instead of program.
+    #[serde(default)]
+    identifier: Option<String>,
     #[serde(default)]
     argv: Vec<String>,
     source_kind: SourceKind,
@@ -918,6 +929,22 @@ fn frida_subject(target: &str) -> Subject {
 
 fn validate_pid(pid: u32) -> Result<u32, ToolError> {
     if pid == 0 { Err(ToolError::invalid("pid must be non-zero")) } else { Ok(pid) }
+}
+
+/// What mode=spawn starts: a program on this computer by its absolute path, or an app on a USB or
+/// remote device by its identifier (`com.example.app`), which isn't a path here.
+fn spawn_target(selector: &Selector, program: &Option<String>, identifier: &Option<String>) -> Result<PathBuf, ToolError> {
+    let here = selector.remote.is_none() && selector.device_id.as_deref().is_none_or(|d| d == "local");
+    match (program, identifier) {
+        (Some(_), Some(_)) => Err(ToolError::invalid("give program or identifier, not both")),
+        (Some(prog), None) => abs_path(prog, "program"),
+        (None, Some(id)) if here => Err(ToolError::invalid(format!("identifier {id:?} names an app on a USB or remote device; on this computer give program"))),
+        (None, Some(id)) => {
+            let ok = !id.is_empty() && id.len() <= 256 && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-:".contains(c));
+            if ok { Ok(PathBuf::from(id)) } else { Err(ToolError::invalid(format!("{id:?} isn't an app identifier such as com.example.app"))) }
+        }
+        (None, None) => Err(ToolError::invalid("mode=spawn needs program (this computer) or identifier (a USB or remote device)")),
+    }
 }
 
 fn validate_argv(argv: &[String]) -> Result<(), ToolError> {
@@ -1052,8 +1079,7 @@ fn frida_session_begin(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
             (Attach::Pid(pid), format!("pid {pid}"), Mode::Attach, State::Running)
         }
         StartMode::Spawn => {
-            let prog = p.program.as_ref().ok_or_else(|| ToolError::invalid("mode=spawn needs program"))?;
-            let pb = abs_path(prog, "program")?;
+            let pb = spawn_target(&selector, &p.program, &p.identifier)?;
             validate_argv(&p.argv)?;
             (Attach::Spawn { program: pb.clone(), argv: p.argv.clone() }, pb.to_string_lossy().into_owned(), Mode::Spawn, State::Paused)
         }
@@ -1530,8 +1556,7 @@ fn frida_instrument_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
             (Attach::Pid(pid), format!("pid {pid}"))
         }
         StartMode::Spawn => {
-            let prog = p.program.as_ref().ok_or_else(|| ToolError::invalid("mode=spawn needs program"))?;
-            let pb = abs_path(prog, "program")?;
+            let pb = spawn_target(&selector, &p.program, &p.identifier)?;
             validate_argv(&p.argv)?;
             (Attach::Spawn { program: pb.clone(), argv: p.argv.clone() }, pb.to_string_lossy().into_owned())
         }
@@ -1798,6 +1823,19 @@ mod tests {
         assert_eq!(tagged("hello craft-out-7| tick"), None);
         let file = String::from_utf8(console_script(7, b"console.log('hi');", "craft-loaded-9")).unwrap();
         assert!(file.contains("__craftScript(7)") && file.trim_end().ends_with("console.log(\"craft-loaded-9\");"), "{file}");
+    }
+
+    /// A USB or remote device spawns an app by its identifier, which isn't a path here; this
+    /// computer still needs an absolute program.
+    #[test]
+    fn spawns_take_an_app_identifier_only_on_another_device() {
+        let usb = Selector { device_id: Some("KVKNX".into()), remote: None };
+        let here = Selector { device_id: Some("local".into()), remote: None };
+        assert!(spawn_target(&usb, &None, &Some("com.example.app".into())).is_ok());
+        assert!(spawn_target(&usb, &None, &Some("-O".into())).is_err(), "an option isn't an identifier");
+        assert!(spawn_target(&usb, &None, &Some("../x y".into())).is_err());
+        assert!(spawn_target(&here, &None, &Some("com.example.app".into())).is_err(), "this computer spawns programs, not identifiers");
+        assert!(spawn_target(&usb, &Some("/bin/sleep".into()), &Some("com.example.app".into())).is_err(), "not both");
     }
 
     #[test]

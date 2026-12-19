@@ -155,7 +155,7 @@ impl Frida {
         if let Some(c) = &self.cancel {
             p = p.cancel(c.clone());
         }
-        p
+        utf8(p)
     }
 
     /// `frida --version`.
@@ -200,7 +200,7 @@ impl Frida {
             if !out.success && out.stdout.is_empty() {
                 return Err(cli_failed("frida-ls-devices", &out));
             }
-            Ok(parse_devices(&out.stdout_text()))
+            Ok(parse_devices(&text_of(&out.stdout)))
         }
     }
 
@@ -219,7 +219,7 @@ impl Frida {
             })
             .run()?;
         if app_out.success && !app_out.stdout.is_empty() {
-            let apps = parse_processes(&app_out.stdout_text());
+            let apps = parse_processes(&text_of(&app_out.stdout));
             if !apps.is_empty() {
                 return Ok(apps);
             }
@@ -228,7 +228,7 @@ impl Frida {
         if !out.success && out.stdout.is_empty() {
             return Err(cli_failed("frida-ps", &out));
         }
-        Ok(parse_processes(&out.stdout_text()))
+        Ok(parse_processes(&text_of(&out.stdout)))
     }
 
     /// Attach to `pid` (or spawn `program`), load `script_file`, and run for up to the configured
@@ -296,7 +296,7 @@ impl Frida {
             args.extend(argv.iter().map(OsString::from));
         }
         refuse_options_files(&args)?;
-        Process::new(&self.path)
+        utf8(Process::new(&self.path))
             .args(args)
             .stdin(StdinMode::Piped)
             .timeout(self.wall)
@@ -329,7 +329,7 @@ impl Frida {
         args.extend(["-q", "-t", "inf", "--no-auto-reload", "--exit-on-error", "-l"].map(OsString::from));
         args.push(script_file.as_os_str().to_owned());
         refuse_options_files(&args)?;
-        Process::new(&self.path)
+        utf8(Process::new(&self.path))
             .args(args)
             .stdin(StdinMode::Piped)
             .timeout(self.wall)
@@ -341,6 +341,32 @@ impl Frida {
             .remediation(INSTALL)
             .spawn()
     }
+}
+
+/// Frida's tools are Python programs: writing to a pipe, Python uses the system's code page (on
+/// Windows usually cp1252) unless told to write UTF-8. A Python that honours these writes UTF-8.
+fn utf8(p: Process) -> Process {
+    p.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1")
+}
+
+/// A Frida tool's output as text: UTF-8 when it is, otherwise Windows-1252, which a packaged Frida
+/// that ignores the variables above writes on Windows (an app named "Billetera de Google" with a
+/// no-break space comes as the single byte 0xA0).
+fn text_of(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(t) => t.to_string(),
+        Err(_) => bytes.iter().map(|&b| cp1252(b)).collect(),
+    }
+}
+
+/// One Windows-1252 byte as a character; the five bytes it leaves undefined keep their Latin-1 value.
+fn cp1252(b: u8) -> char {
+    const HIGH: [char; 32] = [
+        '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}', '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}',
+        '\u{8d}', '\u{17d}', '\u{8f}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}', '\u{2dc}', '\u{2122}',
+        '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}', '\u{178}',
+    ];
+    if (0x80..0xa0).contains(&b) { HIGH[usize::from(b - 0x80)] } else { char::from(b) }
 }
 
 /// Whether `arg` makes Frida read a file of its own options: it looks for these anywhere in its
@@ -449,6 +475,17 @@ pub fn parse_processes(text: &str) -> Vec<FridaProcess> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A packaged Frida on Windows writes app names in Windows-1252: they read as the names the
+    /// phone shows, and UTF-8 output stays as it is.
+    #[test]
+    fn app_names_in_the_windows_code_page_read_right() {
+        let line = b"30371  Billetera de\xa0Google  com.google.android.apps.walletnfcrel\n409  Configuraci\xf3n  com.android.settings\n";
+        let apps = parse_processes(&text_of(line));
+        assert_eq!(apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Billetera de Google", "Configuración"]);
+        assert_eq!(text_of("Configuración \u{20ac}".as_bytes()), "Configuración \u{20ac}");
+        assert_eq!(text_of(b"\x80\x81"), "\u{20ac}\u{81}");
+    }
 
     /// #1095 follow-up: a device name with a multibyte character at the boundary is cut, not kept
     /// whole.
